@@ -23,6 +23,7 @@ import {
   Role,
   RoleCreate,
   RoleName,
+  RoleUpdate,
   listEnvelope,
 } from "@pgcf/contracts";
 import type { ApiApp } from "../app.ts";
@@ -56,6 +57,7 @@ import {
   deleteRole,
   listRoles,
   resetPassword,
+  updateRole,
 } from "../domain/roles.ts";
 
 const json = (schema: z.ZodType) => ({ "application/json": { schema } });
@@ -427,6 +429,43 @@ export function registerDomain(app: ApiApp): void {
         c,
         DatabaseId.parse(c.req.param("id")),
         RoleName.parse(c.req.param("name")),
+      ),
+  );
+  register(
+    app,
+    {
+      method: "patch",
+      path: "/v1/databases/{id}/roles/{name}",
+      security,
+      tags: ["Roles"],
+      description:
+        "Sets the `connection_limit` of a live role: an integer from 1 to the `max_connections` of the database's size class. The owner `app` cannot be changed. The password stays; the role's `password_revision` and the database's `generation` rise, and once `observed_generation` has reached `generation` PostgreSQL enforces the new limit for new connections, with the same credential. A limit the role already has changes nothing and answers 200 with the role. An Idempotency-Key is required.",
+      request: {
+        headers,
+        params: roleParams,
+        body: {
+          required: true,
+          content: jsonExample(RoleUpdate, "limit", { connection_limit: 10 }),
+        },
+      },
+      responses: {
+        ...responses(Role),
+        200: {
+          description: "Role updated",
+          content: jsonExample(Role, "updated", {
+            ...exampleRole,
+            password_revision: 2,
+            connection_limit: 10,
+          }),
+        },
+      },
+    },
+    async (c) =>
+      updateRole(
+        c,
+        DatabaseId.parse(c.req.param("id")),
+        RoleName.parse(c.req.param("name")),
+        RoleUpdate.parse(await c.req.json()),
       ),
   );
   register(

@@ -419,10 +419,13 @@ describe("actual generated API references in the Workers runtime", () => {
       "/v1/databases/{id}/roles/{name}/reset-password",
       "post",
     );
-    for (const mutation of [create, remove, reset])
+    const update = operation(doc, "/v1/databases/{id}/roles/{name}", "patch");
+    for (const mutation of [create, remove, reset, update])
       expect(mutation.parameters).toContainEqual(
         expect.objectContaining({ name: "Idempotency-Key", required: true }),
       );
+    expect(update.operationId).toBe("updateDatabaseRole");
+    expect(doc.components?.schemas).toHaveProperty("RoleUpdate");
     // Reading a role never needs one.
     expect(
       operation(doc, "/v1/databases/{id}/roles", "get").parameters?.some(

@@ -589,6 +589,7 @@ operation}`) and `Location: /v1/operations/{id}`.
 | `restoreDatabase`                                             | `POST /v1/databases/{id}/restore`                     | 202, creates a new database                                                                                                                                                                                             |
 | `listDatabaseRoles`, `createDatabaseRole`                     | `GET`, `POST /v1/databases/{id}/roles`                | at most 100 roles; optional `valid_until`, `connection_limit`, `member_of`, `membership_options`, `bypass_rls` ([2.3](#23-roles-connection-uri-and-passwords)); `Idempotency-Key` required                                                    |
 | `resetDatabaseRolePassword`                                   | `POST /v1/databases/{id}/roles/{name}/reset-password` | `Idempotency-Key` required                                                                                                                                                                                              |
+| `updateDatabaseRole`                                          | `PATCH /v1/databases/{id}/roles/{name}`               | body `{connection_limit}` ([2.3](#23-roles-connection-uri-and-passwords)); `Idempotency-Key` required |
 | `deleteDatabaseRole`                                          | `DELETE /v1/databases/{id}/roles/{name}`              | 202, operation `database.role.delete` ([2.3](#23-roles-connection-uri-and-passwords)); `Idempotency-Key` required                                                                                                       |
 | `getDatabaseConnectionUri`                                    | `GET /v1/databases/{id}/roles/{name}/connection-uri`  | password included for integrator keys                                                                                                                                                                                   |
 | `getDatabaseOperation`                                        | `GET /v1/operations/{id}`                             |                                                                                                                                                                                                                         |
@@ -794,9 +795,10 @@ pgcf "$PGCF_API/v1/databases/<database-id>/roles/web/connection-uri"
   role/connection acceptance remains open. There is no API to choose a password.
 - Passwords are 43 characters of base64url, server-generated. Only an integrator key can read one,
   and only through the connection URI. `reset-password` replaces it (`password_revision` + 1).
-- Creating, resetting and deleting a role require an `Idempotency-Key` (`400` without one).
-- After `POST /roles` returns `201`, or `reset-password` returns `200`, the role is registered but
-  the change reaches PostgreSQL with the database's next configuration pass. Wait until
+- Creating, resetting, changing the connection limit of and deleting a role require an
+  `Idempotency-Key` (`400` without one).
+- After `POST /roles` returns `201`, or `reset-password` or a connection-limit `PATCH` returns `200`,
+  the role is registered but the change reaches PostgreSQL with the database's next configuration pass. Wait until
   `observed_generation == generation` before connecting as the new role (earlier: `57P03`). A
   hibernated database applies it at its next wake.
 - The URI has no port and no `sslmode`; see [3.1](#31-driver-configuration) for how to use it.
@@ -876,8 +878,7 @@ the platform schema `pgcf`.
   because the right value is a capacity decision for the owner.
 
 **Attributes at creation.** All are optional; a role created without them is the plain login role
-of before. None can be changed afterwards (there is no `PATCH`): delete the role and create it
-again.
+of before. Only `connection_limit` can be changed afterwards ([below](#changing-the-connection-limit)); to change another attribute, delete the role and create it again.
 
 ```sh
 pgcf -X POST "$PGCF_API/v1/databases/<database-id>/roles" -H 'Content-Type: application/json' \
@@ -898,7 +899,20 @@ are required when supplied; options without membership targets are invalid. `ADM
 always false. Omission means `{inherit:true,set:true}`; default options remain omitted in the
 response and desired page. Native reconciliation verifies grant options as well as target names,
 including after restore, and refuses an unexpected grantor rather than accepting a permissive
-parallel grant. These creation-time attributes remain immutable; no role PATCH is added.
+parallel grant. Apart from `connection_limit`, these creation-time attributes remain immutable.
+
+**Changing the connection limit.** `PATCH /v1/databases/{id}/roles/{name}` with
+`{"connection_limit": n}` sets the limit of a live role other than the owner `app`. `n` is an integer from 1 to
+the `max_connections` of the database's size class (`400` otherwise, and for `app`); an unknown or
+deleted role is `404`. The password stays the same. The role's `password_revision` and the
+database's `generation` rise by one, and PostgreSQL enforces the new limit for new connections
+once `observed_generation` has reached `generation`; sessions already open are not ended. A limit
+the role already has changes nothing and answers `200` with the role.
+
+```sh
+pgcf -X PATCH "$PGCF_API/v1/databases/<database-id>/roles/web" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $KEY" -d '{"connection_limit":10}'
+```
 
 `GET /v1/databases/{id}/roles` returns the existing attributes on every role (`null`, `[]`,
 `false` when not set) and non-default membership options when present. A role past its `valid_until` stays listed and counts toward the 100 roles until you delete

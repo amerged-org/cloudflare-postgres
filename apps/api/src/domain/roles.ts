@@ -7,6 +7,7 @@ import {
   ROLE_LIMIT,
   roleExpiryInstant,
   type RoleCreate,
+  type RoleUpdate,
 } from "@pgcf/contracts";
 import { ApiError } from "../api-error.ts";
 import { requireExtendedNative } from "./native-capabilities.ts";
@@ -307,6 +308,87 @@ export async function resetPassword(
             password.ciphertext,
             password.iv,
             password.kid,
+            now,
+            id,
+            name,
+            row.password_revision,
+            db.project_id,
+            db.generation,
+            ...guard.bindings,
+            ...lease.guard.bindings,
+          ),
+          c.env.DB.prepare(
+            `UPDATE databases SET generation=generation+1,updated_at=? WHERE changes()=1 AND id=? AND project_id=? AND generation=? AND deleted_at IS NULL AND ${guard.sql}`,
+          ).bind(now, id, db.project_id, db.generation, ...guard.bindings),
+          lease.completeStatement(name, 200, {
+            sql: "EXISTS(SELECT 1 FROM databases d JOIN roles r ON r.database_id=d.id WHERE d.id=? AND d.project_id=? AND d.generation=? AND r.name=? AND r.password_revision=?)",
+            bindings: [
+              id,
+              db.project_id,
+              db.generation + 1,
+              name,
+              row.password_revision + 1,
+            ],
+          }),
+        ]);
+      });
+      if (result[0]!.meta.changes !== 1 || result[1]!.meta.changes !== 1)
+        throw new ApiError(
+          "conflict",
+          "Database or role changed; retry the request",
+          { reason: "generation_changed" },
+        );
+      hint(c, [id]);
+      return roleResponse(c, id, name);
+    },
+  });
+}
+/**
+ * Sets the connection limit of a live role other than the owner. The node applies a role when its
+ * revision moves, so the revision rises and the password stays: the node then runs ALTER ROLE with
+ * the same credential. A limit the role already has changes nothing.
+ */
+export async function updateRole(
+  c: ApiContext,
+  id: string,
+  name: string,
+  body: RoleUpdate,
+): Promise<Response> {
+  const db = await databaseForRequest(c, id),
+    row = await roleForRequest(c, id, name);
+  if (row.owner)
+    throw new ApiError(
+      "invalid_request",
+      "The connection limit of the owner role cannot be changed",
+    );
+  return withIdempotency(c, {
+    replay: async (role) => replayedRole(c, id, role),
+    execute: async (lease) => {
+      const max = await c.env.DB.prepare(
+        "SELECT max_connections FROM size_classes WHERE id=?",
+      )
+        .bind(db.size_class_id)
+        .first<number>("max_connections");
+      if (max === null || body.connection_limit > max)
+        throw new ApiError(
+          "invalid_request",
+          `connection_limit must be at most ${max}, the max_connections of the database's size class`,
+        );
+      if (row.connection_limit === body.connection_limit) {
+        await lease.completeStatement(name, 200).run();
+        return roleResponse(c, id, name);
+      }
+      const now = new Date().toISOString();
+      const result = await mutateRole(c, id, async (mutation) => {
+        const guard = roleMutationGuard(mutation, id);
+        return mutation.batch([
+          c.env.DB.prepare(
+            `UPDATE roles SET connection_limit=?,password_revision=password_revision+1,updated_at=?
+        WHERE database_id=? AND name=? AND owner=0 AND password_revision=? AND deleted_at IS NULL
+        AND EXISTS(SELECT 1 FROM databases d JOIN projects p ON p.id=d.project_id AND p.deleted_at IS NULL WHERE d.id=roles.database_id AND d.project_id=? AND d.generation=? AND d.deleted_at IS NULL)
+        AND ${guard.sql} AND (${lease.guard.sql})`,
+          ).bind(
+            body.connection_limit,
             now,
             id,
             name,
