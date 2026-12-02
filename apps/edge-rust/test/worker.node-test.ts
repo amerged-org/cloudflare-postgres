@@ -1094,7 +1094,9 @@ test(
           // The Edge's own time is taken off the 5000 ms, and what is left is sent on.
           assert.ok(left >= 1 && left <= 5000, `${left}`);
           await reset();
-          for (const ms of ["0", "60001", "1.5", "05", ""]) {
+          // An empty value does not survive this harness's hop into workerd (it arrives as no
+          // header); the shared vectors prove that both Edges refuse it.
+          for (const ms of ["0", "60001", "1.5", "05"]) {
             const refused = await query(
               { query: "SELECT 1" },
               { database, ...withDeadline(ms) },
