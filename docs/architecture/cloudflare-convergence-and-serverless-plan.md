@@ -1,3 +1,24 @@
+# Role connection-limit update and admission network class — 2026-12-02
+
+[PR #66](https://github.com/amerged-org/cloudflare-postgres/pull/66) (main `7e12978c`, CI run
+[46894200766](https://github.com/amerged-org/cloudflare-postgres/actions/runs/46894200766)) adds
+`PATCH /v1/databases/{id}/roles/{name}` with a `connection_limit` of 1 to 100 and logs the caller's
+network class (`public` or `binding`) on every Edge admission line. `pgcf-api-dev` and
+`pgcf-edge-dev` were uploaded from that commit with every live binding kept (57 of 57 and 8 of 8,
+compatibility unchanged) and deployed at 100 %: API `029adb1e` → `ac12caea`, Edge `b0f75174` →
+`83eec00c`. Smoke: the database list answered 200; a `connection_limit` of 0 answered 400
+`invalid_request` and changed nothing; an EU query through the new Edge succeeded.
+
+The adopter then raised its existing application runtime roles from 5 to 10 through the new route:
+23 of 23 roles on 25 Development databases and 31 of 31 on 33 Production databases, no failure;
+`pg_roles.rolconnlimit` read 10 on the EU and US canaries. Edge admission lines showed the adopter's
+runtime connections switching from `network: "public"` (one shared cross-zone source address, the
+600 per minute `SOURCE` bucket) to `network: "binding"` after its release moved them onto a
+same-account service binding. One customer page that issued four parallel requests fell from
+2.3 to 9.1 s to 1.8 to 3.0 s; about 75 to 80 ms per sequential statement remain, the round trip from
+the adopter's Durable Object to the node, which the HTTP SQL queue, salted-password cache, start
+deadline and node-sized gateway caps of the next PGCF wave address.
+
 # PostgreSQL 18.7 and managed extensions live rollout — 2026-11-18
 
 The `sha-749bab1b8c87` security release from [PR #59](https://github.com/amerged-org/cloudflare-postgres/pull/59)
