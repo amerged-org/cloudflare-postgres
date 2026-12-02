@@ -167,9 +167,9 @@ impl NodeSize {
     /// (`apps/native-gateway/README.md`). The accounted buffer memory is a thirty-second of the
     /// node's memory (192 MiB is the least, what the gateway has without a variable, and 2 GiB the
     /// most) and its reserve half of that; the sessions of all databases are as many as those
-    /// buffers hold at 144 KiB a session (2,000 at the least, 30,000 at the most, which the
-    /// gateway's descriptor limit allows); and 32 connections for each core may have their request
-    /// read at once (128 at the least, 1,024 at the most).
+    /// buffers hold at 144 KiB a session (2,000 at the least, 24,000 at the most, which the
+    /// gateway's descriptor limit allows beside its queues); and 32 connections for each core may
+    /// have their request read at once (128 at the least, 1,024 at the most).
     pub(crate) fn gateway_limits(self) -> [(&'static str, u64); 4] {
         const MIB: u64 = 1 << 20;
         // The gateway's accounted memory for one session (`SESSION_MEMORY_BYTES` of its transport).
@@ -181,7 +181,7 @@ impl NodeSize {
             ("PGCF_GATEWAY_RESERVE_BYTES", reserve),
             (
                 "PGCF_GATEWAY_TOTAL_SESSIONS",
-                (memory / SESSION_BYTES).clamp(2_000, 30_000),
+                (memory / SESSION_BYTES).clamp(2_000, 24_000),
             ),
             (
                 "PGCF_GATEWAY_HANDSHAKES",
