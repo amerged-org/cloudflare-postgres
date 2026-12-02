@@ -1296,11 +1296,14 @@ async fn obtain(
                 match granted {
                     Ok(Grant::Room(slot)) => slot,
                     Ok(Grant::Session(backend)) => {
-                        if reusable(gateway, &backend, asked).await? {
+                        let usable = reusable(gateway, &backend, asked).await;
+                        if let Ok(true) = usable {
                             stages.pooled = true;
                             return Ok(*backend);
                         }
                         terminate(*backend).await;
+                        // The deadline passed while the password was matched.
+                        usable?;
                         front = true;
                         continue;
                     }
