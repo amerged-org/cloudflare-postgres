@@ -1709,4 +1709,126 @@ async fn a_write_whose_start_deadline_passes_while_it_waits_is_never_sent() {
     assert_eq!(answer["message"], message);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     fixture.stop().await;
+    // During the wait for a session of the role: the only one is busy until the test lets it go.
+    let (fixture, first) = capped_and_held().await;
+    let queued = body(PASSWORD, &[("select $1", json!(["too late"]))], None).to_string();
+    let (status, answer) = post_with(fixture.port, &route(502), queued.as_bytes(), deadline).await;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        (status, &answer["code"]),
+        (400, &json!("57P03")),
+        "{answer}"
+    );
+    assert_eq!(answer["message"], message);
+    fixture.hold.send(true).unwrap();
+    assert_eq!(first.await.unwrap().0, 200);
+    assert!(
+        fixture
+            .journal
+            .entries()
+            .iter()
+            .all(|entry| !entry.contains("too late")),
+        "{:?}",
+        fixture.journal.entries()
+    );
+    fixture.stop().await;
+}
+
+/// Opens the pair's only session on a request that waits for the test to let it go, and returns
+/// the fixture and that request.
+async fn capped_and_held() -> (Fixture, JoinHandle<(u16, Value)>) {
+    let limits = Limits {
+        sql_sessions_per_role: 1,
+        ..Limits::default()
+    };
+    let fixture = Fixture::configured(
+        Mode::Running,
+        [192 << 20, 96 << 20, 96 << 20, 3 << 20],
+        pgcf_native_gateway::sql::STATEMENT_BOUND,
+        limits,
+    )
+    .await;
+    fixture.hold.send(false).unwrap();
+    let port = fixture.port;
+    let holding = body(PASSWORD, &[("select hold", json!([]))], None).to_string();
+    let first = tokio::spawn(async move { post(port, &route(700), holding.as_bytes()).await });
+    timeout(Duration::from_secs(5), async {
+        while fixture.journal.count("execute:select hold") != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first request reached PostgreSQL");
+    (fixture, first)
+}
+/// Waits until `count` requests wait for a session of the database's role: well within the 10 s
+/// that a request waits at most, so that a request that left is not mistaken for one that gave up.
+async fn waiting(fixture: &Fixture, count: usize) {
+    timeout(Duration::from_secs(3), async {
+        while fixture.gateway.sql.waiting(DATABASE, "app") != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} requests did not wait"));
+}
+#[tokio::test]
+async fn a_waiter_with_the_wrong_password_never_costs_the_pair_a_session() {
+    let (fixture, first) = capped_and_held().await;
+    let port = fixture.port;
+    // A request that guesses the password waits first, then one that knows it.
+    let guess = body("guess", &[("select $1", json!(["guessed"]))], None).to_string();
+    let wrong = tokio::spawn(async move { post(port, &route(701), guess.as_bytes()).await });
+    waiting(&fixture, 1).await;
+    let right = body(PASSWORD, &[("select $1", json!(["known"]))], None).to_string();
+    let known = tokio::spawn(async move { post(port, &route(702), right.as_bytes()).await });
+    waiting(&fixture, 2).await;
+    // The session goes to the request whose password it serves, and is neither ended nor
+    // replaced: the guess is left waiting for room.
+    fixture.hold.send(true).unwrap();
+    assert_eq!(first.await.unwrap().0, 200);
+    let (status, answer) = known.await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["rows"], json!([["known"]]));
+    assert_eq!(fixture.journal.count("terminate"), 0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    assert!(!wrong.is_finished());
+    wrong.abort();
+    fixture.stop().await;
+}
+/// One `POST /sql` whose answer is never read: the connection is the caller's to keep or drop.
+async fn sent_only(port: u16, route: &str, body: &str) -> TcpStream {
+    let request = format!(
+        "POST /sql HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PGCF-Route: {route}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+#[tokio::test]
+async fn a_request_whose_client_went_away_leaves_the_queue_and_sends_nothing() {
+    let (fixture, first) = capped_and_held().await;
+    let gone = body(PASSWORD, &[("select $1", json!(["vanished"]))], None).to_string();
+    let client = sent_only(fixture.port, &route(710), &gone).await;
+    waiting(&fixture, 1).await;
+    drop(client);
+    waiting(&fixture, 0).await;
+    // The session comes back and serves no one: nothing of the vanished request reaches it.
+    fixture.hold.send(true).unwrap();
+    assert_eq!(first.await.unwrap().0, 200);
+    let (status, _) = fixture
+        .sql(&route(711), &body(PASSWORD, &[("select", json!([]))], None))
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        fixture
+            .journal
+            .entries()
+            .iter()
+            .all(|entry| !entry.contains("vanished")),
+        "{:?}",
+        fixture.journal.entries()
+    );
+    fixture.stop().await;
 }

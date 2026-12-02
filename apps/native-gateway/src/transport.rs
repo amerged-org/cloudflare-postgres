@@ -65,13 +65,30 @@ pub struct Limits {
     pub handshakes: usize,
     /// The PostgreSQL sessions HTTP SQL holds for one database and role.
     pub sql_sessions_per_role: usize,
+    /// The HTTP SQL requests of all databases that wait for a session, which follows from the
+    /// others ([`waiter_cap`]).
+    pub waiters: usize,
+}
+/// The descriptors of `pgcf-gateway.service` (`LimitNOFILE=`); the tests of the image hold the
+/// two equal.
+pub const GATEWAY_DESCRIPTORS: usize = 65_536;
+/// The most requests that wait in the queues of all databases at once, so that what holds a
+/// descriptor each stays below the unit's limit: two for a session (the client's and
+/// PostgreSQL's), one for each connection whose request is being read and for each held wake,
+/// and 512 for the listener, the agent's channel and what else the process has open.
+pub fn waiter_cap(total_sessions: usize, handshakes: usize) -> usize {
+    GATEWAY_DESCRIPTORS.saturating_sub(
+        2 * total_sessions + handshakes + pgcf_native_protocol::wake::MAX_HELD_TOTAL + 512,
+    )
 }
 impl Default for Limits {
     fn default() -> Self {
+        let total_sessions = constant("DEFAULT_TOTAL_CONNECTION_LIMIT") as usize;
         Self {
-            total_sessions: constant("DEFAULT_TOTAL_CONNECTION_LIMIT") as usize,
+            total_sessions,
             handshakes: HANDSHAKES,
             sql_sessions_per_role: crate::sql::SESSIONS_PER_ROLE,
+            waiters: waiter_cap(total_sessions, HANDSHAKES),
         }
     }
 }
@@ -80,8 +97,9 @@ pub const TOTAL_SESSIONS_VARIABLE: &str = "PGCF_GATEWAY_TOTAL_SESSIONS";
 pub const HANDSHAKES_VARIABLE: &str = "PGCF_GATEWAY_HANDSHAKES";
 pub const SQL_SESSIONS_VARIABLE: &str = "PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE";
 /// Each session holds two descriptors (the client's and PostgreSQL's) of the 65,536 the unit may
-/// open, and the rest are for the listener, the agent's socket and the requests being read.
-pub const MAX_TOTAL_SESSIONS: usize = 30_000;
+/// open, and the rest are for the listener, the agent's socket, the requests being read, the
+/// held wakes and the requests that wait ([`waiter_cap`] leaves at least 10,000 of them).
+pub const MAX_TOTAL_SESSIONS: usize = 24_000;
 pub const MAX_HANDSHAKES: usize = 4_096;
 pub const MAX_SQL_SESSIONS_PER_ROLE: usize = 32;
 impl Limits {
@@ -106,18 +124,21 @@ impl Limits {
             Some(_) => Err(name),
         };
         let default = Self::default();
+        let total_sessions = read(
+            TOTAL_SESSIONS_VARIABLE,
+            default.total_sessions,
+            MAX_TOTAL_SESSIONS,
+        )?;
+        let handshakes = read(HANDSHAKES_VARIABLE, default.handshakes, MAX_HANDSHAKES)?;
         Ok(Self {
-            total_sessions: read(
-                TOTAL_SESSIONS_VARIABLE,
-                default.total_sessions,
-                MAX_TOTAL_SESSIONS,
-            )?,
-            handshakes: read(HANDSHAKES_VARIABLE, default.handshakes, MAX_HANDSHAKES)?,
+            total_sessions,
+            handshakes,
             sql_sessions_per_role: read(
                 SQL_SESSIONS_VARIABLE,
                 default.sql_sessions_per_role,
                 MAX_SQL_SESSIONS_PER_ROLE,
             )?,
+            waiters: waiter_cap(total_sessions, handshakes),
         })
     }
 }
@@ -187,6 +208,9 @@ pub(crate) enum Blocked {
     TargetChanged,
     /// The write failed or timed out: its bytes may have reached PostgreSQL.
     Lost,
+    /// The request's start deadline had passed when the first byte was to cross: nothing was
+    /// written.
+    Late,
 }
 pub struct Gateway {
     pub config: Arc<Config>,
@@ -397,6 +421,12 @@ impl Gateway {
     /// a published change: the busy session is what the agent's quiesce waits for. Call sites:
     /// the first write of `run_session`, and `sql::write_guarded` (the StartupMessage, the
     /// pipeline and the cleanup of a session).
+    ///
+    /// `deadline` is the start deadline of an HTTP request: it is asked together with the table,
+    /// under the table's guard and before the first byte crosses, so a start that is late is
+    /// [`Blocked::Late`] and nothing is written. A start can still be late by the time the
+    /// request took from the Edge to the gateway, which no deadline here counts (the start is at
+    /// most the deadline plus that transit).
     pub(crate) async fn write_admitted(
         &self,
         id: &str,
@@ -404,6 +434,7 @@ impl Gateway {
         writer: &Writer,
         postgres: &mut UnixStream,
         bytes: &[u8],
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(), Blocked> {
         self.write_fenced(id, postgres, bytes, |table| {
             if !table.admits(database) {
@@ -411,6 +442,9 @@ impl Gateway {
             }
             if !table.permits(database, writer) {
                 return Err(Blocked::TargetChanged);
+            }
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return Err(Blocked::Late);
             }
             Ok(true)
         })
@@ -690,6 +724,15 @@ pub const FIRST_TABLE_BOUND: Duration = Duration::from_secs(5);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// The connections whose request is being read at one time.
 pub const HANDSHAKES: usize = 128;
+/// How long the accept loop waits after an error that goes away by itself.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// An `accept` error that is no reason to stop serving: no descriptors left (`EMFILE` for the
+/// process, `ENFILE` for the system) or a connection aborted before it was accepted.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    // 23 and 24 are the same on Linux and on macOS.
+    error.kind() == std::io::ErrorKind::ConnectionAborted
+        || matches!(error.raw_os_error(), Some(23 | 24))
+}
 /// Serves the connections of `listener` until `shutdown` completes, then drains: the gateway
 /// stops accepting and admitting new work (`Gateway::drain`), the sessions are told, and the
 /// function returns when the last of them has ended or `bound` and the grace after it are over.
@@ -708,6 +751,13 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let pending = Arc::new(Semaphore::new(gateway.config.limits.handshakes));
     let mut sessions = JoinSet::new();
+    // Expired salted passwords leave the cache without anyone asking for them.
+    let sweeper = tokio::spawn(async {
+        loop {
+            tokio::time::sleep(auth::CACHE_SWEEP).await;
+            auth::SALTED.sweep(Instant::now());
+        }
+    });
     tokio::pin!(shutdown);
     let stopped = tokio::select! {
         _ = &mut shutdown => true,
@@ -735,11 +785,17 @@ pub async fn serve(
                             let _ = serve_socket(socket, gateway, receiver, permit).await;
                         });
                     }
+                    // The process or the system is out of descriptors, or a client left before
+                    // it was accepted: the gateway goes on, after a pause that lets sessions end.
+                    Err(error) if transient_accept_error(&error) => {
+                        tokio::time::sleep(ACCEPT_PAUSE).await;
+                    }
                     Err(error) => break Err(error),
                 },
             }
         }
     };
+    sweeper.abort();
     gateway.drain(bound);
     let _ = stop.send(true);
     let _ = timeout(bound + DRAIN_GRACE, async {
@@ -1372,11 +1428,11 @@ async fn run_session(
             }
             update(gateway, id, &activity, true, false);
             match gateway
-                .write_admitted(id, &claims.db, target, &mut postgres, &initial)
+                .write_admitted(id, &claims.db, target, &mut postgres, &initial, None)
                 .await
             {
                 Ok(()) => {}
-                Err(Blocked::Fenced) => {
+                Err(Blocked::Fenced | Blocked::Late) => {
                     stages.outcome = "fenced";
                     return Err("startup fenced before first upstream write".into());
                 }
@@ -2004,7 +2060,7 @@ async fn forward_if_running(
             stages.outcome = "target_changed";
             Err("writer changed".into())
         }
-        Err(Blocked::Fenced) => {
+        Err(Blocked::Fenced | Blocked::Late) => {
             stages.outcome = "fenced";
             Err("database fenced".into())
         }
@@ -2096,6 +2152,8 @@ mod tests {
             ),
             (2_000, 128, 4)
         );
+        // The waiters leave descriptors for sessions (two each), handshakes and held wakes.
+        assert_eq!(default.waiters, 65_536 - 4_000 - 128 - 2_048 - 512);
         let sized = environment(&[
             (TOTAL_SESSIONS_VARIABLE, "7281"),
             (HANDSHAKES_VARIABLE, "256"),
@@ -2110,11 +2168,19 @@ mod tests {
             ),
             (7_281, 256, 32)
         );
+        assert_eq!(sized.waiters, waiter_cap(7_281, 256));
+        // The most of everything still leaves room for a queue.
+        let most = environment(&[
+            (TOTAL_SESSIONS_VARIABLE, "24000"),
+            (HANDSHAKES_VARIABLE, "4096"),
+        ])
+        .unwrap();
+        assert!(most.waiters >= 10_000, "{}", most.waiters);
         // A variable that is no plain number within its bounds names itself and nothing else.
         for (variable, value) in [
             (SQL_SESSIONS_VARIABLE, "0"),
             (SQL_SESSIONS_VARIABLE, "33"),
-            (TOTAL_SESSIONS_VARIABLE, "30001"),
+            (TOTAL_SESSIONS_VARIABLE, "24001"),
             (HANDSHAKES_VARIABLE, "4097"),
             (HANDSHAKES_VARIABLE, ""),
             (HANDSHAKES_VARIABLE, "12 8"),
@@ -2154,6 +2220,87 @@ mod tests {
             Some(503)
         );
         drop(first);
+    }
+
+    #[test]
+    fn an_accept_that_fails_for_want_of_descriptors_or_a_vanished_client_is_not_the_end_of_the_gateway()
+     {
+        for transient in [
+            std::io::Error::from_raw_os_error(24),
+            std::io::Error::from_raw_os_error(23),
+            std::io::Error::from(std::io::ErrorKind::ConnectionAborted),
+        ] {
+            assert!(transient_accept_error(&transient), "{transient}");
+        }
+        for fatal in [
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from(std::io::ErrorKind::InvalidInput),
+        ] {
+            assert!(!transient_accept_error(&fatal), "{fatal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_start_deadline_has_passed_crosses_no_byte() {
+        let gateway = gateway();
+        let writer = writer();
+        gateway
+            .table
+            .write()
+            .await
+            .replace(vec![pgcf_native_protocol::agent::Database {
+                database: DATABASE.into(),
+                generation: 2,
+                operation: format!("op_{}", "w".repeat(20)),
+                mode: Mode::Running,
+                route_revision: 7,
+                writer: Some(writer.clone()),
+            }]);
+        let (lease, _actions) = gateway
+            .reserve(
+                &route(7),
+                WireBudget::new(gateway.memory.lease(DATABASE)),
+                &writer,
+                false,
+            )
+            .unwrap();
+        gateway
+            .sessions
+            .lock()
+            .unwrap()
+            .update(&lease.id, true, true, false);
+        let (mut postgres, mut server) = UnixStream::pair().unwrap();
+        let now = tokio::time::Instant::now();
+        // A start that is on time writes; a start that is late writes nothing, as the table is
+        // asked, before the first byte.
+        gateway
+            .write_admitted(
+                &lease.id,
+                DATABASE,
+                &writer,
+                &mut postgres,
+                b"on time",
+                Some(now + Duration::from_secs(60)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a start on time is written"));
+        let late = gateway
+            .write_admitted(
+                &lease.id,
+                DATABASE,
+                &writer,
+                &mut postgres,
+                b"too late",
+                Some(now),
+            )
+            .await;
+        assert!(matches!(late, Err(Blocked::Late)));
+        drop(postgres);
+        let mut written = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server, &mut written)
+            .await
+            .unwrap();
+        assert_eq!(written, b"on time");
     }
 
     fn ticket(route_revision: u64) -> WakeClaims {

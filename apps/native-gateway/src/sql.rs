@@ -84,6 +84,9 @@ pub const LIFETIME: Duration = Duration::from_secs(60);
 pub const SESSIONS_PER_ROLE: usize = 4;
 /// The most requests of one database and role that wait for a session.
 pub const MAX_WAITERS: usize = 256;
+/// The most requests of all roles of one database that wait for a session. The gateway as a whole
+/// has [`transport::Limits::waiters`].
+pub const MAX_WAITERS_PER_DATABASE: usize = 512;
 /// How long a request waits for a session of its database and role, at most.
 pub const QUEUE_WAIT: Duration = Duration::from_secs(10);
 /// How long the gateway believes the number of sessions PostgreSQL let a database and role hold,
@@ -350,6 +353,8 @@ type Key = (String, String);
 
 /// The sessions of HTTP SQL, per database and role: the idle ones, each waiting in its own task (a
 /// request takes one by sending it a reply channel), and the count and the queue that cap them.
+///
+/// Two locks, always taken in this order: `pairs`, then `parked`.
 #[derive(Default)]
 pub struct Pool {
     parked: Mutex<HashMap<Key, Vec<Parked>>>,
@@ -358,6 +363,8 @@ pub struct Pool {
 }
 struct Parked {
     verifier: Verifier,
+    /// The generation of the database the session logged in at.
+    generation: u64,
     take: oneshot::Sender<oneshot::Sender<Backend>>,
 }
 
@@ -371,6 +378,13 @@ struct Pair {
     /// The number of sessions PostgreSQL let the pair hold when it last refused one, and until
     /// when that is believed.
     limit: Option<(usize, Instant)>,
+    /// How many sessions were parked. A request notes it before it looks for an idle session, and
+    /// asks for its place only if it is still the same: a session that was parked in between
+    /// (when nobody waited yet) is looked for again, never missed.
+    parks: u64,
+    /// The salt and iteration count of the verifier the role's latest session logged in with: what
+    /// a waiting request derives its password's verifier for.
+    salt: Option<(Vec<u8>, u32)>,
 }
 impl Pair {
     /// How many sessions the pair may have now: its cap, or what PostgreSQL showed it allows.
@@ -380,9 +394,46 @@ impl Pair {
             _ => cap,
         }
     }
+    /// Gives room to the requests that wait, first to arrive first, while the pair has room: after
+    /// a session ended, and whenever the room has grown (the limit PostgreSQL showed was
+    /// forgotten) without a session ending. The rooms are sent by the caller, outside the lock.
+    fn grant_rooms(
+        &mut self,
+        gateway: &Arc<Gateway>,
+        key: &Key,
+        now: Instant,
+        rooms: &mut Vec<(oneshot::Sender<Grant>, Grant)>,
+    ) {
+        let cap = gateway.config.limits.sql_sessions_per_role;
+        while self.live < self.room(cap, now) {
+            let Some(waiter) = self.waiters.pop_front() else {
+                break;
+            };
+            if waiter.grant.is_closed() {
+                continue;
+            }
+            self.live += 1;
+            rooms.push((
+                waiter.grant,
+                Grant::Room(Slot {
+                    gateway: gateway.clone(),
+                    key: key.clone(),
+                }),
+            ));
+        }
+    }
+    /// Nothing is left to remember of the pair.
+    fn idle(&self) -> bool {
+        self.live == 0
+            && self.waiters.is_empty()
+            && self.limit.is_none_or(|(_, until)| until <= Instant::now())
+    }
 }
 struct Waiter {
     ticket: u64,
+    /// What the request's password derives for the role's salt, when the pool knew it. A session
+    /// goes only to a waiter whose password it does not contradict.
+    verifier: Option<Verifier>,
     grant: oneshot::Sender<Grant>,
 }
 /// What a waiting request is given.
@@ -404,20 +455,42 @@ impl Drop for Slot {
         self.gateway.sql.release(&self.gateway, &self.key);
     }
 }
+/// What a request knows when it asks for a place.
+struct Asking {
+    /// The pair's `parks` before the request looked for an idle session.
+    seen: u64,
+    /// The idle sessions of an older generation than the request's: they may go to make room.
+    stale: usize,
+    /// What the request's password derives for the role's salt, when the role has one.
+    verifier: Option<Verifier>,
+    /// The request waited before and is back at the front of the queue.
+    front: bool,
+}
 /// What a request finds when it asks for a place.
 enum Entry {
     /// Room to make a session now.
     Room(Slot),
     /// The queue, and the place in it.
     Wait(Wait),
-    /// The queue is full.
+    /// A queue is full: the pair's, the database's or the gateway's.
     Full,
-    /// No room, and idle sessions that the request's password does not match: one of them goes.
+    /// No room, and idle sessions of an older generation, which a signed route has shown to be
+    /// stale: one of them goes. (Never for a password that was not proved.)
     Evict,
+    /// A session was parked since the request looked for one: look again.
+    Retry,
 }
+/// A place in a pair's queue; leaving the queue, by a grant or by any other end, frees it.
 struct Wait {
     grant: oneshot::Receiver<Grant>,
     ticket: u64,
+    gateway: Arc<Gateway>,
+    key: Key,
+}
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.gateway.sql.leave(&self.key, self.ticket);
+    }
 }
 /// How a wait in the queue ended, when it was not granted.
 enum Unserved {
@@ -426,48 +499,119 @@ enum Unserved {
     /// The request's start deadline passed.
     Deadline,
 }
+/// What `offer` did with a session that is clean again.
+enum Offered {
+    /// A waiting request has it.
+    Served,
+    /// Nobody waits for it: it is idle in the pool, and the caller watches over it.
+    Parked(Box<Backend>),
+}
 impl Pool {
     /// A place for one more session of the pair, or the request's place in the queue. A request
-    /// behind others queues behind them; `front` puts one that was already at the front back
-    /// there. `idle` is the number of idle sessions of the pair, none of which the request can use.
-    fn enter(&self, gateway: &Arc<Gateway>, key: &Key, idle: usize, front: bool) -> Entry {
+    /// behind others queues behind them. Before it decides, the pair's room is given to those who
+    /// already wait.
+    fn enter(&self, gateway: &Arc<Gateway>, key: &Key, asking: Asking, now: Instant) -> Entry {
+        enum Decision {
+            Retry,
+            Room,
+            Evict,
+            Queue,
+        }
+        let Asking {
+            seen,
+            stale,
+            verifier,
+            front,
+        } = asking;
         let cap = gateway.config.limits.sql_sessions_per_role;
-        let now = Instant::now();
-        let mut pairs = self.pairs.lock().unwrap();
-        let pair = pairs.entry(key.clone()).or_default();
-        pair.waiters.retain(|waiter| !waiter.grant.is_closed());
-        let room = pair.live < pair.room(cap, now);
-        if room && pair.waiters.is_empty() {
-            pair.live += 1;
-            return Entry::Room(Slot {
-                gateway: gateway.clone(),
-                key: key.clone(),
-            });
+        let mut rooms = Vec::new();
+        let entry = {
+            let mut pairs = self.pairs.lock().unwrap();
+            let decision = {
+                let pair = pairs.entry(key.clone()).or_default();
+                if pair.parks != seen {
+                    Decision::Retry
+                } else {
+                    pair.waiters.retain(|waiter| !waiter.grant.is_closed());
+                    pair.grant_rooms(gateway, key, now, &mut rooms);
+                    let room = pair.live < pair.room(cap, now);
+                    if room && pair.waiters.is_empty() {
+                        pair.live += 1;
+                        Decision::Room
+                    } else if !room && stale > 0 && pair.waiters.is_empty() {
+                        Decision::Evict
+                    } else {
+                        Decision::Queue
+                    }
+                }
+            };
+            match decision {
+                Decision::Retry => {
+                    if pairs.get(key).is_some_and(Pair::idle) {
+                        pairs.remove(key);
+                    }
+                    Entry::Retry
+                }
+                Decision::Room => Entry::Room(Slot {
+                    gateway: gateway.clone(),
+                    key: key.clone(),
+                }),
+                Decision::Evict => Entry::Evict,
+                Decision::Queue => {
+                    // A request that waited before has its place; a new one needs room in the
+                    // queues of its pair, its database and the gateway.
+                    let (database, all) =
+                        pairs.iter().fold((0, 0), |(database, all), (other, pair)| {
+                            let waiting = pair.waiters.len();
+                            (
+                                database + if other.0 == key.0 { waiting } else { 0 },
+                                all + waiting,
+                            )
+                        });
+                    let pair_waiting = pairs.get(key).map_or(0, |pair| pair.waiters.len());
+                    if !front
+                        && (pair_waiting >= MAX_WAITERS
+                            || database >= MAX_WAITERS_PER_DATABASE
+                            || all >= gateway.config.limits.waiters)
+                    {
+                        if pairs.get(key).is_some_and(Pair::idle) {
+                            pairs.remove(key);
+                        }
+                        Entry::Full
+                    } else {
+                        let (grant, wait) = oneshot::channel();
+                        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+                        let waiter = Waiter {
+                            ticket,
+                            verifier,
+                            grant,
+                        };
+                        let pair = pairs.entry(key.clone()).or_default();
+                        if front {
+                            pair.waiters.push_front(waiter);
+                        } else {
+                            pair.waiters.push_back(waiter);
+                        }
+                        Entry::Wait(Wait {
+                            grant: wait,
+                            ticket,
+                            gateway: gateway.clone(),
+                            key: key.clone(),
+                        })
+                    }
+                }
+            }
+        };
+        // Outside the lock: a room nobody takes ends here, and releases its place again.
+        for (waiter, room) in rooms {
+            let _ = waiter.send(room);
         }
-        if !room && idle > 0 && pair.waiters.is_empty() {
-            return Entry::Evict;
-        }
-        if pair.waiters.len() >= MAX_WAITERS && !front {
-            return Entry::Full;
-        }
-        let (grant, wait) = oneshot::channel();
-        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
-        let waiter = Waiter { ticket, grant };
-        if front {
-            pair.waiters.push_front(waiter);
-        } else {
-            pair.waiters.push_back(waiter);
-        }
-        Entry::Wait(Wait {
-            grant: wait,
-            ticket,
-        })
+        entry
     }
     /// Waits for the request's turn until `until` (the end of its wait in the queue) or its start
     /// deadline, whichever is first.
     async fn queued(
         &self,
-        key: &Key,
         mut wait: Wait,
         until: tokio::time::Instant,
         deadline: Option<tokio::time::Instant>,
@@ -481,7 +625,6 @@ impl Pool {
             // The pool dropped the waiter without a grant: the request asks again.
             Ok(Err(_)) => Err(Unserved::TooLong),
             Err(_) => {
-                self.leave(key, wait.ticket);
                 // A grant that arrived as the wait ended is not lost: it is the request's.
                 wait.grant.close();
                 match wait.grant.try_recv() {
@@ -493,8 +636,12 @@ impl Pool {
         }
     }
     fn leave(&self, key: &Key, ticket: u64) {
-        if let Some(pair) = self.pairs.lock().unwrap().get_mut(key) {
+        let mut pairs = self.pairs.lock().unwrap();
+        if let Some(pair) = pairs.get_mut(key) {
             pair.waiters.retain(|waiter| waiter.ticket != ticket);
+            if pair.idle() {
+                pairs.remove(key);
+            }
         }
     }
     /// The requests waiting for a session of the database and role.
@@ -516,9 +663,39 @@ impl Pool {
                 .count()
         })
     }
+    /// The idle sessions of the pair that logged in at an older generation than `generation`.
+    fn stale(&self, key: &Key, generation: u64) -> usize {
+        self.parked.lock().unwrap().get(key).map_or(0, |sessions| {
+            sessions
+                .iter()
+                .filter(|session| !session.take.is_closed() && session.generation < generation)
+                .count()
+        })
+    }
+    /// How many sessions of the pair were parked so far.
+    fn parks(&self, key: &Key) -> u64 {
+        self.pairs
+            .lock()
+            .unwrap()
+            .get(key)
+            .map_or(0, |pair| pair.parks)
+    }
+    /// The salt and iteration count of the role's latest login, if the pair has had one.
+    fn salt(&self, key: &Key) -> Option<(Vec<u8>, u32)> {
+        self.pairs
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(|pair| pair.salt.clone())
+    }
+    /// A session of the pair logged in with this verifier.
+    fn learn(&self, key: &Key, verifier: &Verifier) {
+        if let Some(pair) = self.pairs.lock().unwrap().get_mut(key) {
+            pair.salt = Some((verifier.salt.clone(), verifier.iterations));
+        }
+    }
     /// A session of the pair ended: its place is free for the next waiter, if the pair has room.
     fn release(&self, gateway: &Arc<Gateway>, key: &Key) {
-        let cap = gateway.config.limits.sql_sessions_per_role;
         let now = Instant::now();
         let mut rooms = Vec::new();
         {
@@ -527,26 +704,8 @@ impl Pool {
                 return;
             };
             pair.live = pair.live.saturating_sub(1);
-            while pair.live < pair.room(cap, now) {
-                let Some(waiter) = pair.waiters.pop_front() else {
-                    break;
-                };
-                if waiter.grant.is_closed() {
-                    continue;
-                }
-                pair.live += 1;
-                rooms.push((
-                    waiter.grant,
-                    Grant::Room(Slot {
-                        gateway: gateway.clone(),
-                        key: key.clone(),
-                    }),
-                ));
-            }
-            if pair.live == 0
-                && pair.waiters.is_empty()
-                && pair.limit.is_none_or(|(_, until)| until <= now)
-            {
+            pair.grant_rooms(gateway, key, now, &mut rooms);
+            if pair.idle() {
                 pairs.remove(key);
             }
         }
@@ -555,21 +714,63 @@ impl Pool {
             let _ = waiter.send(room);
         }
     }
-    /// Gives a session that is clean again to the request that has waited longest; it comes back
-    /// when nobody waits.
-    fn hand_over(&self, key: &Key, mut backend: Box<Backend>) -> Result<(), Box<Backend>> {
-        let mut pairs = self.pairs.lock().unwrap();
-        let Some(pair) = pairs.get_mut(key) else {
-            return Err(backend);
-        };
-        while let Some(waiter) = pair.waiters.pop_front() {
-            match waiter.grant.send(Grant::Session(backend)) {
-                Ok(()) => return Ok(()),
-                Err(Grant::Session(returned)) => backend = returned,
-                Err(Grant::Room(_)) => unreachable!("only a session was sent"),
+    /// A session that is clean again: the request that has waited longest and whose password the
+    /// session does not contradict takes it as it is (a request is not given a session of
+    /// another password: that session stays for the requests it serves). Otherwise it is parked
+    /// idle, in the same step, so that a request that asks for its place next finds either the
+    /// session or the changed count of parks.
+    fn offer(
+        &self,
+        gateway: &Arc<Gateway>,
+        key: &Key,
+        backend: Box<Backend>,
+        parked: Parked,
+    ) -> Offered {
+        let now = Instant::now();
+        let mut rooms = Vec::new();
+        let mut backend = Some(backend);
+        let offered = {
+            let mut pairs = self.pairs.lock().unwrap();
+            let pair = pairs.entry(key.clone()).or_default();
+            let served = loop {
+                let Some(index) = pair.waiters.iter().position(|waiter| {
+                    !waiter.grant.is_closed()
+                        && !waiter
+                            .verifier
+                            .as_ref()
+                            .is_some_and(|wanted| wanted.contradicts(&parked.verifier))
+                }) else {
+                    break false;
+                };
+                let waiter = pair
+                    .waiters
+                    .remove(index)
+                    .expect("the index is of a waiter");
+                let session = backend
+                    .take()
+                    .expect("a session is offered until it is taken");
+                match waiter.grant.send(Grant::Session(session)) {
+                    Ok(()) => break true,
+                    Err(Grant::Session(returned)) => backend = Some(returned),
+                    Err(Grant::Room(_)) => unreachable!("only a session was sent"),
+                }
+            };
+            pair.grant_rooms(gateway, key, now, &mut rooms);
+            if served {
+                Offered::Served
+            } else {
+                pair.parks += 1;
+                let mut parked_map = self.parked.lock().unwrap();
+                let sessions = parked_map.entry(key.clone()).or_default();
+                sessions.retain(|session| !session.take.is_closed());
+                sessions.push(parked);
+                Offered::Parked(backend.expect("a session nobody took"))
             }
+        };
+        for (waiter, room) in rooms {
+            let _ = waiter.send(room);
         }
-        Err(backend)
+        offered
     }
     /// PostgreSQL refused a new session of the pair for a limit of its own, and `slot` is the one
     /// refused. When sessions of the pair are in use, they will come back: their number is what
@@ -588,18 +789,23 @@ impl Pool {
         pair.limit = Some((others, Instant::now() + LIMIT_MEMORY));
         true
     }
-    /// Ends the oldest idle session of the pair, which the request's password does not match.
-    async fn evict(&self, key: &Key) {
+    /// Ends the oldest idle session of the pair that logged in at an older generation than
+    /// `generation`: a signed route has shown it to be stale (its role or database changed after
+    /// it logged in), and it holds a place a request needs.
+    async fn evict(&self, key: &Key, generation: u64) {
         let oldest = {
             let mut parked = self.parked.lock().unwrap();
             let Some(sessions) = parked.get_mut(key) else {
                 return;
             };
             sessions.retain(|session| !session.take.is_closed());
-            if sessions.is_empty() {
+            let Some(index) = sessions
+                .iter()
+                .position(|session| session.generation < generation)
+            else {
                 return;
-            }
-            sessions.remove(0)
+            };
+            sessions.remove(index)
         };
         let (reply, taken) = oneshot::channel();
         if oldest.take.send(reply).is_ok()
@@ -740,30 +946,16 @@ async fn handle(
     let request_bytes = body.len();
     drop(body);
     stages.statements = request.statements.len();
-    let (claims, target) = match route {
-        Presented::Admitted(claims) => {
-            attempt!(not_late(deadline));
-            let target = attempt!(gateway.admit(&claims).await.map_err(not_accepting));
-            (claims, target)
-        }
-        Presented::Wake(ticket) => {
-            attempt!(wake(gateway, &ticket, stop, stages, deadline).await)
+    // From here the client may go away: the request is dropped wherever it waits (for a wake, in
+    // the queue, for a login), its place is free for the next, and nothing is sent for it.
+    let mut backend = {
+        let work = admit_and_obtain(gateway, stop, route, &request.password, deadline, stages);
+        tokio::pin!(work);
+        tokio::select! {
+            admitted = &mut work => attempt!(admitted),
+            () = client_gone(socket) => return (Err(client_left()), None),
         }
     };
-    // Admitted without a hold: the database was running when the request arrived.
-    stages.wake_path.get_or_insert("warm");
-    let asked = Asked {
-        claims: &claims,
-        target: &target,
-        password: &request.password,
-        deadline,
-    };
-    let mut backend = attempt!(obtain(gateway, &asked, stages).await);
-    // The session is clean and the statements are not sent yet: a deadline that passed while the
-    // request waited or logged in ends it here, and the session goes back to the pool.
-    if let Err(refusal) = not_late(deadline) {
-        return (Err(refusal), Some((backend, b'I')));
-    }
     {
         let id = &backend.lease.id;
         gateway
@@ -775,6 +967,15 @@ async fn handle(
         metrics.ingress(id, request_bytes);
         metrics.client_activity(id);
     }
+    // The session is clean, marked busy, and the statements are not sent yet: a deadline that
+    // passed while the request waited or logged in, or a client that left, ends it here, and the
+    // session goes back to the pool.
+    if let Err(refusal) = not_late(deadline) {
+        return (Err(refusal), Some((backend, b'I')));
+    }
+    if peer_closed(socket) {
+        return (Err(client_left()), Some((backend, b'I')));
+    }
     let Request {
         password,
         statements,
@@ -783,7 +984,14 @@ async fn handle(
     drop(password);
     let started = Instant::now();
     stages.sent = true;
-    let executed = execute(gateway, &mut backend, &statements, transaction.as_ref()).await;
+    let executed = execute(
+        gateway,
+        &mut backend,
+        &statements,
+        transaction.as_ref(),
+        deadline,
+    )
+    .await;
     stages.query = Some(started.elapsed());
     match executed {
         Ok((Ok(answer), status)) if answer.results == statements.len() => {
@@ -814,6 +1022,65 @@ struct Asked<'a> {
     target: &'a Writer,
     password: &'a Password,
     deadline: Option<tokio::time::Instant>,
+    /// The gateway's stop, which a session that goes back to the pool watches too.
+    stop: &'a watch::Receiver<bool>,
+}
+/// Admits the request on its database's unit, after the hold of a wake if it carries a ticket, and
+/// gives it a session.
+async fn admit_and_obtain(
+    gateway: &Arc<Gateway>,
+    stop: &watch::Receiver<bool>,
+    route: Presented,
+    password: &Password,
+    deadline: Option<tokio::time::Instant>,
+    stages: &mut Stages,
+) -> Result<Backend, Refused> {
+    let (claims, target) = match route {
+        Presented::Admitted(claims) => {
+            not_late(deadline)?;
+            let target = gateway.admit(&claims).await.map_err(not_accepting)?;
+            (claims, target)
+        }
+        Presented::Wake(ticket) => wake(gateway, &ticket, stop, stages, deadline).await?,
+    };
+    // Admitted without a hold: the database was running when the request arrived.
+    stages.wake_path.get_or_insert("warm");
+    let asked = Asked {
+        claims: &claims,
+        target: &target,
+        password,
+        deadline,
+        stop,
+    };
+    obtain(gateway, &asked, stages).await
+}
+/// Resolves when the client has closed its connection (or it failed). Bytes it sends after its
+/// request are none of the gateway's and are read away.
+async fn client_gone(socket: &TcpStream) {
+    let mut byte = [0u8; 1];
+    loop {
+        if socket.readable().await.is_err() {
+            return;
+        }
+        match socket.try_read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
+        }
+    }
+}
+/// Whether the client has closed its connection, as far as the gateway has noticed.
+fn peer_closed(socket: &TcpStream) -> bool {
+    match socket.try_read(&mut [0u8; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+    }
+}
+/// The client left before its statements were sent: nothing was.
+fn client_left() -> Refused {
+    refused("client_gone", "08006", "client disconnected")
 }
 /// The request's start deadline: the Edge's `Pgcf-Start-Within-Ms`, counted from the moment the
 /// gateway received the request. The Edge sends an integer from 1 to the contract's bound or
@@ -1180,23 +1447,45 @@ enum Checkout {
     /// login uses when PostgreSQL asks for the same salt and iterations.
     Missed(Option<Salted>),
 }
-/// Whether a session is still the one the request may use: at the route's generation, on the
-/// route's writer, within its lifetime and with its database still admitting new work. A session
-/// of another generation proved its password before a role change; the route's revision does not
-/// matter, since the page that carries the claim of a wake moves only that.
-async fn current(gateway: &Gateway, backend: &Backend, asked: &Asked<'_>) -> bool {
-    backend.generation == asked.claims.generation
+/// How a session stands to a request.
+enum Fit {
+    /// The route's generation, the route's writer, within its lifetime, and its database still
+    /// admitting new work: the request may use it. (The route's revision does not matter, since
+    /// the page that carries the claim of a wake moves only that.)
+    Fits,
+    /// It logged in before a role or database change the route shows (an older generation), on
+    /// another writer, or it has lived its time: it is ended.
+    Stale,
+    /// It logged in at a newer generation than the route's: the request is the stale one, and
+    /// the session goes on serving the others.
+    Newer,
+}
+async fn fit(gateway: &Gateway, backend: &Backend, asked: &Asked<'_>) -> Fit {
+    if backend.generation > asked.claims.generation {
+        return Fit::Newer;
+    }
+    if backend.generation == asked.claims.generation
         && backend.lease.target == *asked.target
         && backend.authenticated.elapsed() < LIFETIME
         && gateway
             .permits(&asked.claims.db, &backend.lease.target)
             .await
+    {
+        Fit::Fits
+    } else {
+        Fit::Stale
+    }
+}
+/// A session that was taken for a request and is not the request's goes back to the pool, to the
+/// next request that waits for one or to idle.
+fn give_back(gateway: &Arc<Gateway>, backend: Backend, asked: &Asked<'_>) {
+    park(gateway.clone(), backend, asked.stop.clone());
 }
 /// An idle session of the route's database and role on the same writer and at the route's
 /// generation whose verifier the password matches. Only the newest session's verifier is
 /// derived, once (and not at all for a password the gateway proved a moment ago,
 /// [`auth::SALTED`]): the sessions of one role share it unless its password was rotated.
-async fn checkout(gateway: &Gateway, asked: &Asked<'_>) -> Result<Checkout, Refused> {
+async fn checkout(gateway: &Arc<Gateway>, asked: &Asked<'_>) -> Result<Checkout, Refused> {
     let claims = asked.claims;
     let key = (claims.db.clone(), claims.user.clone());
     let newest = {
@@ -1242,10 +1531,14 @@ async fn checkout(gateway: &Gateway, asked: &Asked<'_>) -> Result<Checkout, Refu
         let Ok(backend) = taken.await else {
             continue;
         };
-        if current(gateway, &backend, asked).await {
-            return Ok(Checkout::Taken(Box::new(backend)));
+        match fit(gateway, &backend, asked).await {
+            Fit::Fits => return Ok(Checkout::Taken(Box::new(backend))),
+            Fit::Stale => terminate(backend).await,
+            Fit::Newer => {
+                give_back(gateway, backend, asked);
+                break;
+            }
         }
-        terminate(backend).await;
     }
     Ok(Checkout::Missed(Some(salted)))
 }
@@ -1260,53 +1553,91 @@ enum Opened {
 /// A session for the request: an idle one its password matches, or one made within the pair's
 /// room, after the wait that the cap of the pair and PostgreSQL's limit ask of the request. A
 /// request that waits is served in the order it came, with a session another request has finished
-/// with (that session is checked against the request's password like an idle one) or with room
-/// to make one.
+/// with (never one that its password contradicts, and one it cannot be sure of is checked and
+/// goes back to the pool when it is not the request's) or with room to make one.
 async fn obtain(
     gateway: &Arc<Gateway>,
     asked: &Asked<'_>,
     stages: &mut Stages,
 ) -> Result<Backend, Refused> {
     let key = (asked.claims.db.clone(), asked.claims.user.clone());
-    let (mut known, mut front, mut until) = (None, false, None);
+    let (mut known, mut front, mut until, mut verifier) = (None, false, None, None);
     loop {
         not_late(asked.deadline)?;
+        let seen = gateway.sql.parks(&key);
         match checkout(gateway, asked).await? {
             Checkout::Taken(backend) => {
                 stages.pooled = true;
                 return Ok(*backend);
             }
-            Checkout::Missed(salted) => known = salted.or(known),
+            Checkout::Missed(salted) => {
+                if let Some(salted) = &salted {
+                    verifier = Some(salted.verifier());
+                }
+                known = salted.or(known);
+            }
         }
-        let slot = match gateway
-            .sql
-            .enter(gateway, &key, gateway.sql.idle(&key), front)
+        // What the request's password derives for the role's salt: the sessions that wait for
+        // requests are given to those they do not contradict.
+        if verifier.is_none()
+            && let Some((salt, iterations)) = gateway.sql.salt(&key)
         {
+            let derivation = auth::SALTED.derive(
+                &asked.claims.db,
+                &asked.claims.user,
+                asked.password,
+                salt,
+                iterations,
+            );
+            if let Ok(salted) = before(asked.deadline, derivation).await? {
+                verifier = Some(salted.verifier());
+            }
+        }
+        let asking = Asking {
+            seen,
+            stale: gateway.sql.stale(&key, asked.claims.generation),
+            verifier: verifier.clone(),
+            front,
+        };
+        let slot = match gateway.sql.enter(gateway, &key, asking, Instant::now()) {
             Entry::Room(slot) => slot,
+            Entry::Retry => continue,
             Entry::Full => return Err(queue_full()),
             Entry::Evict => {
-                gateway.sql.evict(&key).await;
+                gateway.sql.evict(&key, asked.claims.generation).await;
                 continue;
             }
             Entry::Wait(wait) => {
                 let until = *until.get_or_insert_with(|| tokio::time::Instant::now() + QUEUE_WAIT);
                 let waited = Instant::now();
-                let granted = gateway.sql.queued(&key, wait, until, asked.deadline).await;
+                let granted = gateway.sql.queued(wait, until, asked.deadline).await;
                 *stages.queue.get_or_insert_default() += waited.elapsed();
                 match granted {
                     Ok(Grant::Room(slot)) => slot,
-                    Ok(Grant::Session(backend)) => {
-                        let usable = reusable(gateway, &backend, asked).await;
-                        if let Ok(true) = usable {
+                    Ok(Grant::Session(backend)) => match serves(gateway, &backend, asked).await {
+                        Ok(Handed::Usable) => {
                             stages.pooled = true;
                             return Ok(*backend);
                         }
-                        terminate(*backend).await;
-                        // The deadline passed while the password was matched.
-                        usable?;
-                        front = true;
-                        continue;
-                    }
+                        Ok(Handed::Dead) => {
+                            terminate(*backend).await;
+                            front = true;
+                            continue;
+                        }
+                        Ok(Handed::Foreign(other)) => {
+                            // Not the request's: the session goes on to the next, and the
+                            // request, which now knows its salt, keeps its place at the front.
+                            give_back(gateway, *backend, asked);
+                            verifier = other.or(verifier);
+                            front = true;
+                            continue;
+                        }
+                        Err(refusal) => {
+                            // The deadline passed while the password was matched.
+                            give_back(gateway, *backend, asked);
+                            return Err(refusal);
+                        }
+                    },
                     Err(Unserved::Deadline) => return Err(deadline_passed()),
                     Err(Unserved::TooLong) => return Err(queue_full()),
                 }
@@ -1320,15 +1651,28 @@ async fn obtain(
         }
     }
 }
-/// Whether a session handed to a waiting request is one it may use: the password it logged in with
-/// is the request's, and the session is current.
-async fn reusable(
+/// What a request finds in a session it was handed.
+enum Handed {
+    /// Its own: the password it logged in with is the request's, and it fits.
+    Usable,
+    /// Stale: it is ended.
+    Dead,
+    /// Another password's, or a newer generation's: it is not the request's. The verifier the
+    /// request's password derives for the session's salt, when there was one to derive.
+    Foreign(Option<Verifier>),
+}
+async fn serves(
     gateway: &Gateway,
     backend: &Backend,
     asked: &Asked<'_>,
-) -> Result<bool, Refused> {
+) -> Result<Handed, Refused> {
+    match fit(gateway, backend, asked).await {
+        Fit::Stale => return Ok(Handed::Dead),
+        Fit::Newer => return Ok(Handed::Foreign(None)),
+        Fit::Fits => {}
+    }
     let Some(verifier) = &backend.verifier else {
-        return Ok(false);
+        return Ok(Handed::Dead);
     };
     let derivation = auth::SALTED.derive(
         &backend.database,
@@ -1338,9 +1682,14 @@ async fn reusable(
         verifier.iterations,
     );
     let Ok(salted) = before(asked.deadline, derivation).await? else {
-        return Ok(false);
+        return Ok(Handed::Foreign(None));
     };
-    Ok(salted.verifier().same(verifier) && current(gateway, backend, asked).await)
+    let derived = salted.verifier();
+    Ok(if derived.same(verifier) {
+        Handed::Usable
+    } else {
+        Handed::Foreign(Some(derived))
+    })
 }
 /// How long a step may take, and whether the request's deadline is what ends it: the step's own
 /// bound or the deadline, whichever is first.
@@ -1368,6 +1717,7 @@ async fn open(
         target,
         password,
         deadline,
+        ..
     } = *asked;
     let database = &claims.db;
     let capacity = || refused("admission_denied", "53300", "too many connections");
@@ -1425,18 +1775,26 @@ async fn open(
     };
     let authenticating = Instant::now();
     let (limit, by_deadline) = bounded(transport::STARTUP_BOUND, deadline);
-    let authenticated = timeout_at(limit, authenticate(gateway, &mut backend, password, known))
-        .await
-        .unwrap_or_else(|_| {
-            Err(if by_deadline {
-                deadline_passed()
-            } else {
-                connection_failed("startup_timeout")
-            })
-        });
+    let authenticated = timeout_at(
+        limit,
+        authenticate(gateway, &mut backend, password, known, deadline),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(if by_deadline {
+            deadline_passed()
+        } else {
+            connection_failed("startup_timeout")
+        })
+    });
     stages.authentication = Some(authenticating.elapsed());
     match authenticated {
         Ok(verifier) => {
+            if let Some(verifier) = &verifier {
+                gateway
+                    .sql
+                    .learn(&(claims.db.clone(), claims.user.clone()), verifier);
+            }
             backend.verifier = verifier;
             backend.authenticated = Instant::now();
             backend.lease.authenticated();
@@ -1472,6 +1830,7 @@ async fn authenticate(
     backend: &mut Backend,
     password: &Password,
     known: Option<Salted>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Option<Verifier>, Refused> {
     let failed = || connection_failed("postgres_error");
     let protocol = || connection_failed("authentication_protocol");
@@ -1491,10 +1850,11 @@ async fn authenticate(
     bytes.extend_from_slice(&startup);
     // A database that stopped admitting before the guarded write got nothing: it is refused as
     // any request that finds the database not accepting, which an integrator retries by its code.
-    write_guarded(gateway, backend, &bytes)
+    write_guarded(gateway, backend, &bytes, deadline)
         .await
         .map_err(|guard| match guard {
             Guard::Fenced => not_accepting("fenced"),
+            Guard::Late => deadline_passed(),
             Guard::Lost => failed(),
         })?;
     let login = auth::login(
@@ -1548,10 +1908,14 @@ async fn authenticate(
 /// database on its writer; the table is not held while the write waits for PostgreSQL
 /// (`Gateway::write_admitted`). The session is marked busy before each call, which that function
 /// requires: `open` and `handle` mark it, and it stays so until the session is parked.
+///
+/// `deadline`, the request's start deadline, is held to under the table's guard before the first
+/// byte crosses ([`Gateway::write_admitted`]); the cleanup of a session has none.
 async fn write_guarded(
     gateway: &Gateway,
     backend: &mut Backend,
     bytes: &[u8],
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<(), Guard> {
     let Backend {
         lease,
@@ -1560,16 +1924,26 @@ async fn write_guarded(
         ..
     } = backend;
     gateway
-        .write_admitted(&lease.id, database, &lease.target, postgres, bytes)
+        .write_admitted(
+            &lease.id,
+            database,
+            &lease.target,
+            postgres,
+            bytes,
+            deadline,
+        )
         .await
         .map_err(|blocked| match blocked {
             Blocked::Fenced | Blocked::TargetChanged => Guard::Fenced,
+            Blocked::Late => Guard::Late,
             Blocked::Lost => Guard::Lost,
         })
 }
 enum Guard {
     /// Nothing was written.
     Fenced,
+    /// Nothing was written: the request's start deadline had passed.
+    Late,
     /// The write failed: its bytes may have reached PostgreSQL.
     Lost,
 }
@@ -1848,6 +2222,7 @@ async fn execute(
     backend: &mut Backend,
     statements: &[Statement],
     transaction: Option<&Transaction>,
+    start: Option<tokio::time::Instant>,
 ) -> Result<(Result<Answer, Vec<u8>>, u8), Refused> {
     // Taken here, so that no statement of the request can set a longer bound than the gateway's.
     let deadline = tokio::time::Instant::now() + gateway.config.statement_bound;
@@ -1862,9 +2237,10 @@ async fn execute(
         statement(&mut pipeline, "COMMIT", &[], false);
     }
     message(&mut pipeline, b'S', &[]);
-    match write_guarded(gateway, backend, &pipeline).await {
+    match write_guarded(gateway, backend, &pipeline, start).await {
         Ok(()) => {}
         Err(Guard::Fenced) => return Err(not_accepting("fenced")),
+        Err(Guard::Late) => return Err(deadline_passed()),
         Err(Guard::Lost) => return Err(unknown("postgres_error")),
     }
     let answer = Answer::new(
@@ -1962,7 +2338,7 @@ async fn recycle(
     message(&mut cleanup, b'Q', b"DISCARD ALL\0");
     let clean = backend.authenticated.elapsed() < LIFETIME
         && !*stop.borrow()
-        && write_guarded(&gateway, &mut backend, &cleanup)
+        && write_guarded(&gateway, &mut backend, &cleanup, None)
             .await
             .is_ok()
         && timeout(Duration::from_secs(5), async {
@@ -2001,17 +2377,16 @@ fn park(gateway: Arc<Gateway>, backend: Backend, mut stop: watch::Receiver<bool>
         tokio::spawn(terminate(backend));
         return;
     };
-    let mut backend = match gateway.sql.hand_over(&key, Box::new(backend)) {
-        Ok(()) => return,
-        Err(backend) => *backend,
-    };
     let (take, mut request) = oneshot::channel::<oneshot::Sender<Backend>>();
-    {
-        let mut parked = gateway.sql.parked.lock().unwrap();
-        let sessions = parked.entry(key.clone()).or_default();
-        sessions.retain(|session| !session.take.is_closed());
-        sessions.push(Parked { verifier, take });
-    }
+    let parked = Parked {
+        verifier,
+        generation: backend.generation,
+        take,
+    };
+    let mut backend = match gateway.sql.offer(&gateway, &key, Box::new(backend), parked) {
+        Offered::Served => return,
+        Offered::Parked(backend) => *backend,
+    };
     gateway
         .sessions
         .lock()
@@ -2068,6 +2443,130 @@ async fn terminate(mut backend: Backend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{Config, Limits};
+    use pgcf_native_protocol::route::Keyring;
+
+    fn gateway(limits: Limits) -> Arc<Gateway> {
+        Gateway::new(Arc::new(Config {
+            region: "eu-test".into(),
+            node: "nod_aaaaaaaaaaaaaaaaaaaa".into(),
+            keyring: Keyring {
+                active: "test".into(),
+                keys: HashMap::new(),
+            },
+            maximum_memory: 192 << 20,
+            database_memory: 96 << 20,
+            reserve_memory: 96 << 20,
+            guaranteed_memory: 3 << 20,
+            statement_bound: STATEMENT_BOUND,
+            limits,
+        }))
+    }
+    fn key(database: &str, role: &str) -> Key {
+        (database.into(), role.into())
+    }
+    fn asking(seen: u64) -> Asking {
+        Asking {
+            seen,
+            stale: 0,
+            verifier: None,
+            front: false,
+        }
+    }
+    /// A request asks for its place: the room it was given, or the wait it is in.
+    fn room(entry: Entry) -> Slot {
+        match entry {
+            Entry::Room(slot) => slot,
+            _ => panic!("no room"),
+        }
+    }
+    fn wait(entry: Entry) -> Wait {
+        match entry {
+            Entry::Wait(wait) => wait,
+            _ => panic!("no wait"),
+        }
+    }
+
+    #[test]
+    fn the_queues_are_bounded_by_pair_database_and_gateway_and_room_follows_the_waiters() {
+        let now = Instant::now();
+        let limits = Limits {
+            sql_sessions_per_role: 1,
+            waiters: 700,
+            ..Limits::default()
+        };
+        let gateway = gateway(limits);
+        let (mut slots, mut waits) = (Vec::new(), Vec::new());
+        // Each pair has room for one session and 256 waiters; the next request is refused.
+        let mut fill = |database: &str, role: &str, waiters: usize| {
+            let key = key(database, role);
+            slots.push(room(gateway.sql.enter(&gateway, &key, asking(0), now)));
+            for _ in 0..waiters {
+                waits.push(wait(gateway.sql.enter(&gateway, &key, asking(0), now)));
+            }
+            matches!(
+                gateway.sql.enter(&gateway, &key, asking(0), now),
+                Entry::Full
+            )
+        };
+        assert!(fill("db", "one", MAX_WAITERS));
+        // A second role of the database fills the database's 512; a third finds it full.
+        assert!(fill("db", "two", MAX_WAITERS));
+        let third = key("db", "three");
+        let slot = room(gateway.sql.enter(&gateway, &third, asking(0), now));
+        assert!(matches!(
+            gateway.sql.enter(&gateway, &third, asking(0), now),
+            Entry::Full
+        ));
+        // Another database has its own 512, until the gateway's 700 are used: 512 + 188.
+        assert!(fill("other", "one", 188));
+        drop((slot, waits));
+    }
+
+    #[test]
+    fn room_that_grows_without_a_session_ending_goes_to_the_waiters_first_and_a_park_in_between_is_not_missed()
+     {
+        let gateway = gateway(Limits::default());
+        let key = key("db", "app");
+        let now = Instant::now();
+        // Two sessions live, and PostgreSQL showed the pair a limit of two for an hour.
+        let first = room(gateway.sql.enter(&gateway, &key, asking(0), now));
+        let second = room(gateway.sql.enter(&gateway, &key, asking(0), now));
+        gateway
+            .sql
+            .pairs
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .limit = Some((2, now + Duration::from_secs(3600)));
+        let mut first_waiter = wait(gateway.sql.enter(&gateway, &key, asking(0), now));
+        let mut second_waiter = wait(gateway.sql.enter(&gateway, &key, asking(0), now));
+        // The hour has passed and no session ended: a new request asks, and the room of the cap
+        // (four) goes to the two that waited before it takes a place behind them.
+        let later = now + Duration::from_secs(7200);
+        let newcomer = wait(gateway.sql.enter(&gateway, &key, asking(0), later));
+        for waiter in [&mut first_waiter, &mut second_waiter] {
+            assert!(matches!(waiter.grant.try_recv(), Ok(Grant::Room(_))));
+        }
+        assert_eq!(gateway.sql.waiting("db", "app"), 1);
+        // A session that parked after the request noted the count (and so after its look for an
+        // idle one) makes it look again instead of waiting.
+        gateway
+            .sql
+            .pairs
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .parks = 5;
+        assert!(matches!(
+            gateway.sql.enter(&gateway, &key, asking(4), later),
+            Entry::Retry
+        ));
+        drop((first, second, newcomer));
+    }
+
     #[test]
     fn a_json_string_is_as_long_as_its_length_says() {
         let mut text: String = (0u8..0x80).map(char::from).collect();
