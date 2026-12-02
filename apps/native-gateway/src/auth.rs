@@ -11,15 +11,22 @@
 //! for each database: no database can hold both slots, so another database's login always finds
 //! one. One login costs its verifier's iteration count in HMAC rounds, once per derivation, so a
 //! verifier may ask for at most [`MAXIMUM_ITERATIONS`].
+//!
+//! The password itself is never kept. What the gateway may keep, for at most [`CACHE_LIFETIME`],
+//! is the salted password of a login that PostgreSQL proved ([`SALTED`], [`SaltedCache`]): the
+//! requests of a role that follow the first one then cost one HMAC and no PBKDF2.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use pgcf_native_protocol::{constant, startup::error_response};
 use ring::rand::SecureRandom;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, Weak},
-    time::Duration,
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -48,6 +55,158 @@ const DERIVATION_WAIT: Duration = Duration::from_secs(5);
 /// both of the node's. Entries whose share is no longer held are dropped as the next is taken.
 static SHARES: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How long a proved salted password is kept, counted from the moment PostgreSQL proved it. A
+/// pooled session is retired after as long, so a rotated password stops being accepted as soon as
+/// it did before: a hit only spares the derivation of a password that PostgreSQL proved a moment ago.
+pub const CACHE_LIFETIME: Duration = Duration::from_secs(60);
+/// The most salted passwords kept; beyond it the oldest is dropped.
+pub const CACHE_ENTRIES: usize = 4096;
+/// The salted passwords the gateway keeps, shared by the WebSocket and the HTTP login.
+pub static SALTED: LazyLock<SaltedCache> = LazyLock::new(SaltedCache::new);
+
+/// The salted passwords of logins that PostgreSQL proved. An entry is found by the HMAC-SHA-256
+/// of the database, the role, the salt, the iteration count and the password under a key that is
+/// random for this process and never leaves it: no password and no salted password is a key of
+/// the map, the HMAC says nothing about the password to anyone without the key, and the parts
+/// are length-prefixed so that no two inputs give one message. An entry holds the salted password
+/// (zeroized when it is dropped, whether it expired, was pushed out or the cache ended) and when it
+/// was proved; it is never refreshed, so no entry outlives [`CACHE_LIFETIME`]. Only a password that
+/// PostgreSQL proved is kept: a wrong guess never takes a place or pushes a proved one out.
+pub struct SaltedCache {
+    /// None when the system has no random source: nothing is kept then.
+    key: Option<Zeroizing<[u8; 32]>>,
+    entries: Mutex<Entries>,
+    /// The derivations the cache had to run, for the tests and for a measurement.
+    computed: AtomicU64,
+}
+#[derive(Default)]
+struct Entries {
+    by_id: HashMap<[u8; 32], Entry>,
+    /// The ids in the order they were proved, which is also the order they expire in.
+    order: VecDeque<[u8; 32]>,
+}
+struct Entry {
+    salted: Zeroizing<[u8; 32]>,
+    proved: Instant,
+}
+impl SaltedCache {
+    pub fn new() -> Self {
+        let mut key = Zeroizing::new([0u8; 32]);
+        let key = ring::rand::SystemRandom::new()
+            .fill(&mut *key)
+            .ok()
+            .map(|()| key);
+        Self {
+            key,
+            entries: Mutex::new(Entries::default()),
+            computed: AtomicU64::new(0),
+        }
+    }
+    /// The derivations run because the cache did not have the answer.
+    pub fn computed(&self) -> u64 {
+        self.computed.load(Ordering::Relaxed)
+    }
+    fn id(
+        &self,
+        database: &str,
+        role: &str,
+        password: &Password,
+        salt: &[u8],
+        iterations: u32,
+    ) -> Option<[u8; 32]> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key.as_ref()?[..])
+            .expect("HMAC takes any key length");
+        for part in [database.as_bytes(), role.as_bytes(), salt] {
+            mac.update(&(part.len() as u32).to_be_bytes());
+            mac.update(part);
+        }
+        // Fixed width: nothing to prefix.
+        mac.update(&iterations.to_be_bytes());
+        mac.update(&(password.0.len() as u32).to_be_bytes());
+        mac.update(&password.0);
+        Some(mac.finalize().into_bytes().into())
+    }
+    fn find(&self, id: &[u8; 32], now: Instant) -> Option<Zeroizing<[u8; 32]>> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.by_id.get(id)?;
+        (now.saturating_duration_since(entry.proved) < CACHE_LIFETIME)
+            .then(|| Zeroizing::new(*entry.salted))
+    }
+    fn keep(&self, id: [u8; 32], salted: &[u8; 32], now: Instant) {
+        let mut entries = self.entries.lock().unwrap();
+        let Entries { by_id, order } = &mut *entries;
+        // The oldest are the first to expire.
+        while let Some(oldest) = order.front() {
+            let expired = by_id
+                .get(oldest)
+                .is_none_or(|entry| now.saturating_duration_since(entry.proved) >= CACHE_LIFETIME);
+            if !expired {
+                break;
+            }
+            by_id.remove(oldest);
+            order.pop_front();
+        }
+        if by_id.contains_key(&id) {
+            return;
+        }
+        while by_id.len() >= CACHE_ENTRIES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            by_id.remove(&oldest);
+        }
+        order.push_back(id);
+        by_id.insert(
+            id,
+            Entry {
+                salted: Zeroizing::new(*salted),
+                proved: now,
+            },
+        );
+    }
+    /// The salted password of `password` for `salt` and `iterations`: the proved one the cache
+    /// holds, or a derivation, which the cache does not keep until PostgreSQL has proved it
+    /// ([`SaltedCache::remember`]).
+    pub async fn derive(
+        &self,
+        database: &str,
+        role: &str,
+        password: &Password,
+        salt: Vec<u8>,
+        iterations: u32,
+    ) -> Result<Salted, Failure> {
+        let id = self.id(database, role, password, &salt, iterations);
+        let found = || id.and_then(|id| self.find(&id, Instant::now()));
+        if let Some(key) = found() {
+            return Ok(Salted {
+                salt,
+                iterations,
+                key,
+            });
+        }
+        // Another request of the role may prove the same password while this one waits for a
+        // derivation slot: it is looked up again once the slot is held.
+        let (salted, derived) =
+            Salted::derive_unless(database, password, salt, iterations, found).await?;
+        if derived {
+            self.computed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(salted)
+    }
+    /// Keeps the salted password of a login PostgreSQL proved (it answered with the server
+    /// signature of this password's verifier).
+    pub fn remember(&self, database: &str, role: &str, password: &Password, salted: &Salted) {
+        if let Some(id) = self.id(database, role, password, &salted.salt, salted.iterations) {
+            self.keep(id, &salted.key, Instant::now());
+        }
+    }
+}
+impl Default for SaltedCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 fn share_of(database: &str) -> Arc<Semaphore> {
     let mut shares = SHARES.lock().unwrap();
@@ -175,6 +334,21 @@ impl Salted {
         salt: Vec<u8>,
         iterations: u32,
     ) -> Result<Self, Failure> {
+        Ok(
+            Self::derive_unless(database, password, salt, iterations, || None)
+                .await?
+                .0,
+        )
+    }
+    /// As [`Salted::derive`], but `known` is asked once the slots are held: its answer is used
+    /// instead of a derivation. The flag says whether a derivation ran.
+    async fn derive_unless(
+        database: &str,
+        password: &Password,
+        salt: Vec<u8>,
+        iterations: u32,
+        known: impl FnOnce() -> Option<Zeroizing<[u8; 32]>>,
+    ) -> Result<(Self, bool), Failure> {
         if salt.is_empty() || !(1..=MAXIMUM_ITERATIONS).contains(&iterations) {
             return Err("invalid SCRAM salt or iteration count".into());
         }
@@ -186,6 +360,16 @@ impl Salted {
         let permit = timeout(DERIVATION_WAIT, DERIVATIONS.acquire())
             .await
             .map_err(|_| "derivation capacity busy")??;
+        if let Some(key) = known() {
+            return Ok((
+                Self {
+                    salt,
+                    iterations,
+                    key,
+                },
+                false,
+            ));
+        }
         let password = password.0.clone();
         let (salt, key) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -194,11 +378,14 @@ impl Salted {
             (salt, key)
         })
         .await?;
-        Ok(Self {
-            salt,
-            iterations,
-            key,
-        })
+        Ok((
+            Self {
+                salt,
+                iterations,
+                key,
+            },
+            true,
+        ))
     }
     /// What PostgreSQL stores for the password: enough to recognise it, not to recover it.
     pub fn verifier(&self) -> Verifier {
@@ -253,10 +440,12 @@ impl std::fmt::Debug for Verifier {
 /// Logs in to PostgreSQL, whose StartupMessage was written, with the client's password. Only a
 /// PostgreSQL that proves it holds the password's verifier is trusted with the session. `known`,
 /// derived for the same password, is used when PostgreSQL asks for its salt and iterations. The
-/// derivation share is the database's.
+/// derivation share is the database's. The salted password of a password PostgreSQL proved is kept
+/// for `role` of `database` ([`SALTED`]).
 pub async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     postgres: &mut S,
     database: &str,
+    role: &str,
     password: &Password,
     known: Option<Salted>,
 ) -> Result<Login, Failure> {
@@ -267,6 +456,7 @@ pub async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     login_with(
         postgres,
         database,
+        role,
         password,
         &STANDARD.encode(random),
         known,
@@ -277,12 +467,15 @@ pub async fn login<S: AsyncRead + AsyncWrite + Unpin>(
 async fn login_with<S: AsyncRead + AsyncWrite + Unpin>(
     postgres: &mut S,
     database: &str,
+    role: &str,
     password: &Password,
     nonce: &str,
     mut known: Option<Salted>,
 ) -> Result<Login, Failure> {
     let mut backend = Backend::default();
     let mut scram: Option<Scram> = None;
+    // The salted password this exchange answers with, kept once PostgreSQL has proved it.
+    let mut answered: Option<Salted> = None;
     loop {
         let (tag, body) = backend.message(postgres).await?;
         if tag == b'E' {
@@ -322,13 +515,24 @@ async fn login_with<S: AsyncRead + AsyncWrite + Unpin>(
                 let (salt, iterations) = started.server_first(data)?;
                 let salted = match known.take() {
                     Some(known) if known.salt == salt && known.iterations == iterations => known,
-                    _ => Salted::derive(database, password, salt, iterations).await?,
+                    _ => {
+                        SALTED
+                            .derive(database, role, password, salt, iterations)
+                            .await?
+                    }
                 };
                 let response = started.client_final(&salted, data);
                 postgres.write_all(&response).await?;
                 postgres.flush().await?;
+                answered = Some(salted);
             }
-            (12, Some(started)) if !started.verified => started.verify(data)?,
+            (12, Some(started)) if !started.verified => {
+                started.verify(data)?;
+                // PostgreSQL holds this password's verifier: its salted password is worth keeping.
+                if let Some(salted) = &answered {
+                    SALTED.remember(database, role, password, salted);
+                }
+            }
             _ => return Err("unexpected authentication request".into()),
         }
     }
@@ -764,6 +968,7 @@ mod tests {
         let login = login_with(
             &mut gateway,
             "db",
+            "app",
             &password(b"pencil"),
             "rOprNGfwEbeRWgbNEkqO",
             None,
@@ -835,6 +1040,67 @@ mod tests {
         let (login, written) = exchange(vec![frame(b'R', b"\0\0\0\x0aOTHER\0\0")]).await;
         assert!(login.is_err());
         assert!(written.is_empty());
+    }
+
+    async fn derive(
+        cache: &SaltedCache,
+        database: &str,
+        role: &str,
+        password: &Password,
+        salt: &[u8],
+        iterations: u32,
+    ) -> Salted {
+        cache
+            .derive(database, role, password, salt.to_vec(), iterations)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_proved_salted_password_is_derived_once_and_no_other_input_ever_finds_it() {
+        let cache = SaltedCache::new();
+        let salt = b"pgcf-test-salt".to_vec();
+        let pencil = password(b"pencil");
+        let first = derive(&cache, "db", "app", &pencil, &salt, 4096).await;
+        // A derivation PostgreSQL did not prove is not kept.
+        derive(&cache, "db", "app", &pencil, &salt, 4096).await;
+        assert_eq!(cache.computed(), 2);
+        cache.remember("db", "app", &pencil, &first);
+        // One hundred requests of the role cost no derivation, and each gets the same answer.
+        for _ in 0..100 {
+            let hit = derive(&cache, "db", "app", &pencil, &salt, 4096).await;
+            assert!(hit.verifier().same(&first.verifier()));
+        }
+        assert_eq!(cache.computed(), 2);
+        // Nothing but the same database, role, salt, iteration count and password finds it: a
+        // changed password never matches, and neither does a field moved across a boundary.
+        let changed = derive(&cache, "db", "app", &password(b"pencil2"), &salt, 4096).await;
+        assert!(!changed.verifier().same(&first.verifier()));
+        derive(&cache, "db2", "app", &pencil, &salt, 4096).await;
+        derive(&cache, "db", "app2", &pencil, &salt, 4096).await;
+        derive(&cache, "d", "bapp", &pencil, &salt, 4096).await;
+        derive(&cache, "db", "app", &pencil, b"pgcf-test-salt2", 4096).await;
+        derive(&cache, "db", "app", &pencil, &salt, 4097).await;
+        assert_eq!(cache.computed(), 8);
+        // An entry is gone a minute after it was proved, and the oldest make room beyond 4096.
+        let id = cache.id("db", "app", &pencil, &salt, 4096).unwrap();
+        let proved = Instant::now();
+        assert!(cache.find(&id, proved + CACHE_LIFETIME / 2).is_some());
+        assert!(cache.find(&id, proved + CACHE_LIFETIME).is_none());
+        for number in 0..=CACHE_ENTRIES as u32 {
+            let mut other = [0u8; 32];
+            other[..4].copy_from_slice(&number.to_be_bytes());
+            cache.keep(other, &[9; 32], proved + Duration::from_millis(1));
+        }
+        assert_eq!(cache.entries.lock().unwrap().by_id.len(), CACHE_ENTRIES);
+        assert!(cache.find(&id, proved + Duration::from_secs(1)).is_none());
+        let mut newest = [0u8; 32];
+        newest[..4].copy_from_slice(&(CACHE_ENTRIES as u32).to_be_bytes());
+        assert!(
+            cache
+                .find(&newest, proved + Duration::from_secs(1))
+                .is_some()
+        );
     }
 
     #[test]

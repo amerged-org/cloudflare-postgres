@@ -53,6 +53,74 @@ pub const WAKE_BOUND: Duration = Duration::from_millis(wake::WAKE_BOUND_MS);
 const MAX_HELD_PIPELINED_BYTES: usize = 64 * 1024;
 /// The time one write of frontend bytes to PostgreSQL may take.
 pub(crate) const WRITE_BOUND: Duration = Duration::from_secs(10);
+/// What the size of the node sets: how many sessions the gateway serves in all, how many
+/// connections it reads a request from at once, and how many PostgreSQL sessions HTTP SQL may hold
+/// for one database and role. The node agent writes them from the node's memory and cores
+/// (`gateway_environment`); without them the gateway runs with the values of [`Limits::default`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The sessions of all databases.
+    pub total_sessions: usize,
+    /// The connections whose request is being read at one time.
+    pub handshakes: usize,
+    /// The PostgreSQL sessions HTTP SQL holds for one database and role.
+    pub sql_sessions_per_role: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            total_sessions: constant("DEFAULT_TOTAL_CONNECTION_LIMIT") as usize,
+            handshakes: HANDSHAKES,
+            sql_sessions_per_role: crate::sql::SESSIONS_PER_ROLE,
+        }
+    }
+}
+/// The environment variable of each limit and the values it may take.
+pub const TOTAL_SESSIONS_VARIABLE: &str = "PGCF_GATEWAY_TOTAL_SESSIONS";
+pub const HANDSHAKES_VARIABLE: &str = "PGCF_GATEWAY_HANDSHAKES";
+pub const SQL_SESSIONS_VARIABLE: &str = "PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE";
+/// Each session holds two descriptors (the client's and PostgreSQL's) of the 65,536 the unit may
+/// open, and the rest are for the listener, the agent's socket and the requests being read.
+pub const MAX_TOTAL_SESSIONS: usize = 30_000;
+pub const MAX_HANDSHAKES: usize = 4_096;
+pub const MAX_SQL_SESSIONS_PER_ROLE: usize = 32;
+impl Limits {
+    /// The limits the environment names; a variable that is not set keeps its default. A variable
+    /// that is no plain positive number within its bounds is refused by name (never by value).
+    pub fn from_environment(
+        variable: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, &'static str> {
+        let read = |name: &'static str, default: usize, most: usize| match variable(name) {
+            None => Ok(default),
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= 9
+                    && value.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|number| (1..=most).contains(number))
+                    .ok_or(name)
+            }
+            Some(_) => Err(name),
+        };
+        let default = Self::default();
+        Ok(Self {
+            total_sessions: read(
+                TOTAL_SESSIONS_VARIABLE,
+                default.total_sessions,
+                MAX_TOTAL_SESSIONS,
+            )?,
+            handshakes: read(HANDSHAKES_VARIABLE, default.handshakes, MAX_HANDSHAKES)?,
+            sql_sessions_per_role: read(
+                SQL_SESSIONS_VARIABLE,
+                default.sql_sessions_per_role,
+                MAX_SQL_SESSIONS_PER_ROLE,
+            )?,
+        })
+    }
+}
 pub struct Config {
     pub region: String,
     /// The node this gateway serves; its keyring verifies only the routes made for it.
@@ -68,6 +136,8 @@ pub struct Config {
     pub guaranteed_memory: usize,
     /// How long one HTTP SQL request's statements may run before the gateway cancels them.
     pub statement_bound: Duration,
+    /// The caps that follow the node's size.
+    pub limits: Limits,
 }
 pub(crate) struct Admission {
     pub(crate) replay: ReplayCache,
@@ -191,7 +261,7 @@ impl Gateway {
         {
             return Err(429);
         }
-        if admission.total >= constant("DEFAULT_TOTAL_CONNECTION_LIMIT") as usize {
+        if admission.total >= self.config.limits.total_sessions {
             return Err(503);
         }
         let id = format!("{}/{}", claims.db, claims.cid);
@@ -636,7 +706,7 @@ pub async fn serve(
     bound: Duration,
     first_table: Duration,
 ) -> std::io::Result<()> {
-    let pending = Arc::new(Semaphore::new(HANDSHAKES));
+    let pending = Arc::new(Semaphore::new(gateway.config.limits.handshakes));
     let mut sessions = JoinSet::new();
     tokio::pin!(shutdown);
     let stopped = tokio::select! {
@@ -1324,7 +1394,7 @@ async fn run_session(
         let mut held = None;
         if let Some(password) = password {
             let login = tokio::select! {
-                login=timeout(STARTUP_BOUND,auth::login(&mut postgres,&claims.db,&password,None))=>login.map_err(|_|"startup_timeout").and_then(|login|login.map_err(|_|"postgres_error")),
+                login=timeout(STARTUP_BOUND,auth::login(&mut postgres,&claims.db,&claims.user,&password,None))=>login.map_err(|_|"startup_timeout").and_then(|login|login.map_err(|_|"postgres_error")),
                 _=stop.changed()=>Err("gateway_draining"),
                 _=interrupted(actions)=>Err("fenced"),
             };
@@ -1952,8 +2022,8 @@ mod tests {
     const DATABASE: &str = "aaaaaaaaaaaaaaaaaaaa";
     const INSTANCE: &str = "0f6c2d8e-5b7a-4c1e-9a3b-2d4e6f8a0b1c";
 
-    fn gateway() -> Arc<Gateway> {
-        Gateway::new(Arc::new(Config {
+    fn gateway_config() -> Config {
+        Config {
             region: "eu-test".into(),
             node: "nod_aaaaaaaaaaaaaaaaaaaa".into(),
             keyring: Keyring {
@@ -1965,7 +2035,19 @@ mod tests {
             reserve_memory: 96 << 20,
             guaranteed_memory: 3 << 20,
             statement_bound: crate::sql::STATEMENT_BOUND,
-        }))
+            limits: Limits::default(),
+        }
+    }
+    fn gateway() -> Arc<Gateway> {
+        Gateway::new(Arc::new(gateway_config()))
+    }
+    fn writer() -> Writer {
+        Writer {
+            socket: "/run/pgcf/aaaaaaaaaaaaaaaaaaaa/.s.PGSQL.5432".into(),
+            uid: 61_001,
+            pid: 100,
+            instance: INSTANCE.into(),
+        }
     }
     fn route(route_revision: u64) -> Route {
         Route {
@@ -1992,6 +2074,86 @@ mod tests {
         assert!(gateway.begin_authentication(DATABASE).is_ok());
         drop(held);
         assert!(gateway.admission.lock().unwrap().unauthenticated.is_empty());
+    }
+
+    #[test]
+    fn the_caps_follow_the_environment_and_default_to_the_compiled_values() {
+        let environment = |values: &'static [(&'static str, &'static str)]| {
+            Limits::from_environment(move |name| {
+                values
+                    .iter()
+                    .find(|(variable, _)| *variable == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        // Unset: what the gateway always ran with.
+        let default = environment(&[]).unwrap();
+        assert_eq!(
+            (
+                default.total_sessions,
+                default.handshakes,
+                default.sql_sessions_per_role
+            ),
+            (2_000, 128, 4)
+        );
+        let sized = environment(&[
+            (TOTAL_SESSIONS_VARIABLE, "7281"),
+            (HANDSHAKES_VARIABLE, "256"),
+            (SQL_SESSIONS_VARIABLE, "32"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                sized.total_sessions,
+                sized.handshakes,
+                sized.sql_sessions_per_role
+            ),
+            (7_281, 256, 32)
+        );
+        // A variable that is no plain number within its bounds names itself and nothing else.
+        for (variable, value) in [
+            (SQL_SESSIONS_VARIABLE, "0"),
+            (SQL_SESSIONS_VARIABLE, "33"),
+            (TOTAL_SESSIONS_VARIABLE, "30001"),
+            (HANDSHAKES_VARIABLE, "4097"),
+            (HANDSHAKES_VARIABLE, ""),
+            (HANDSHAKES_VARIABLE, "12 8"),
+            (TOTAL_SESSIONS_VARIABLE, "+2000"),
+            (TOTAL_SESSIONS_VARIABLE, "99999999999999999999"),
+        ] {
+            let values: &'static [(&str, &str)] = Box::leak(Box::new([(variable, value)]));
+            assert_eq!(environment(values), Err(variable), "{variable}={value}");
+        }
+        // The total is the cap of the sessions the gateway reserves.
+        let capped = Gateway::new(Arc::new(Config {
+            limits: Limits {
+                total_sessions: 1,
+                ..Limits::default()
+            },
+            ..gateway_config()
+        }));
+        let (first, _) = capped
+            .reserve(
+                &route(7),
+                WireBudget::new(capped.memory.lease(DATABASE)),
+                &writer(),
+                false,
+            )
+            .unwrap();
+        let mut second = route(7);
+        second.cid = "01234567-89ab-4def-8123-000000000002".into();
+        assert_eq!(
+            capped
+                .reserve(
+                    &second,
+                    WireBudget::new(capped.memory.lease(DATABASE)),
+                    &writer(),
+                    true
+                )
+                .err(),
+            Some(503)
+        );
+        drop(first);
     }
 
     fn ticket(route_revision: u64) -> WakeClaims {

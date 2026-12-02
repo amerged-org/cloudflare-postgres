@@ -10,7 +10,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use pgcf_native_gateway::{
     http,
     sessions::Action,
-    transport::{self, Config, Gateway},
+    transport::{self, Config, Gateway, Limits},
 };
 use pgcf_native_protocol::{
     agent::{Database, Mode, Writer},
@@ -259,6 +259,43 @@ async fn scram(stream: &mut UnixStream, password: &str) -> Result<bool, Failure>
     send(stream, b'R', &done).await?;
     Ok(true)
 }
+/// PostgreSQL's connection limit of the role, as the double enforces it: a session that would be
+/// the one beyond it logs in and is then refused 53300, as PostgreSQL does.
+struct RoleLimit {
+    /// The most sessions the role may have; none means no limit.
+    limit: AtomicUsize,
+    open: AtomicUsize,
+    /// The most sessions that were open at once.
+    peak: AtomicUsize,
+    refused: AtomicUsize,
+}
+impl RoleLimit {
+    fn new() -> Self {
+        Self {
+            limit: AtomicUsize::new(usize::MAX),
+            open: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+        }
+    }
+    /// The session's place, or none when the role is at its limit.
+    fn admit(self: &Arc<Self>) -> Option<Counted> {
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        if open > self.limit.load(Ordering::SeqCst) {
+            self.open.fetch_sub(1, Ordering::SeqCst);
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        self.peak.fetch_max(open, Ordering::SeqCst);
+        Some(Counted(self.clone()))
+    }
+}
+struct Counted(Arc<RoleLimit>);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// How the double authenticates a session.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Authentication {
@@ -277,11 +314,14 @@ enum Authentication {
 /// starts COPY FROM STDIN, `hang` drops the connection once executed, `big` returns 12 MiB of
 /// rows, `nulls` returns 1,700,000 rows of one NULL (6 bytes each on the wire), `stall` sends one
 /// row of as many bytes as its parameter says and then neither CommandComplete nor ReadyForQuery.
+/// `select sleep` takes 100 ms and `select hold` waits until the test opens `hold`.
 async fn postgres_session(
     mut stream: UnixStream,
     journal: Journal,
     authentication: Authentication,
     mut gate: watch::Receiver<bool>,
+    mut hold: watch::Receiver<bool>,
+    roles: Arc<RoleLimit>,
 ) -> Result<(), Failure> {
     let length = stream.read_u32().await? as usize;
     let mut startup = vec![0; length - 4];
@@ -330,6 +370,18 @@ async fn postgres_session(
     }
     journal.push("auth:ok".into());
     send(&mut stream, b'R', &0u32.to_be_bytes()).await?;
+    // The role's connection limit is checked after the password, as PostgreSQL checks it.
+    let Some(_counted) = roles.admit() else {
+        journal.push("auth:limit".into());
+        let body = error(
+            "FATAL",
+            "53300",
+            "too many connections for role \"app\"",
+            &[],
+        );
+        send(&mut stream, b'E', &body).await?;
+        return Ok(());
+    };
     send(&mut stream, b'S', b"server_version\x0017.6\0").await?;
     send(&mut stream, b'K', &[0, 0, 0, 1, 0, 0, 0, 2]).await?;
     send(&mut stream, b'Z', b"I").await?;
@@ -439,6 +491,12 @@ async fn postgres_session(
                         send(&mut stream, b'C', &complete("COMMIT")).await?;
                     }
                     q if q.starts_with("select") => {
+                        if q == "select sleep" {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        if q == "select hold" {
+                            hold.wait_for(|open| *open).await?;
+                        }
                         let values: Vec<Option<&[u8]>> = if params.is_empty() {
                             vec![Some(b"1")]
                         } else {
@@ -510,6 +568,10 @@ struct Fixture {
     authentication: Arc<Mutex<Authentication>>,
     /// While it is closed, the double does not answer a StartupMessage.
     gate: watch::Sender<bool>,
+    /// While it is closed, `select hold` does not complete.
+    hold: watch::Sender<bool>,
+    /// The role's connection limit of the double.
+    roles: Arc<RoleLimit>,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     _directory: Directory,
@@ -528,6 +590,15 @@ impl Fixture {
     }
     /// As `sized`, with the statement bound of the gateway given.
     async fn bounded(mode: Mode, memory: [usize; 4], statement_bound: Duration) -> Self {
+        Self::configured(mode, memory, statement_bound, Limits::default()).await
+    }
+    /// As `bounded`, with the caps of the gateway given.
+    async fn configured(
+        mode: Mode,
+        memory: [usize; 4],
+        statement_bound: Duration,
+        limits: Limits,
+    ) -> Self {
         let directory = Directory::new("sql");
         let socket = directory.path().join(".s.PGSQL.5432");
         let upstream = UnixListener::bind(&socket).unwrap();
@@ -550,6 +621,7 @@ impl Fixture {
             reserve_memory: memory[2],
             guaranteed_memory: memory[3],
             statement_bound,
+            limits,
         }));
         gateway
             .table
@@ -563,6 +635,9 @@ impl Fixture {
         let authentication = Arc::new(Mutex::new(Authentication::Scram));
         let asks = authentication.clone();
         let (gate, open) = watch::channel(true);
+        let (hold, held) = watch::channel(true);
+        let roles = Arc::new(RoleLimit::new());
+        let limited = roles.clone();
         let mut shutdown = receiver.clone();
         let upstream_task = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
@@ -573,7 +648,8 @@ impl Fixture {
                         let (stream, _) = accepted.unwrap();
                         counted.fetch_add(1, Ordering::SeqCst);
                         let (journal, authentication, open) = (recorder.clone(), *asks.lock().unwrap(), open.clone());
-                        tasks.spawn(async move { let _ = postgres_session(stream, journal, authentication, open).await; });
+                        let (held, roles) = (held.clone(), limited.clone());
+                        tasks.spawn(async move { let _ = postgres_session(stream, journal, authentication, open, held, roles).await; });
                     }
                 }
             }
@@ -606,6 +682,8 @@ impl Fixture {
             journal,
             authentication,
             gate,
+            hold,
+            roles,
             stop,
             tasks: vec![upstream_task, gateway_task],
             _directory: directory,
@@ -642,8 +720,12 @@ async fn post(port: u16, route: &str, body: &[u8]) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap())
 }
 async fn post_bytes(port: u16, route: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    post_with(port, route, body, "").await
+}
+/// One `POST /sql` with more header lines, each ended by CRLF, such as the Edge's start deadline.
+async fn post_with(port: u16, route: &str, body: &[u8], extra: &str) -> (u16, Vec<u8>) {
     let mut request = format!(
-        "POST /sql HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PGCF-Route: {route}\r\n\r\n",
+        "POST /sql HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PGCF-Route: {route}\r\n{extra}\r\n",
         body.len()
     )
     .into_bytes();
@@ -957,6 +1039,14 @@ async fn copy_and_an_oversized_result_close_the_session() {
     fixture.idle(0).await;
     fixture.stop().await;
 }
+/// The caps of a gateway that lets one role hold many sessions, for the tests of the limits that
+/// bind before the pair's cap does.
+fn many_sessions() -> Limits {
+    Limits {
+        sql_sessions_per_role: 32,
+        ..Limits::default()
+    }
+}
 /// Stalls requests of `database` until the gateway refuses one; the others stay held.
 async fn stall_until_refused(
     fixture: &Fixture,
@@ -999,7 +1089,13 @@ async fn two_stalled_databases_leave_another_database_its_sessions() {
     // each is a row of 160 KiB in a buffer of twice that, beside 144 KiB of session. The budgets
     // are the defaults in proportion: the database cap and the reserve are half of the total, and
     // the guaranteed share is 1 MiB.
-    let fixture = Fixture::sized(Mode::Running, [4 << 20, 2 << 20, 2 << 20, 1 << 20]).await;
+    let fixture = Fixture::configured(
+        Mode::Running,
+        [4 << 20, 2 << 20, 2 << 20, 1 << 20],
+        pgcf_native_gateway::sql::STATEMENT_BOUND,
+        many_sessions(),
+    )
+    .await;
     let (second, third) = ("bbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccc");
     fixture.gateway.table.write().await.replace(
         [DATABASE, second, third]
@@ -1429,7 +1525,13 @@ async fn a_statement_past_its_bound_is_cancelled_and_answered_as_unknown() {
 }
 #[tokio::test]
 async fn a_database_refuses_a_session_beyond_its_unauthenticated_limit_before_it_dials() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::configured(
+        Mode::Running,
+        [192 << 20, 96 << 20, 96 << 20, 3 << 20],
+        pgcf_native_gateway::sql::STATEMENT_BOUND,
+        many_sessions(),
+    )
+    .await;
     // While the gate is closed the double answers no StartupMessage: these sessions stay
     // unauthenticated and hold their count.
     fixture.gate.send(false).unwrap();
@@ -1461,5 +1563,150 @@ async fn a_database_refuses_a_session_beyond_its_unauthenticated_limit_before_it
     for task in held {
         assert_eq!(task.await.unwrap().0, 200);
     }
+    fixture.stop().await;
+}
+#[tokio::test]
+async fn twenty_requests_on_a_role_at_its_limit_all_succeed_with_no_more_backends_than_the_limit() {
+    // The role may have three sessions, the gateway's cap is four: PostgreSQL refuses the fourth,
+    // the gateway learns the limit while the three are in use, and the other requests wait for a
+    // session instead of failing.
+    let fixture = Fixture::new().await;
+    fixture.roles.limit.store(3, Ordering::SeqCst);
+    let request = body(PASSWORD, &[("select sleep", json!([]))], None);
+    let routes: Vec<String> = (200..220).map(route).collect();
+    let answers =
+        futures_util::future::join_all(routes.iter().map(|route| fixture.sql(route, &request)))
+            .await;
+    for (status, answer) in &answers {
+        assert_eq!(*status, 200, "{answer}");
+    }
+    assert_eq!(fixture.journal.count("execute:select sleep"), 20);
+    assert_eq!(fixture.roles.peak.load(Ordering::SeqCst), 3);
+    // One refusal taught the limit; the sessions that finished went to the waiting requests.
+    assert!(fixture.roles.refused.load(Ordering::SeqCst) <= 1);
+    fixture.stop().await;
+}
+#[tokio::test]
+async fn a_full_queue_answers_53300_before_anything_is_sent_and_the_waiters_are_served_in_turn() {
+    let limits = Limits {
+        sql_sessions_per_role: 1,
+        ..Limits::default()
+    };
+    let fixture = Fixture::configured(
+        Mode::Running,
+        [192 << 20, 96 << 20, 96 << 20, 3 << 20],
+        pgcf_native_gateway::sql::STATEMENT_BOUND,
+        limits,
+    )
+    .await;
+    // The only session of the role is busy with a statement that waits for the test.
+    fixture.hold.send(false).unwrap();
+    let port = fixture.port;
+    let holding = body(PASSWORD, &[("select hold", json!([]))], None).to_string();
+    let first = tokio::spawn(async move { post(port, &route(300), holding.as_bytes()).await });
+    timeout(Duration::from_secs(5), async {
+        while fixture.journal.count("execute:select hold") != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first request reached PostgreSQL");
+    let waiting = body(PASSWORD, &[("select $1", json!(["waited"]))], None).to_string();
+    let waiters: Vec<_> = (0..pgcf_native_gateway::sql::MAX_WAITERS)
+        .map(|n| {
+            let request = waiting.clone();
+            tokio::spawn(async move { post(port, &route(400 + n), request.as_bytes()).await })
+        })
+        .collect();
+    timeout(Duration::from_secs(10), async {
+        while fixture.gateway.sql.waiting(DATABASE, "app") != pgcf_native_gateway::sql::MAX_WAITERS
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queue filled");
+    // One more finds the queue full and is refused before anything was sent for it.
+    let sent = fixture
+        .journal
+        .entries()
+        .iter()
+        .filter(|entry| entry.starts_with("parse:"))
+        .count();
+    let (status, answer) = fixture
+        .sql(&route(999), &body(PASSWORD, &[("select", json!([]))], None))
+        .await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["code"], "53300");
+    assert_eq!(
+        answer["message"],
+        "too many connections (pgcf: sql_queue_full)"
+    );
+    assert_eq!(
+        fixture
+            .journal
+            .entries()
+            .iter()
+            .filter(|entry| entry.starts_with("parse:"))
+            .count(),
+        sent
+    );
+    // The session comes back and serves every waiter in turn, with no second backend.
+    fixture.hold.send(true).unwrap();
+    assert_eq!(first.await.unwrap().0, 200);
+    for waiter in waiters {
+        let (status, answer) = waiter.await.unwrap();
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["rows"], json!([["waited"]]));
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    fixture.stop().await;
+}
+#[tokio::test]
+async fn a_write_whose_start_deadline_passes_while_it_waits_is_never_sent() {
+    let deadline = "Pgcf-Start-Within-Ms: 300\r\n";
+    let message = "request deadline passed before it was sent (pgcf: deadline)";
+    let write = body(PASSWORD, &[("insert", json!([]))], None).to_string();
+    // During the login: PostgreSQL does not answer the StartupMessage until the test says so.
+    let fixture = Fixture::new().await;
+    fixture.gate.send(false).unwrap();
+    let (status, answer) = post_with(fixture.port, &route(500), write.as_bytes(), deadline).await;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        (status, &answer["code"]),
+        (400, &json!("57P03")),
+        "{answer}"
+    );
+    assert_eq!(answer["message"], message);
+    // The login goes on after the deadline: no statement of the request follows it.
+    fixture.gate.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fixture
+            .journal
+            .entries()
+            .iter()
+            .all(|entry| !entry.contains("insert")),
+        "{:?}",
+        fixture.journal.entries()
+    );
+    fixture.stop().await;
+    // During the hold of a wake: the unit never starts, and no connection to PostgreSQL is made.
+    let fixture = Fixture::with(Mode::Sleeping).await;
+    let (status, answer) = post_with(
+        fixture.port,
+        &wake_token(501, 2),
+        write.as_bytes(),
+        deadline,
+    )
+    .await;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(
+        (status, &answer["code"]),
+        (400, &json!("57P03")),
+        "{answer}"
+    );
+    assert_eq!(answer["message"], message);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     fixture.stop().await;
 }

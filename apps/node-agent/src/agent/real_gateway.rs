@@ -78,6 +78,7 @@ impl Front {
             reserve_memory: 96 << 20,
             guaranteed_memory: 3 << 20,
             statement_bound: pgcf_native_gateway::sql::STATEMENT_BOUND,
+            limits: pgcf_native_gateway::transport::Limits::default(),
         }));
         let (stop, receiver) = watch::channel(false);
         let channel = tokio::spawn(local::synchronize(
