@@ -48,6 +48,8 @@ export const publicRouteErrors: Readonly<Record<string, readonly number[]>> = {
   "POST /v1/databases/{id}/roles/{name}/reset-password": [
     400, 401, 403, 404, 409, 500,
   ],
+  // 400: the owner, or a limit above the size class's max_connections; 409: a change in progress.
+  "PATCH /v1/databases/{id}/roles/{name}": [400, 401, 403, 404, 409, 500],
   // 400: the owner; 409: a member_of target, a change in progress.
   "DELETE /v1/databases/{id}/roles/{name}": [400, 401, 403, 404, 409, 500],
   "GET /v1/databases/{id}/roles/{name}/connection-uri": [400, 401, 404, 500],
@@ -153,6 +155,7 @@ export const idempotentPublicRoutes: ReadonlySet<string> = new Set([
   "POST /v1/databases/{id}/resume",
   "POST /v1/databases/{id}/roles",
   "POST /v1/databases/{id}/roles/{name}/reset-password",
+  "PATCH /v1/databases/{id}/roles/{name}",
   "DELETE /v1/databases/{id}/roles/{name}",
   "POST /v1/costs/node-facts",
   "POST /v1/nodes/additions",
@@ -185,6 +188,7 @@ export const requiredIdempotentPublicRoutes: ReadonlySet<string> = new Set([
   "PUT /v1/databases/{id}/resource-profile",
   "POST /v1/databases/{id}/roles",
   "POST /v1/databases/{id}/roles/{name}/reset-password",
+  "PATCH /v1/databases/{id}/roles/{name}",
   "DELETE /v1/databases/{id}/roles/{name}",
 ]);
 

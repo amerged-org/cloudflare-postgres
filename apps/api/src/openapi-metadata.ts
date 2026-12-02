@@ -155,6 +155,11 @@ export const routeMetadata: Readonly<Record<string, RouteMetadata>> = {
     "Reset a database role password",
     "project",
   ),
+  "PATCH /v1/databases/{id}/roles/{name}": route(
+    "updateDatabaseRole",
+    "Change a database role's connection limit",
+    "project",
+  ),
   "DELETE /v1/databases/{id}/roles/{name}": route(
     "deleteDatabaseRole",
     "Delete a database role",

@@ -38,6 +38,7 @@ import {
   AdmissionFailure,
   admitRoute,
   bounded,
+  callerNetwork,
   edgeShare,
   limitRoute,
   nextIsolateRequest,
@@ -292,6 +293,8 @@ export async function serveSql(
         cid,
         // The Cloudflare location that admitted the request; none on a service binding.
         colo: request.cf?.colo ?? null,
+        // Whose limiter counted it: a service binding (no address) or a public caller.
+        network: callerNetwork(request),
         database_id: target?.database ?? null,
         user: target?.user ?? null,
         region_id: region,

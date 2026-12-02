@@ -752,6 +752,16 @@ export const RoleCreate = z
   });
 export type RoleCreate = z.infer<typeof RoleCreate>;
 
+/** What can change on a live role: its connection limit. */
+export const RoleUpdate = z
+  .strictObject({
+    connection_limit: RoleConnectionLimit.describe(
+      "PostgreSQL CONNECTION LIMIT: at least 1 and at most the `max_connections` of the database's size class.",
+    ),
+  })
+  .meta({ id: "RoleUpdate", examples: [{ connection_limit: 10 }] });
+export type RoleUpdate = z.infer<typeof RoleUpdate>;
+
 /** The password is part of `uri` only for integrator keys; admin keys never see passwords. */
 export const ConnectionUri = z
   .strictObject({

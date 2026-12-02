@@ -8,6 +8,7 @@ import {
   admitRoute,
   refusal,
   bounded,
+  callerNetwork,
   edgeShare,
   nextIsolateRequest,
   type AdmissionTimings,
@@ -160,6 +161,8 @@ export default {
           cid,
           // The Cloudflare location that admitted the connection; none on a service binding.
           colo: request.cf?.colo ?? null,
+          // Whose limiter counted it: a service binding (no address) or a public caller.
+          network: callerNetwork(request),
           database_id: hints?.database ?? null,
           user: hints?.user ?? null,
           region_id: region,

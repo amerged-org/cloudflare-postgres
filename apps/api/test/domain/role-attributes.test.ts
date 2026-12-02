@@ -36,6 +36,22 @@ const createRole = (
     body,
     idempotency ?? undefined,
   );
+/** `null` sends no Idempotency-Key. */
+const updateRole = (
+  f: Fixture,
+  id: string,
+  name: string,
+  limit: unknown,
+  idempotency: string | null = key(),
+  as: string = f.integrator,
+) =>
+  request(
+    `/v1/databases/${id}/roles/${name}`,
+    as,
+    "PATCH",
+    { connection_limit: limit },
+    idempotency ?? undefined,
+  );
 const listRoles = async (f: Fixture, id: string) =>
   listEnvelope(Role).parse(
     await (await request(`/v1/databases/${id}/roles`, f.integrator)).json(),
@@ -278,6 +294,97 @@ describe("role attributes", () => {
       ).status,
     ).toBe(400);
     expect(await listRoles(f, id)).toHaveLength(1);
+  });
+
+  it("changes a role's connection limit through a new revision of the same password and treats an equal limit as no change", async () => {
+    const f = await fixture(),
+      id = await database(f);
+    expect(
+      (await createRole(f, id, { name: "runtime", connection_limit: 5 }))
+        .status,
+    ).toBe(201);
+    const runtime = async () =>
+      (await desiredRoles(f, id)).find(
+        (role) => (role as { name: string }).name === "runtime",
+      ) as { revision: number; password: string; connection_limit: number };
+    const generation = async () =>
+      env.DB.prepare("SELECT generation FROM databases WHERE id=?")
+        .bind(id)
+        .first<number>("generation");
+    const before = await runtime(),
+      generationBefore = await generation();
+    const changed = await updateRole(f, id, "runtime", 10);
+    expect(changed.status).toBe(200);
+    expect(Role.parse(await changed.json())).toMatchObject({
+      name: "runtime",
+      connection_limit: 10,
+      password_revision: 2,
+    });
+    // The node applies a role when its revision moves; the password it applies is the old one.
+    expect(await runtime()).toEqual({
+      ...before,
+      connection_limit: 10,
+      revision: before.revision + 1,
+    });
+    expect(await generation()).toBe(generationBefore! + 1);
+    const audited = async () =>
+      env.DB.prepare(
+        "SELECT COUNT(*) count FROM audit_events WHERE method='PATCH' AND route='/v1/databases/{id}/roles/{name}'",
+      ).first<number>("count");
+    const auditedBefore = await audited();
+    for (const as of [f.integrator, f.admin]) {
+      const same = await updateRole(f, id, "runtime", 10, key(), as);
+      expect(same.status).toBe(200);
+      expect(Role.parse(await same.json())).toMatchObject({
+        connection_limit: 10,
+        password_revision: 2,
+      });
+    }
+    // An administrator key's change is in the audit log like any other role mutation.
+    expect(await audited()).toBe(auditedBefore! + 1);
+    expect(await generation()).toBe(generationBefore! + 1);
+    expect((await runtime()).revision).toBe(before.revision + 1);
+  });
+
+  it("refuses a connection limit change for an unknown role, the owner, a foreign project, a missing key and values outside 1 to the class's max_connections", async () => {
+    const f = await fixture(),
+      id = await database(f);
+    await createRole(f, id, { name: "runtime", connection_limit: 5 });
+    const generation = async () =>
+      env.DB.prepare("SELECT generation FROM databases WHERE id=?")
+        .bind(id)
+        .first<number>("generation");
+    const generationBefore = await generation();
+    const status = async (response: Response) => {
+      const { error } = (await response.json()) as { error: { code: string } };
+      return [response.status, error.code];
+    };
+    expect(await status(await updateRole(f, id, "nobody", 10))).toEqual([
+      404,
+      "not_found",
+    ]);
+    expect(
+      await status(await updateRole(f, id, "runtime", 10, key(), f.otherKey)),
+    ).toEqual([404, "not_found"]);
+    expect(await status(await updateRole(f, id, "app", 10))).toEqual([
+      400,
+      "invalid_request",
+    ]);
+    expect(await status(await updateRole(f, id, "runtime", 10, null))).toEqual([
+      400,
+      "invalid_request",
+    ]);
+    // The fixture's size class allows 50 connections.
+    for (const limit of [0, -1, 1.5, "10", null, 51, 10001])
+      expect(
+        await status(await updateRole(f, id, "runtime", limit)),
+        String(limit),
+      ).toEqual([400, "invalid_request"]);
+    expect((await updateRole(f, id, "runtime", 50)).status).toBe(200);
+    expect(await generation()).toBe(generationBefore! + 1);
+    expect(
+      (await listRoles(f, id)).find((role) => role.name === "runtime"),
+    ).toMatchObject({ connection_limit: 50, password_revision: 2 });
   });
 
   it("replays a creation with its expiry after the expiry has passed", async () => {
