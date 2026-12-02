@@ -129,6 +129,18 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+/// Makes the process undumpable (no core dump, and no `ptrace` or `/proc/<pid>/mem` for a process
+/// of the same user): the gateway holds salted passwords that are enough to log in as a role.
+#[cfg(target_os = "linux")]
+fn forbid_memory_dumps() {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes plain integers, no pointers, and changes only this
+    // process's dumpable flag.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn forbid_memory_dumps() {}
 #[tokio::main]
 async fn main() {
     if std::env::args_os()
@@ -143,6 +155,7 @@ async fn main() {
         );
         return;
     }
+    forbid_memory_dumps();
     if run().await.is_err() {
         eprintln!("{{\"event\":\"gateway_stopped_with_error\"}}");
         std::process::exit(1);

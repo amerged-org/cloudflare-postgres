@@ -14,7 +14,10 @@
 //!
 //! The password itself is never kept. What the gateway may keep, for at most [`CACHE_LIFETIME`],
 //! is the salted password of a login that PostgreSQL proved ([`SALTED`], [`SaltedCache`]): the
-//! requests of a role that follow the first one then cost one HMAC and no PBKDF2.
+//! requests of a role that follow the first one then cost one HMAC and no PBKDF2. A salted
+//! password is enough to log in as the role (SCRAM), so the cache is bounded in time, in entries
+//! and per database, kept out of line and zeroized, and the unit that runs the gateway forbids
+//! core dumps and swap (`pgcf-gateway.service`) and the process is not dumpable.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use pgcf_native_protocol::{constant, startup::error_response};
@@ -62,17 +65,30 @@ static SHARES: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
 pub const CACHE_LIFETIME: Duration = Duration::from_secs(60);
 /// The most salted passwords kept; beyond it the oldest is dropped.
 pub const CACHE_ENTRIES: usize = 4096;
+/// The most salted passwords of one database; beyond it the database's own oldest is dropped, so
+/// no database pushes another's out.
+pub const CACHE_PER_DATABASE: usize = 256;
+/// How often the expired entries are dropped though nobody asks for them ([`SaltedCache::sweep`]).
+pub const CACHE_SWEEP: Duration = Duration::from_secs(10);
 /// The salted passwords the gateway keeps, shared by the WebSocket and the HTTP login.
 pub static SALTED: LazyLock<SaltedCache> = LazyLock::new(SaltedCache::new);
+
+/// A salted password, out of line: copying a [`Salted`], or moving it through a future, copies
+/// the pointer and leaves one place that holds the bytes, which is wiped when it is dropped.
+type Key = Box<Zeroizing<[u8; 32]>>;
 
 /// The salted passwords of logins that PostgreSQL proved. An entry is found by the HMAC-SHA-256
 /// of the database, the role, the salt, the iteration count and the password under a key that is
 /// random for this process and never leaves it: no password and no salted password is a key of
 /// the map, the HMAC says nothing about the password to anyone without the key, and the parts
 /// are length-prefixed so that no two inputs give one message. An entry holds the salted password
-/// (zeroized when it is dropped, whether it expired, was pushed out or the cache ended) and when it
-/// was proved; it is never refreshed, so no entry outlives [`CACHE_LIFETIME`]. Only a password that
-/// PostgreSQL proved is kept: a wrong guess never takes a place or pushes a proved one out.
+/// out of line in a box that is zeroized when it is dropped (the maps have their full capacity
+/// from the start, so no growth moves or copies a value) and when it was proved; it is never
+/// refreshed, so no entry outlives [`CACHE_LIFETIME`], and an expired one leaves the cache when it
+/// is looked up, when the next one is kept and with each [`SaltedCache::sweep`] (every
+/// [`CACHE_SWEEP`]). Only a password that PostgreSQL proved is kept ([`SaltedCache::remember`]):
+/// a wrong guess never takes a place or pushes a proved one out. The cache is not locked into
+/// memory: the process is not dumpable, and its unit allows no core dump and no swap.
 pub struct SaltedCache {
     /// None when the system has no random source: nothing is kept then.
     key: Option<Zeroizing<[u8; 32]>>,
@@ -80,15 +96,53 @@ pub struct SaltedCache {
     /// The derivations the cache had to run, for the tests and for a measurement.
     computed: AtomicU64,
 }
-#[derive(Default)]
 struct Entries {
     by_id: HashMap<[u8; 32], Entry>,
     /// The ids in the order they were proved, which is also the order they expire in.
     order: VecDeque<[u8; 32]>,
+    /// The entries of each database.
+    per_database: HashMap<String, usize>,
 }
 struct Entry {
-    salted: Zeroizing<[u8; 32]>,
+    salted: Key,
     proved: Instant,
+    database: String,
+}
+impl Entries {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::with_capacity(CACHE_ENTRIES + 1),
+            order: VecDeque::with_capacity(CACHE_ENTRIES + 1),
+            per_database: HashMap::new(),
+        }
+    }
+    /// Forgets an entry; its salted password is wiped as the box is dropped. The caller has taken
+    /// the id out of `order`.
+    fn forget(&mut self, id: &[u8; 32]) {
+        let Some(entry) = self.by_id.remove(id) else {
+            return;
+        };
+        if let Some(count) = self.per_database.get_mut(&entry.database) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_database.remove(&entry.database);
+            }
+        }
+    }
+    /// Drops the entries that expired; the oldest are the first to.
+    fn purge(&mut self, now: Instant) {
+        while let Some(oldest) = self.order.front().copied() {
+            let expired = self
+                .by_id
+                .get(&oldest)
+                .is_none_or(|entry| now.saturating_duration_since(entry.proved) >= CACHE_LIFETIME);
+            if !expired {
+                break;
+            }
+            self.order.pop_front();
+            self.forget(&oldest);
+        }
+    }
 }
 impl SaltedCache {
     pub fn new() -> Self {
@@ -99,7 +153,7 @@ impl SaltedCache {
             .map(|()| key);
         Self {
             key,
-            entries: Mutex::new(Entries::default()),
+            entries: Mutex::new(Entries::new()),
             computed: AtomicU64::new(0),
         }
     }
@@ -127,47 +181,58 @@ impl SaltedCache {
         mac.update(&password.0);
         Some(mac.finalize().into_bytes().into())
     }
-    fn find(&self, id: &[u8; 32], now: Instant) -> Option<Zeroizing<[u8; 32]>> {
-        let entries = self.entries.lock().unwrap();
-        let entry = entries.by_id.get(id)?;
-        (now.saturating_duration_since(entry.proved) < CACHE_LIFETIME)
-            .then(|| Zeroizing::new(*entry.salted))
-    }
-    fn keep(&self, id: [u8; 32], salted: &[u8; 32], now: Instant) {
+    fn find(&self, id: &[u8; 32], now: Instant) -> Option<Key> {
         let mut entries = self.entries.lock().unwrap();
-        let Entries { by_id, order } = &mut *entries;
-        // The oldest are the first to expire.
-        while let Some(oldest) = order.front() {
-            let expired = by_id
-                .get(oldest)
-                .is_none_or(|entry| now.saturating_duration_since(entry.proved) >= CACHE_LIFETIME);
-            if !expired {
-                break;
-            }
-            by_id.remove(oldest);
-            order.pop_front();
-        }
-        if by_id.contains_key(&id) {
+        entries.purge(now);
+        let entry = entries.by_id.get(id)?;
+        Some(Box::new(Zeroizing::new(**entry.salted)))
+    }
+    fn keep(&self, id: [u8; 32], salted: &[u8; 32], database: &str, now: Instant) {
+        let mut entries = self.entries.lock().unwrap();
+        entries.purge(now);
+        if entries.by_id.contains_key(&id) {
             return;
         }
-        while by_id.len() >= CACHE_ENTRIES {
-            let Some(oldest) = order.pop_front() else {
+        // A database that is at its quota gives up its own oldest first.
+        while entries.per_database.get(database).copied().unwrap_or(0) >= CACHE_PER_DATABASE {
+            let Some(position) = entries.order.iter().position(|old| {
+                entries
+                    .by_id
+                    .get(old)
+                    .is_some_and(|entry| entry.database == database)
+            }) else {
                 break;
             };
-            by_id.remove(&oldest);
+            let Some(oldest) = entries.order.remove(position) else {
+                break;
+            };
+            entries.forget(&oldest);
         }
-        order.push_back(id);
-        by_id.insert(
+        while entries.by_id.len() >= CACHE_ENTRIES {
+            let Some(oldest) = entries.order.pop_front() else {
+                break;
+            };
+            entries.forget(&oldest);
+        }
+        entries.order.push_back(id);
+        *entries.per_database.entry(database.to_owned()).or_default() += 1;
+        entries.by_id.insert(
             id,
             Entry {
-                salted: Zeroizing::new(*salted),
+                salted: Box::new(Zeroizing::new(*salted)),
                 proved: now,
+                database: database.to_owned(),
             },
         );
     }
+    /// Drops the entries that expired, whether or not anyone asks for them.
+    pub fn sweep(&self, now: Instant) {
+        self.entries.lock().unwrap().purge(now);
+    }
     /// The salted password of `password` for `salt` and `iterations`: the proved one the cache
     /// holds, or a derivation, which the cache does not keep until PostgreSQL has proved it
-    /// ([`SaltedCache::remember`]).
+    /// ([`SaltedCache::remember`]). It carries the cache's id of its inputs, which `remember`
+    /// holds it to.
     pub async fn derive(
         &self,
         database: &str,
@@ -183,22 +248,28 @@ impl SaltedCache {
                 salt,
                 iterations,
                 key,
+                id,
             });
         }
         // Another request of the role may prove the same password while this one waits for a
         // derivation slot: it is looked up again once the slot is held.
-        let (salted, derived) =
+        let (mut salted, derived) =
             Salted::derive_unless(database, password, salt, iterations, found).await?;
         if derived {
             self.computed.fetch_add(1, Ordering::Relaxed);
         }
+        salted.id = id;
         Ok(salted)
     }
     /// Keeps the salted password of a login PostgreSQL proved (it answered with the server
-    /// signature of this password's verifier).
+    /// signature of this password's verifier), when it was derived by [`SaltedCache::derive`] for
+    /// this very database, role and password: anything else is not kept.
     pub fn remember(&self, database: &str, role: &str, password: &Password, salted: &Salted) {
-        if let Some(id) = self.id(database, role, password, &salted.salt, salted.iterations) {
-            self.keep(id, &salted.key, Instant::now());
+        let id = self.id(database, role, password, &salted.salt, salted.iterations);
+        if let Some(id) = id
+            && salted.id == Some(id)
+        {
+            self.keep(id, &salted.key, database, Instant::now());
         }
     }
 }
@@ -323,7 +394,9 @@ pub fn take_password(rest: &mut Vec<u8>) -> Pipelined {
 pub struct Salted {
     salt: Vec<u8>,
     iterations: u32,
-    key: Zeroizing<[u8; 32]>,
+    key: Key,
+    /// The cache's id of the inputs it was derived for, when [`SaltedCache::derive`] made it.
+    id: Option<[u8; 32]>,
 }
 impl Salted {
     /// Derives it on a blocking thread, holding one of the database's shares and one node slot,
@@ -347,7 +420,7 @@ impl Salted {
         password: &Password,
         salt: Vec<u8>,
         iterations: u32,
-        known: impl FnOnce() -> Option<Zeroizing<[u8; 32]>>,
+        known: impl FnOnce() -> Option<Key>,
     ) -> Result<(Self, bool), Failure> {
         if salt.is_empty() || !(1..=MAXIMUM_ITERATIONS).contains(&iterations) {
             return Err("invalid SCRAM salt or iteration count".into());
@@ -366,6 +439,7 @@ impl Salted {
                     salt,
                     iterations,
                     key,
+                    id: None,
                 },
                 false,
             ));
@@ -383,13 +457,14 @@ impl Salted {
                 salt,
                 iterations,
                 key,
+                id: None,
             },
             true,
         ))
     }
     /// What PostgreSQL stores for the password: enough to recognise it, not to recover it.
     pub fn verifier(&self) -> Verifier {
-        let client_key = Zeroizing::new(hmac(&*self.key, b"Client Key"));
+        let client_key = Zeroizing::new(hmac(&**self.key, b"Client Key"));
         Verifier {
             salt: self.salt.clone(),
             iterations: self.iterations,
@@ -405,6 +480,12 @@ pub struct Verifier {
     stored_key: [u8; 32],
 }
 impl Verifier {
+    /// Whether both were derived with the same salt and iteration count from different
+    /// passwords: the one proves the other password is not the one that logged in. Verifiers of
+    /// another salt say nothing about each other.
+    pub fn contradicts(&self, other: &Verifier) -> bool {
+        self.salt == other.salt && self.iterations == other.iterations && !self.same(other)
+    }
     /// Whether both were derived from the same password, compared in constant time.
     pub fn same(&self, other: &Verifier) -> bool {
         self.salt == other.salt
@@ -603,7 +684,7 @@ impl Scram {
     fn client_final(&mut self, salted: &Salted, server_first: &[u8]) -> Vec<u8> {
         let server_first = String::from_utf8_lossy(server_first);
         let combined = &server_first[2..server_first.find(',').expect("checked server-first")];
-        let client_key = Zeroizing::new(hmac(&*salted.key, b"Client Key"));
+        let client_key = Zeroizing::new(hmac(&**salted.key, b"Client Key"));
         let stored_key = Sha256::digest(client_key.as_slice());
         let without_proof = format!("c=biws,r={combined}");
         let message = format!("{},{server_first},{without_proof}", self.client_first_bare);
@@ -612,7 +693,10 @@ impl Scram {
         for (index, byte) in proof.iter_mut().enumerate() {
             *byte = client_key[index] ^ signature[index];
         }
-        self.server_signature = Some(hmac(&hmac(&*salted.key, b"Server Key"), message.as_bytes()));
+        self.server_signature = Some(hmac(
+            &hmac(&**salted.key, b"Server Key"),
+            message.as_bytes(),
+        ));
         self.verifier = Some(salted.verifier());
         let client_final = format!("{without_proof},p={}", STANDARD.encode(*proof));
         frame(b'p', client_final.as_bytes())
@@ -643,7 +727,7 @@ fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 /// PBKDF2-HMAC-SHA-256 with one 32-byte block: SCRAM's SaltedPassword.
-fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> {
+fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> Key {
     let key = Hmac::<Sha256>::new_from_slice(password).expect("HMAC takes any key length");
     let mut first = key.clone();
     first.update(salt);
@@ -658,7 +742,7 @@ fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[
             *a ^= b;
         }
     }
-    result
+    Box::new(Zeroizing::new(*result))
 }
 fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(body.len() + 5);
@@ -1009,7 +1093,7 @@ mod tests {
         let server_first = std::str::from_utf8(SERVER_FIRST).unwrap();
         let combined = &server_first[2..server_first.find(',').unwrap()];
         let message = format!("n=,r=rOprNGfwEbeRWgbNEkqO,{server_first},c=biws,r={combined}");
-        let server_key = hmac(&*salted_password(b"pencil", &salt, 4096), b"Server Key");
+        let server_key = hmac(&**salted_password(b"pencil", &salt, 4096), b"Server Key");
         let signature = STANDARD.encode(hmac(&server_key, message.as_bytes()));
         let server_final = [&[0, 0, 0, 12], format!("v={signature}").as_bytes()].concat();
         let (login, _) = exchange(vec![
@@ -1082,24 +1166,73 @@ mod tests {
         derive(&cache, "db", "app", &pencil, b"pgcf-test-salt2", 4096).await;
         derive(&cache, "db", "app", &pencil, &salt, 4097).await;
         assert_eq!(cache.computed(), 8);
-        // An entry is gone a minute after it was proved, and the oldest make room beyond 4096.
+        // Only a salted password derived for exactly these inputs by this cache is kept: one
+        // derived for another password, or by `Salted::derive` itself, is never remembered.
+        let other = derive(&cache, "dbo", "app", &password(b"other"), &salt, 4096).await;
+        cache.remember("dbo", "app", &pencil, &other);
+        let plain = Salted::derive("dbp", &pencil, salt.clone(), 4096)
+            .await
+            .unwrap();
+        cache.remember("dbp", "app", &pencil, &plain);
+        for (database, secret) in [("dbo", &pencil), ("dbp", &pencil)] {
+            let id = cache.id(database, "app", secret, &salt, 4096).unwrap();
+            assert!(cache.find(&id, Instant::now()).is_none(), "{database}");
+        }
+        // An entry is gone a minute after it was proved, and leaves with the first look at it.
         let id = cache.id("db", "app", &pencil, &salt, 4096).unwrap();
         let proved = Instant::now();
         assert!(cache.find(&id, proved + CACHE_LIFETIME / 2).is_some());
         assert!(cache.find(&id, proved + CACHE_LIFETIME).is_none());
+        assert!(!cache.entries.lock().unwrap().by_id.contains_key(&id));
+        // The oldest make room beyond 4096, whatever databases they belong to.
+        let entry_id = |database: usize, number: u32| {
+            let mut id = [0u8; 32];
+            id[0] = database as u8;
+            id[1..5].copy_from_slice(&number.to_be_bytes());
+            id
+        };
+        let cache = SaltedCache::new();
         for number in 0..=CACHE_ENTRIES as u32 {
-            let mut other = [0u8; 32];
-            other[..4].copy_from_slice(&number.to_be_bytes());
-            cache.keep(other, &[9; 32], proved + Duration::from_millis(1));
+            let database = (number % 32) as usize;
+            cache.keep(
+                entry_id(database, number),
+                &[9; 32],
+                &format!("spread-{database}"),
+                proved + Duration::from_millis(1),
+            );
         }
         assert_eq!(cache.entries.lock().unwrap().by_id.len(), CACHE_ENTRIES);
-        assert!(cache.find(&id, proved + Duration::from_secs(1)).is_none());
-        let mut newest = [0u8; 32];
-        newest[..4].copy_from_slice(&(CACHE_ENTRIES as u32).to_be_bytes());
+        let soon = proved + Duration::from_secs(1);
+        assert!(cache.find(&entry_id(0, 0), soon).is_none());
+        let newest = CACHE_ENTRIES as u32;
         assert!(
             cache
-                .find(&newest, proved + Duration::from_secs(1))
+                .find(&entry_id((newest % 32) as usize, newest), soon)
                 .is_some()
+        );
+        // One database holds at most its quota and pushes out its own oldest, never another's.
+        let cache = SaltedCache::new();
+        cache.keep(entry_id(1, 0), &[1; 32], "kept", proved);
+        for number in 0..=CACHE_PER_DATABASE as u32 {
+            cache.keep(entry_id(2, number), &[2; 32], "busy", proved);
+        }
+        {
+            let entries = cache.entries.lock().unwrap();
+            assert_eq!(entries.by_id.len(), CACHE_PER_DATABASE + 1);
+            assert_eq!(entries.order.len(), entries.by_id.len());
+        }
+        assert!(cache.find(&entry_id(2, 0), proved).is_none());
+        assert!(
+            cache
+                .find(&entry_id(2, CACHE_PER_DATABASE as u32), proved)
+                .is_some()
+        );
+        assert!(cache.find(&entry_id(1, 0), proved).is_some());
+        // The sweep drops what expired though nobody asks for it.
+        cache.sweep(proved + CACHE_LIFETIME);
+        let entries = cache.entries.lock().unwrap();
+        assert!(
+            entries.by_id.is_empty() && entries.order.is_empty() && entries.per_database.is_empty()
         );
     }
 

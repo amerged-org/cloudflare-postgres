@@ -268,9 +268,12 @@ test("the agent may hold 65536 descriptors, so one uid's connections to the arch
   assert.deepEqual(assignments(unit, "LimitNOFILE"), ["65536"]);
 });
 
-test("cloudflared may hold 70000 descriptors, so a stream and its local connection for every session of a large gateway fit its table", () => {
-  const unit = readFileSync(new URL("pgcf-cloudflared.service", units), "utf8");
-  assert.deepEqual(assignments(unit, "LimitNOFILE"), ["70000"]);
+test("the gateway keeps its salted passwords out of core dumps and swap, and its descriptors are the ones its queue counts on", () => {
+  const unit = readFileSync(new URL("pgcf-gateway.service", units), "utf8");
+  assert.deepEqual(assignments(unit, "LimitCORE"), ["0"]);
+  assert.deepEqual(assignments(unit, "MemorySwapMax"), ["0"]);
+  // `GATEWAY_DESCRIPTORS` of apps/native-gateway/src/transport.rs sizes the queues of waiting requests.
+  assert.deepEqual(assignments(unit, "LimitNOFILE"), ["65536"]);
 });
 
 test("a killed agent is started again within a quarter of a second, and a start that fails waits in the agent", () => {
