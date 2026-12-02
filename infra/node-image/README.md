@@ -349,7 +349,7 @@ under its new definition with them in place.
 | `pgcf.slice` | | All databases; the agent sets the awake-database memory budget, 80 % of RAM until then |
 | `pgcfbackup.slice` | | barman-cloud jobs (transient units the agent starts); 512 MiB, CPU and IO weight 20; no dash in the name, because systemd nests `pgcf-backup.slice` inside `pgcf.slice` and the jobs would run under the databases' memory ceiling |
 | `pgcf-agent.service` | root | `pgcf-agent run`, `Type=notify`; a mount namespace of its own, `PrivateMounts=yes` (see [The agent unit](#the-agent-unit)); creates `/run/pgcf/agent` |
-| `pgcf-gateway.service` | `pgcf-gateway` | `pgcf-native-gateway` in local mode on loopback; starts once `/var/lib/pgcf/credentials/gateway.env` exists |
+| `pgcf-gateway.service` | `pgcf-gateway` | `pgcf-native-gateway` in local mode on loopback; starts once `/var/lib/pgcf/credentials/gateway.env` exists; `LimitCORE=0` and `MemorySwapMax=0`, because the gateway holds salted passwords in memory for a minute (and `LimitNOFILE=65536`, which sizes its queues) |
 | `pgcf-cloudflared.service` | `pgcf-cloudflared` | The Tunnel; starts once `/var/lib/pgcf/credentials/tunnel-token.cred` exists |
 | `ssh.service` | root | Loopback only, user certificates only (no CA ships, so no login until the agent writes the operator's CA key, which it does only while the shell is on); host keys are created at first boot |
 
@@ -796,8 +796,7 @@ before inside the namespace; the database units and the backup jobs mount their 
 %d/tunnel-token`, with the token from `LoadCredentialEncrypted=` (`--token-file` exists since
 2025.4.0). Ingress goes to the gateway and, once the shell hostname is on, to `ssh://localhost:22`,
 both behind Cloudflare Access (`scripts/operations/setup-access.ts`, the operator installation
-runbook). The unit sets `LimitNOFILE=70000`: cloudflared holds one local connection to the gateway
-for each of its sessions (at most 30,000) beside the QUIC streams that carry them. The shell hostname, `pgcf-shell-<id>.<domain>`, is off until its Access application
+runbook). The shell hostname, `pgcf-shell-<id>.<domain>`, is off until its Access application
 exists: the API makes it only while its Worker variable `NODE_SHELL_HOSTNAME` is `"true"` (plan 8).
 A change of that variable reaches a running node as a new credentials revision, so the node reads
 its credentials again within one pull and cloudflared keeps running: the Tunnel's ingress is
@@ -859,9 +858,11 @@ token or the route keyring changed.
   `PGCF_NODE_ID`, `PGCF_ROUTE_KEY` and, from the node's `MemTotal` and cores, the gateway's
   `PGCF_GATEWAY_MEMORY_BYTES` (a thirty-second of the memory, 192 MiB to 2 GiB),
   `PGCF_GATEWAY_RESERVE_BYTES` (half of it), `PGCF_GATEWAY_TOTAL_SESSIONS` (the sessions those buffers
-  hold at 144 KiB, 2,000 to 30,000) and `PGCF_GATEWAY_HANDSHAKES` (32 for each core, 128 to 1,024);
-  it writes the file again with every start of the agent, so a bigger node raises the caps at the
-  gateway's next start; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
+  hold at 144 KiB, 2,000 to 24,000) and `PGCF_GATEWAY_HANDSHAKES` (32 for each core, 128 to 1,024);
+  it writes the file again with every start of the agent, but the gateway reads it only when it
+  starts, and a release installs its binaries and restarts the gateway before the new agent has
+  rewritten the file: a bigger node's caps are live from the gateway's next restart after that, for
+  example the following release; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
   then starts `pgcf-gateway` and `pgcf-cloudflared`. It deletes the enrollment seed
   `/var/lib/pgcf/enrollment/seed.json` afterwards.
 - A release the page names (plan 9.3) changes the binaries without a reboot: the agent downloads

@@ -214,13 +214,13 @@ export const CONNECTION_REFUSAL_GUIDE = {
   },
   sql_queue_full: {
     cause:
-      "By default the gateway holds at most 4 PostgreSQL sessions of one database and role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`, at most 32), and fewer while PostgreSQL's own connection limit of the role or the database refuses more. A request that finds them busy waits in a queue of at most 256 for at most 10 seconds (or until its start deadline); this one found the queue full or waited the 10 seconds. Nothing was sent to PostgreSQL.",
+      "By default the gateway holds at most 4 PostgreSQL sessions of one database and role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`, at most 32), and fewer while PostgreSQL's own connection limit of the role or the database refuses more. A request that finds them busy waits in a queue (at most 256 requests for the role, 512 for the database and a number for the whole gateway that follows from its descriptor limit) for at most 10 seconds (or until its start deadline); this one found a queue full or waited the 10 seconds. Nothing was sent to PostgreSQL. The wait comes before the password is checked: a request for an existing role whose sessions are all busy waits, and may end as this refusal, whatever its password, so the refusal shows that the role exists and is busy.",
     fix: "Retry shortly; raise the role's `connection_limit` or spread the load over more roles if it persists.",
     retry: "Yes: the statement did not run.",
   },
   database_not_accepting: {
     cause:
-      "The database is not admissible now: manually suspended, still provisioning, a change not yet applied, no capacity to wake, in an error state, or more than 32 connections already wait for its wake.",
+      "The database is not admissible now: manually suspended, still provisioning, a change not yet applied, no capacity to wake, in an error state, or too many connections already wait for its wake (32 at the DatabaseActor's fallback, 64 per database at the gateway).",
     fix: "Check `GET /v1/databases/{id}`; resume a suspended database, wait for a change to finish, or retry later.",
     retry:
       "Per cause: yes while it is starting or changing, no while suspended.",
@@ -305,7 +305,7 @@ export function renderErrorGuide(): string {
   out.push(
     "## Connection refusals",
     "",
-    "A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Where the Edge or the gateway decides the refusal itself, the message ends with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`.",
+    "A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Most refusals that the Edge decides itself end with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`; of the gateway's, only the two of an HTTP query's wait (`deadline`, `sql_queue_full`) do. The gateway's others (a gateway restarting, a route that is no longer valid, no memory for a request, a connection that failed) carry no reason: they are `08006`, `57P03` or `53300` with their plain message.",
     "",
   );
   for (const reason of Object.keys(

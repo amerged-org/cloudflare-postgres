@@ -10,15 +10,18 @@ records those.
 `PGCF_REGION_ID`, `PGCF_NODE_ID`, the node's derived `PGCF_ROUTE_KEY`, `PGCF_GATEWAY_PORT`,
 `PGCF_GATEWAY_MEMORY_BYTES`, `PGCF_GATEWAY_DATABASE_MEMORY_BYTES`, `PGCF_GATEWAY_RESERVE_BYTES`,
 `PGCF_GATEWAY_GUARANTEED_BYTES` (the byte budgets, see Connections), `PGCF_GATEWAY_TOTAL_SESSIONS`
-(the sessions of all databases, 1 to 30,000, default 2,000), `PGCF_GATEWAY_HANDSHAKES` (the
+(the sessions of all databases, 1 to 24,000, default 2,000), `PGCF_GATEWAY_HANDSHAKES` (the
 connections whose request is being read at once, 1 to 4,096, default 128),
 `PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE` (the PostgreSQL sessions of HTTP SQL per database and role, 1
 to 32, default 4, see HTTP SQL) and `PGCF_AGENT_SOCKET`
 (default `/run/pgcf/agent/gateway.sock`). The node agent writes the memory, reserve, total-session and
 handshake variables from the node's memory and cores (`gateway_environment` in
-`apps/node-agent/src/machine.rs`); a variable that is not set keeps the default above, and one that
-is set to anything but a plain number within its bounds stops the gateway with a
-`gateway_limit_invalid` event that names the variable. The gateway listens on loopback only, for cloudflared. On a
+`apps/node-agent/src/machine.rs`) into `gateway.env`, and the gateway reads them when it starts: a
+node release installs its binaries and restarts the gateway before the new agent has rewritten the
+file, so the derived values are live from the gateway's next restart after that (for example the
+following release), not from the release that brings them. A variable that is not set keeps the
+default above, and one that is set to anything but a plain number within its bounds stops the
+gateway with a `gateway_limit_invalid` event that names the variable. The gateway listens on loopback only, for cloudflared. On a
 node it serves the socket that `pgcf-gateway.socket` holds and passes to it as descriptor 3
 (`LISTEN_PID`, `LISTEN_FDS`; a socket that is not on loopback is refused, and `PGCF_GATEWAY_PORT` is
 not read); started by hand it binds `127.0.0.1:PGCF_GATEWAY_PORT` itself. It holds no provider credentials and no PostgreSQL credentials of its own.
@@ -244,38 +247,83 @@ passwords are never logged.
 
 **Sessions and the queue.** HTTP SQL holds at most `PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE` PostgreSQL
 sessions for one database and role, idle ones included. A request that finds no idle session it
-may use and no room for another waits in the pair's queue, first to arrive first, at most 256
-requests, for at most 10 s or until its start deadline; a session that has been cleaned goes
-straight to the request that has waited longest (checked against that request's password like an
-idle one). A request that finds the queue full, or waits the 10 s, is refused `53300 too many
-connections (pgcf: sql_queue_full)` before anything was sent for it, which an integrator may retry.
-When PostgreSQL refuses a new session for a limit of its own (`53300`: the role's or the database's
-`connection_limit`, or `max_connections`) while other sessions of the pair are in use, the request
-joins the queue at its front instead of failing, and the pair opens no more sessions than it had
-when PostgreSQL refused, for 30 s; when none is in use, PostgreSQL's refusal is the answer. An idle
-session that no waiting request's password matches (a rotated password) is closed to make room.
-`sql_stages` adds `queue_ms`, the time a request waited in the queue.
+may use and no room for another waits in the pair's queue for at most 10 s or until its start
+deadline, in order of arrival. The queues are bounded: 256 requests for a role, 512 for a database
+(all its roles), and for the gateway as a whole what its descriptor limit leaves after two for each
+session, one for each handshake and held wake, and 512 for the process (`transport::waiter_cap`;
+at least 10,000). A request that finds a queue full, or waits the 10 s, is refused `53300 too
+many connections (pgcf: sql_queue_full)` before anything was sent for it, which an integrator may
+retry. A request that waits leaves its place when its client goes away (the gateway watches the
+connection until the statements are sent, and looks once more right before it sends them), and
+nothing is sent for a client that is gone.
+
+A session that has been cleaned goes straight to the first waiting request whose password it does
+not contradict: a session logs in with one password's verifier, and a request whose password
+derives another StoredKey for the same salt is not given it. Such a request waits for room, so a
+guess never takes a session from the requests it serves and never ends one. A request whose salt
+the gateway did not know when it began to wait may still be handed a session; it matches the
+password, and the session goes on to the next request when it is not that password's. When the
+pair has room again (a session ended, or the limit PostgreSQL showed has been forgotten after 30 s)
+the room goes to the waiting requests first, and a session that was parked while a request looked
+for one makes the request look again, so a session that is free is never left idle beside a request
+that waits.
+
+When PostgreSQL refuses a new session for a limit of its own (`53300`: the role's or the
+database's `connection_limit`, or `max_connections`) while other sessions of the pair are in use,
+the request joins the queue at its front instead of failing, and the pair opens no more sessions
+than it had when PostgreSQL refused, for 30 s; when none is in use, PostgreSQL's refusal is the
+answer. An idle session is ended to make room only for a request whose signed route shows it to be
+stale (a role or database change moved the generation on after the session logged in), never for a
+password that was not proved. After an in-SQL `ALTER ROLE ... PASSWORD`, which moves no generation,
+a parked session therefore still serves its old password for up to its 60 s of idle life, and a
+request with the new password waits for room (or for such a session to end) until then; a role
+change through the control plane retires the pooled sessions of the role at once. `sql_stages`
+adds `queue_ms`, the time a request waited in the queue.
+
+The queue comes before the password is checked: a request for a role that exists and whose sessions
+are all busy waits, and may end as `sql_queue_full`, whatever its password, which shows that the
+role exists and is busy. (A role or database that does not exist is refused at the Edge as
+`28P01`, as a wrong password is.)
 
 **Start deadline.** The Edge forwards the header `Pgcf-Start-Within-Ms` (an integer, 1 to 60,000,
 what is left of the caller's deadline after the Edge's own time). When the deadline passes during
 the hold of a wake, the wait in the queue, the checkout of a session or the login, or before the
 statements are written, the request is refused `57P03 request deadline passed before it was sent
 (pgcf: deadline)` and nothing is sent to PostgreSQL; a login that was begun is ended, and a session
-that is clean goes back to the pool. A header that is anything else is refused `08P01`. Without the
-header only the queue's 10 s and the other bounds apply.
+that is clean goes back to the pool. The last check is made under the agent table's guard, before
+the first byte of the StartupMessage or of the statements crosses. The deadline counts from the
+gateway's receipt of the request: the time the request took from the Edge to the gateway is in no
+deadline, so a start can be late by that transit (a start is at most the caller's deadline plus
+the transit). A header that is anything else is refused `08P01`. Without the header only the
+queue's 10 s and the other bounds apply.
 
 **Salted passwords.** The SCRAM login derives the salted password (PBKDF2, 4,096 rounds) once per
 salt, iteration count and password: after PostgreSQL has proved a password (its server signature
 was checked) the gateway keeps the salted password in memory for at most 60 s, for at most 4,096
-passwords, and a later login or checkout for the same database, role, salt, iteration count and
-password costs one HMAC instead. An entry is found by HMAC-SHA-256 under a key that is random for
-the process of the database, role, salt, iteration count and password, each part with its length,
-so no password, salted password or role is a key anywhere; the salted password is zeroized when
-the entry expires, is pushed out or the gateway ends, and a password that PostgreSQL has not proved
-is never kept, so wrong guesses cannot fill the cache or push a proved password out. A changed
-password is another input and never matches; a rotated one still stops being accepted within
-60 s, as before, because a session and an entry are both gone by then. See the decision record in
-the ULTRA plan (11.4).
+passwords and at most 256 of one database (a database at its quota gives up its own oldest, and
+never pushes out another database's), and a later login or checkout for the same database, role,
+salt, iteration count and password costs one HMAC instead. An entry is found by HMAC-SHA-256 under
+a key that is random for the process of the database, role, salt, iteration count and password,
+each part with its length, so no password, salted password or role is a key anywhere. Only a
+salted password that the cache itself derived for exactly those inputs is kept, and only once
+PostgreSQL has proved it, so wrong guesses cannot fill the cache or push a proved password out.
+
+What is true of the memory. The salted password is enough to log in as the role, and the gateway
+keeps it: in a box of its own that is zeroized when the entry is dropped, not inside the map (the
+maps have their full capacity from the start, so no growth moves a copy), copied into a login only
+as a pointer, and with `zeroize` enabled in the `sha2` and `hmac` crates so that their state is
+wiped too. An expired entry leaves the cache when it is looked up, when the next one is kept and
+every 10 s by a sweep, so it can stay in memory for up to 70 s, and the cache is not locked into
+memory. The process sets itself non-dumpable at start (`prctl(PR_SET_DUMPABLE, 0)`: no core dump
+and no `ptrace` or `/proc/<pid>/mem` of the same user), and `pgcf-gateway.service` has `LimitCORE=0`
+and `MemorySwapMax=0`: no core file and no swap. The key is not rotated while the process runs.
+A changed password is another input and never matches; a rotated one still stops being accepted
+within 60 s, as before, because a session and an entry are both gone by then. See the decision
+record in the ULTRA plan (11.4).
+
+**Accepting connections.** An `accept` that fails because the process or the system is out of
+descriptors (`EMFILE`, `ENFILE`) or because a client left before it was accepted does not stop the
+gateway: it pauses 100 ms and goes on.
 
 ## Tests and contracts
 
