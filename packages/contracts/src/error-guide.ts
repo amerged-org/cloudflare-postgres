@@ -206,6 +206,18 @@ export const CONNECTION_REFUSAL_GUIDE = {
     fix: "Connect again; the database is usually awake by then.",
     retry: "Yes, at once or after a few seconds.",
   },
+  deadline: {
+    cause:
+      "An HTTP query carried a start deadline (`Pgcf-Start-Within-Ms`, 1 to 60000 milliseconds) and it passed before the statement was sent to PostgreSQL: in the Edge, or in the gateway while the request waited for the database to wake, for a free session of its role or for the login. Nothing was sent to PostgreSQL.",
+    fix: "Send the query again with a deadline that leaves time for the wake or for the queue.",
+    retry: "Yes: the statement did not run.",
+  },
+  sql_queue_full: {
+    cause:
+      "The gateway holds at most 4 PostgreSQL sessions of one role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`). Requests that find them busy wait in a queue of at most 256 for at most 10 seconds (or until their start deadline); this one found the queue full or waited that long, or PostgreSQL refused a new session for the role's connection limit while a session of the role was busy. Nothing was sent to PostgreSQL.",
+    fix: "Retry shortly; raise the role's `connection_limit` or spread the load over more roles if it persists.",
+    retry: "Yes: the statement did not run.",
+  },
   database_not_accepting: {
     cause:
       "The database is not admissible now: manually suspended, still provisioning, a change not yet applied, no capacity to wake, in an error state, or more than 32 connections already wait for its wake.",
@@ -293,7 +305,7 @@ export function renderErrorGuide(): string {
   out.push(
     "## Connection refusals",
     "",
-    "A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Where the Edge decides the refusal itself, the message ends with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`.",
+    "A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Where the Edge or the gateway decides the refusal itself, the message ends with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`.",
     "",
   );
   for (const reason of Object.keys(

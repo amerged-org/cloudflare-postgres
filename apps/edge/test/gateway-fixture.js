@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-/* global URL, Response, WebSocketPair, setTimeout */
+/* global URL, Response, ReadableStream, TextEncoder, WebSocketPair, setTimeout */
 // Only a test Worker: observations never stand in for live gateway acceptance.
 let connections = [];
 export default {
@@ -46,6 +46,19 @@ export default {
         return Response.json(
           { error: "route_refused", detail: "free text the Edge must not log" },
           { status: 503 },
+        );
+      if (url.searchParams.get("mode") === "broken-body")
+        // A 400 whose body fails after its head: the answer cannot be read.
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"message":"par'));
+            },
+            pull(controller) {
+              controller.error(new Error("stream lost"));
+            },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
         );
       if (url.searchParams.get("mode") === "sql-error")
         return Response.json(

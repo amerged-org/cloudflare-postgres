@@ -85,27 +85,34 @@ async fn read_body(request: &Request) -> Result<String, SqlFailure> {
     sql::body_text(&bytes)
 }
 
-/// The gateway's JSON, passed through; its head and the type are the Edge's.
+/// The gateway's JSON, passed through; its head and the type are the Edge's. It is made after
+/// the send, so a failure is an unknown outcome.
 fn headers() -> Result<web_sys::Headers, SqlFailure> {
-    let headers = web_sys::Headers::new().map_err(|_| SqlFailure::gateway())?;
+    let headers = web_sys::Headers::new().map_err(|_| SqlFailure::unknown_outcome())?;
     for (name, value) in [
         ("Content-Type", "application/json"),
         ("Cache-Control", "no-store"),
     ] {
         headers
             .set(name, value)
-            .map_err(|_| SqlFailure::gateway())?;
+            .map_err(|_| SqlFailure::unknown_outcome())?;
     }
     Ok(headers)
 }
 
-/// Sends the request to the gateway once and passes its answer through.
+/// Sends the request to the gateway once and passes its answer through. `start_within` is the
+/// request's start deadline in milliseconds and `arrived` the time it reached the Edge: the gateway
+/// gets what is left of the deadline, and a request whose deadline has passed is refused before the
+/// send. From the send on, every failure is an unknown outcome (08007), never a refusal before the
+/// send (08006): the gateway may have run the statements.
 async fn forward(
     admitted: &Admitted,
     body: &str,
     env: &Env,
     signal: &AbortSignal,
     timings: &Shared,
+    start_within: Option<u32>,
+    arrived: u64,
 ) -> Result<Response, SqlFailure> {
     let mut url = admitted
         .region
@@ -121,6 +128,14 @@ async fn forward(
     // Nothing was sent yet, so a token that cannot be presented is no unknown outcome.
     gateway::present_access(&sent, &admitted.region, env, timings)
         .map_err(|_| SqlFailure::gateway())?;
+    if let Some(within) = start_within {
+        let left = i64::from(within) - host::now().saturating_sub(arrived) as i64;
+        if left < 1 {
+            return Err(SqlFailure::deadline());
+        }
+        sent.set(wire("startWithinHeader"), &left.to_string())
+            .map_err(|_| SqlFailure::gateway())?;
+    }
     let init = RequestInit::new();
     init.set_method("POST");
     init.set_headers(&sent);
@@ -152,14 +167,14 @@ async fn forward(
             &init,
         )
         .map(Response::from)
-        .map_err(|_| SqlFailure::gateway());
+        .map_err(|_| SqlFailure::unknown_outcome());
     }
     if response.status() == 400 && typed {
-        let text = JsFuture::from(response.text().map_err(|_| SqlFailure::gateway())?)
+        let text = JsFuture::from(response.text().map_err(|_| SqlFailure::unknown_outcome())?)
             .await
-            .map_err(|_| SqlFailure::gateway())?
+            .map_err(|_| SqlFailure::unknown_outcome())?
             .as_string()
-            .ok_or_else(SqlFailure::gateway)?;
+            .ok_or_else(SqlFailure::unknown_outcome)?;
         if sql::is_gateway_error(&text) {
             return Response::ok(text)
                 .map(|response| response.with_status(400))
@@ -169,7 +184,7 @@ async fn forward(
                     headers.set("Cache-Control", "no-store")?;
                     Ok(response)
                 })
-                .map_err(|_| SqlFailure::gateway());
+                .map_err(|_| SqlFailure::unknown_outcome());
         }
         timings.borrow_mut().gateway_error = policy::refusal_code(&text);
     } else {
@@ -179,6 +194,13 @@ async fn forward(
     Err(SqlFailure::unknown_outcome())
 }
 
+/// What the request named and where it was admitted, for the log.
+#[derive(Default)]
+struct Seen {
+    target: Option<Hints>,
+    region: Option<String>,
+}
+
 /// What the request asked, admitted and answered; the log is the caller's.
 async fn run(
     request: &Request,
@@ -186,8 +208,8 @@ async fn run(
     ctx: &Context,
     cid: &str,
     timings: &Shared,
-    target: &mut Option<Hints>,
-    region: &mut Option<String>,
+    seen: &mut Seen,
+    arrived: u64,
 ) -> Result<Response, SqlFailure> {
     if request.method() != Method::Post {
         return Err(SqlFailure::new("08P01", "HTTP SQL requires POST"));
@@ -197,8 +219,9 @@ async fn run(
         user,
         password,
     } = sql::connection(header(request, "Neon-Connection-String").as_deref())?;
-    let hints = target.insert(Hints { database, user }).clone();
+    let hints = seen.target.insert(Hints { database, user }).clone();
     let characteristics = sql::transaction(|name| header(request, name))?;
+    let start_within = sql::start_within(header(request, wire("startWithinHeader")).as_deref())?;
     // HTTP requests count in buckets of their own, before any body is read or parsed.
     let source = request
         .headers()
@@ -252,8 +275,17 @@ async fn run(
         },
     )
     .await?;
-    *region = Some(admitted.region.id.clone());
-    forward(&admitted, &body, env, &request.inner().signal(), timings).await
+    seen.region = Some(admitted.region.id.clone());
+    forward(
+        &admitted,
+        &body,
+        env,
+        &request.inner().signal(),
+        timings,
+        start_within,
+        arrived,
+    )
+    .await
 }
 
 pub async fn serve(request: Request, env: Env, ctx: Context) -> worker::Result<Response> {
@@ -262,20 +294,9 @@ pub async fn serve(request: Request, env: Env, ctx: Context) -> worker::Result<R
     let cid =
         host::uuid().map_err(|_| worker::Error::RustError("runtime entropy unavailable".into()))?;
     let timings = Shared::default();
-    let mut target = None;
-    let mut region = None;
+    let mut seen = Seen::default();
     let mut outcome = "accepted".to_string();
-    let response = match run(
-        &request,
-        &env,
-        &ctx,
-        &cid,
-        &timings,
-        &mut target,
-        &mut region,
-    )
-    .await
-    {
+    let response = match run(&request, &env, &ctx, &cid, &timings, &mut seen, started).await {
         Ok(response) => response,
         Err(failure) => {
             outcome = failure.code.clone();
@@ -291,8 +312,8 @@ pub async fn serve(request: Request, env: Env, ctx: Context) -> worker::Result<R
             event: "sql_admission",
             cid: &cid,
             colo: host::colo(&request).as_deref(),
-            hints: target.as_ref(),
-            region: region.as_deref(),
+            hints: seen.target.as_ref(),
+            region: seen.region.as_deref(),
             duration_ms: duration,
             // All but the client's upload and the gateway.
             edge_ms: policy::edge_share(duration, &[stages.body_ms, stages.gateway_ms]),

@@ -531,6 +531,15 @@ describe("HTTP SQL in the Neon serverless driver's wire format", () => {
         }),
       ],
     ];
+    // The optional start deadline is an integer from 1 to 60000 milliseconds, written plainly.
+    for (const ms of ["0", "60001", "1.5", "1e3", "+5", "05", ""])
+      cases.push([
+        "08P01",
+        await post(bindings, query, {
+          ...neonHeaders(),
+          "Pgcf-Start-Within-Ms": ms,
+        }),
+      ]);
     for (const [code, response] of cases)
       expect(await refusal(response)).toBe(code);
     expect(admission).not.toHaveBeenCalled();
@@ -793,8 +802,78 @@ describe("HTTP SQL in the Neon serverless driver's wire format", () => {
       gateway_error: "route_refused",
     });
     expect(JSON.stringify(log)).not.toContain("free text");
+    // A gateway's answer whose body fails after its head: the request was sent, so the outcome is
+    // unknown (08007) and never the refusal before the send (08006), which callers retry.
+    const broken = await post(admitting(awake("broken-body")), {
+      query: "insert",
+    });
+    expect(await refusal(broken)).toBe("08007");
+    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string)).toMatchObject({
+      outcome: "08007",
+      gateway_status: 400,
+    });
     // Each request reached the gateway exactly once: nothing is retried.
-    expect(await forwarded()).toHaveLength(2);
+    expect(await forwarded()).toHaveLength(3);
+  });
+
+  it("forwards the start deadline less the Edge's own time, and refuses one that passed before the send", async () => {
+    const held = () => {
+      let release!: () => void;
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => (release = resolve));
+      const started = new Promise<void>((resolve) => (entered = resolve));
+      const bindings = admitting(async () => {
+        entered();
+        await waiting;
+        return awake();
+      });
+      return { bindings, release, started };
+    };
+    const withDeadline = (ms: string) => ({
+      ...neonHeaders(),
+      "Pgcf-Start-Within-Ms": ms,
+    });
+    vi.useFakeTimers();
+    try {
+      // 5 s to start, 1.5 s spent in the Edge before the send: 3.5 s are left for the gateway.
+      const first = held();
+      const pending = post(
+        first.bindings,
+        { query: "select 1" },
+        withDeadline("5000"),
+      );
+      await first.started;
+      await vi.advanceTimersByTimeAsync(1500);
+      first.release();
+      expect((await pending).status).toBe(200);
+      const [sent] = await forwarded();
+      expect(sent!.headers["pgcf-start-within-ms"]).toBe("3500");
+      // The same wait against 1 s: the deadline passed before the send, so nothing is sent.
+      const late = held();
+      const refused = post(
+        late.bindings,
+        { query: "insert into once_only values (1)" },
+        withDeadline("1000"),
+      );
+      await late.started;
+      await vi.advanceTimersByTimeAsync(1500);
+      late.release();
+      const response = await refused;
+      expect(await refusal(response.clone())).toBe("57P03");
+      expect((await response.json<{ message: string }>()).message).toBe(
+        "request deadline passed before it was sent (pgcf: deadline)",
+      );
+      expect(await forwarded()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    // Without the header nothing is forwarded.
+    expect((await post(admitting(awake()), { query: "select 1" })).status).toBe(
+      200,
+    );
+    expect(
+      (await forwarded()).at(-1)!.headers["pgcf-start-within-ms"],
+    ).toBeUndefined();
   });
 });
 

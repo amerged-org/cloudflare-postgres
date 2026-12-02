@@ -503,6 +503,124 @@
           }
         }
       ],
+      "startWithin": [
+        { "header": null, "expected": { "ok": true } },
+        { "header": "1", "expected": { "ok": true, "value": 1 } },
+        { "header": "60000", "expected": { "ok": true, "value": 60000 } },
+        { "header": "3500", "expected": { "ok": true, "value": 3500 } },
+        {
+          "header": "0",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "60001",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "100000",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "05",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "+5",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "-1",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "1.5",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "1e3",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "0x10",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "5 ms",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        },
+        {
+          "header": "³",
+          "expected": {
+            "ok": false,
+            "code": "08P01",
+            "message": "invalid HTTP SQL request",
+            "severity": "ERROR"
+          }
+        }
+      ],
+      "deadline": {
+        "code": "57P03",
+        "message": "request deadline passed before it was sent (pgcf: deadline)"
+      },
       "bodies": [
         {
           "text": "",

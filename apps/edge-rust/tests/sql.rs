@@ -58,6 +58,29 @@ fn the_typescript_edge_reads_the_transaction_headers_as_the_rust_edge_does() {
 }
 
 #[test]
+fn the_typescript_edge_reads_the_start_deadline_as_the_rust_edge_does() {
+    for row in vectors()["startWithin"].as_array().unwrap() {
+        let actual = sql::start_within(row["header"].as_str());
+        let expected = &row["expected"];
+        match actual {
+            Ok(value) => {
+                assert_eq!(expected["ok"], true, "{row}");
+                // A request without the header has no `value` in the vectors.
+                assert_eq!(expected["value"].as_u64(), value.map(u64::from), "{row}");
+            }
+            Err(failure) => assert_eq!(outcome(Err(failure)), *expected, "{row}"),
+        }
+    }
+    let deadline = &vectors()["deadline"];
+    assert_eq!(sql::SqlFailure::deadline().code, deadline["code"]);
+    assert_eq!(sql::SqlFailure::deadline().message, deadline["message"]);
+    assert_eq!(
+        pgcf_native_protocol::wire("startWithinHeader"),
+        "Pgcf-Start-Within-Ms"
+    );
+}
+
+#[test]
 fn the_typescript_edge_reads_a_body_as_the_rust_edge_does() {
     for row in vectors()["bodies"].as_array().unwrap() {
         let actual = sql::statements(row["text"].as_str().unwrap()).map(statements_value);

@@ -1055,6 +1055,17 @@ test(
             assert.equal(line.gateway_error, code);
             assert.equal(JSON.stringify(line).includes("free text"), false);
           }
+          // A gateway's answer whose body fails after its head: the request was sent, so its
+          // outcome is unknown (08007), never the refusal before the send (08006).
+          await reset();
+          await mode(database, "broken-body");
+          const broken = await query(
+            { query: "INSERT INTO t VALUES (1)" },
+            { database },
+          );
+          assert.equal(broken.status, 400);
+          assert.equal(broken.json.code, "08007");
+          assert.equal((await stats()).length, 1);
           await reset();
           await route(database, "gateway_binding='MISSING'");
           const unconfigured = await query({ query: "SELECT 1" }, { database });
@@ -1063,6 +1074,39 @@ test(
             failure("08006", "gateway connection failed"),
           );
           assert.equal((await stats()).length, 0);
+        },
+      );
+      await t.test(
+        "an HTTP query forwards what is left of its start deadline and refuses a malformed one",
+        async () => {
+          await reset();
+          const { database } = await seed();
+          const withDeadline = (ms: string) => ({
+            headers: { "Pgcf-Start-Within-Ms": ms },
+          });
+          const admitted = await query(
+            { query: "SELECT 1" },
+            { database, ...withDeadline("5000") },
+          );
+          assert.equal(admitted.status, 200);
+          const [row] = await stats();
+          const left = Number(row!.headers["pgcf-start-within-ms"]);
+          // The Edge's own time is taken off the 5000 ms, and what is left is sent on.
+          assert.ok(left >= 1 && left <= 5000, `${left}`);
+          await reset();
+          for (const ms of ["0", "60001", "1.5", "05", ""]) {
+            const refused = await query(
+              { query: "SELECT 1" },
+              { database, ...withDeadline(ms) },
+            );
+            assert.equal(refused.status, 400);
+            assert.equal(refused.json.code, "08P01");
+          }
+          assert.equal((await stats()).length, 0);
+          // Without the header nothing is forwarded.
+          await query({ query: "SELECT 1" }, { database });
+          const [plain] = await stats();
+          assert.equal(plain!.headers["pgcf-start-within-ms"], undefined);
         },
       );
       await t.test(

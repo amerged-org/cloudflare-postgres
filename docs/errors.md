@@ -191,7 +191,7 @@ Every API error body is `{"error": {"code", "message", "request_id", "details"?}
 
 ## Connection refusals
 
-A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Where the Edge decides the refusal itself, the message ends with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`.
+A refused database connection or HTTP query reaches the client as a PostgreSQL error: a SQLSTATE and a message. Where the Edge or the gateway decides the refusal itself, the message ends with a closed reason, for example `database is not accepting connections (pgcf: database_not_accepting)`.
 
 ### `rate_limited` (SQLSTATE 53300)
 
@@ -220,6 +220,20 @@ A refused database connection or HTTP query reaches the client as a PostgreSQL e
 - Cause: The database was asleep and did not finish waking within the 60 second admission deadline. The wake continues.
 - Fix: Connect again; the database is usually awake by then.
 - Retry: Yes, at once or after a few seconds.
+
+### `deadline` (SQLSTATE 57P03)
+
+- Message: `request deadline passed before it was sent (pgcf: deadline)`
+- Cause: An HTTP query carried a start deadline (`Pgcf-Start-Within-Ms`, 1 to 60000 milliseconds) and it passed before the statement was sent to PostgreSQL: in the Edge, or in the gateway while the request waited for the database to wake, for a free session of its role or for the login. Nothing was sent to PostgreSQL.
+- Fix: Send the query again with a deadline that leaves time for the wake or for the queue.
+- Retry: Yes: the statement did not run.
+
+### `sql_queue_full` (SQLSTATE 53300)
+
+- Message: `too many connections (pgcf: sql_queue_full)`
+- Cause: The gateway holds at most 4 PostgreSQL sessions of one role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`). Requests that find them busy wait in a queue of at most 256 for at most 10 seconds (or until their start deadline); this one found the queue full or waited that long, or PostgreSQL refused a new session for the role's connection limit while a session of the role was busy. Nothing was sent to PostgreSQL.
+- Fix: Retry shortly; raise the role's `connection_limit` or spread the load over more roles if it persists.
+- Retry: Yes: the statement did not run.
 
 ### `database_not_accepting` (SQLSTATE 57P03)
 

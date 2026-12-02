@@ -21,6 +21,7 @@ import {
 import { refusalCode } from "@pgcf/contracts/edge-policy";
 import {
   MAX_SQL_REQUEST_BYTES,
+  START_WITHIN_HEADER,
   SqlFailure,
   authenticationFailed,
   connection,
@@ -28,6 +29,7 @@ import {
   forwardBody,
   invalid,
   isObject,
+  startWithin,
   statements,
   transaction,
   unknownOutcome,
@@ -125,7 +127,13 @@ async function readBody(request: Request): Promise<string> {
   return decodeBody(bytes);
 }
 
-/** Sends the request to the gateway once and passes its answer through. */
+/**
+ * Sends the request to the gateway once and passes its answer through. `startWithin` is the
+ * request's start deadline in milliseconds and `arrived` the time it reached the Edge: the gateway
+ * gets what is left of the deadline, and a request whose deadline has passed is refused before the
+ * send. From the send on, every failure is an unknown outcome (08007), never a refusal before the
+ * send (08006): the gateway may have run the statements.
+ */
 async function forward(
   region: GatewayRegion,
   token: string,
@@ -133,6 +141,8 @@ async function forward(
   env: Env,
   signal: AbortSignal,
   timings: Timings,
+  startWithin: number | undefined,
+  arrived: number,
 ): Promise<Response> {
   const url = new URL(region.gateway_url);
   if (
@@ -160,12 +170,20 @@ async function forward(
   // Built before the send: a request that cannot be built was never sent, so it is no unknown
   // outcome.
   let gatewayRequest: Request;
+  const remaining =
+    startWithin === undefined
+      ? undefined
+      : startWithin - (Date.now() - arrived);
+  if (remaining !== undefined && remaining < 1) throw refused("deadline");
   try {
     gatewayRequest = new Request(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         [ROUTE_TOKEN_HEADER]: token,
+        ...(remaining === undefined
+          ? {}
+          : { [START_WITHIN_HEADER]: String(remaining) }),
         ...accessHeaders(region, env),
       },
       body,
@@ -185,37 +203,41 @@ async function forward(
   } finally {
     timings.gateway_ms = Date.now() - started;
   }
-  timings.gateway_status = response.status;
-  const typed = response.headers
-    .get("Content-Type")
-    ?.startsWith("application/json");
-  if (response.status === 200 && typed)
-    return new Response(response.body, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
-    });
-  if (response.status === 400 && typed) {
-    const text = await response.text();
-    let answer: unknown;
-    try {
-      answer = JSON.parse(text);
-    } catch {
-      answer = null;
-    }
-    if (isObject(answer) && typeof answer.code === "string")
-      return new Response(text, {
-        status: 400,
+  try {
+    timings.gateway_status = response.status;
+    const typed = response.headers
+      .get("Content-Type")
+      ?.startsWith("application/json");
+    if (response.status === 200 && typed)
+      return new Response(response.body, {
+        status: 200,
         headers: {
           "Content-Type": "application/json",
           "Cache-Control": "no-store",
         },
       });
-    timings.gateway_error = refusalCode(text);
-  } else {
-    timings.gateway_error = await readRefusal(response);
+    if (response.status === 400 && typed) {
+      const text = await response.text();
+      let answer: unknown;
+      try {
+        answer = JSON.parse(text);
+      } catch {
+        answer = null;
+      }
+      if (isObject(answer) && typeof answer.code === "string")
+        return new Response(text, {
+          status: 400,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+        });
+      timings.gateway_error = refusalCode(text);
+    } else {
+      timings.gateway_error = await readRefusal(response);
+    }
+  } catch {
+    // The answer could not be read to its end: the request was sent, so its outcome is unknown.
   }
   throw unknownOutcome();
 }
@@ -236,6 +258,7 @@ export async function serveSql(
     if (request.method !== "POST") throw refused("method_not_allowed");
     const routed = (target = connection(request.headers));
     const characteristics = transaction(request.headers);
+    const deadline = startWithin(request.headers);
     // Before the body is read, parsed or validated: a limited client is refused as it arrives.
     await limitRoute(request, env, routed, timings, SCOPE).catch(refusedAs);
     const bodyStarted = Date.now();
@@ -272,6 +295,8 @@ export async function serveSql(
       env,
       request.signal,
       timings,
+      deadline,
+      started,
     );
   } catch (error) {
     const failure =
