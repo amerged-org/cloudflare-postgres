@@ -8,6 +8,10 @@ import { isDatabaseId, isRoleName } from "./ids-core.ts";
 export const MAX_SQL_REQUEST_BYTES = 4 * 1024 * 1024;
 /** The most statements of one transaction (`MAX_STATEMENTS` in the gateway's sql.rs). */
 export const MAX_SQL_STATEMENTS = 256;
+/** The header an HTTP query may carry: how long, in milliseconds, it may take to be sent. */
+export const START_WITHIN_HEADER = "Pgcf-Start-Within-Ms";
+/** The longest start deadline of a request. */
+export const MAX_START_WITHIN_MS = 60_000;
 const ISOLATION_LEVELS = new Set([
   "ReadUncommitted",
   "ReadCommitted",
@@ -105,6 +109,19 @@ export function transaction(headers: Headers): Transaction {
     characteristics[key] = value === "true";
   }
   return characteristics;
+}
+
+/**
+ * The optional start deadline of a request, an integer from 1 to `MAX_START_WITHIN_MS` written
+ * plainly: how long the request may take until its statements are sent to PostgreSQL. A value
+ * that is none of these is a request the Edge refuses, as an invalid batch characteristic is.
+ */
+export function startWithin(headers: Headers): number | undefined {
+  const value = headers.get(START_WITHIN_HEADER);
+  if (value === null) return undefined;
+  if (!/^[1-9][0-9]{0,4}$/.test(value) || Number(value) > MAX_START_WITHIN_MS)
+    throw invalid();
+  return Number(value);
 }
 
 /** The body as text: UTF-8 without a byte order mark, or an invalid request. */

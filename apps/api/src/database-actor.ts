@@ -48,6 +48,13 @@ const WAKE_FALLBACK_READ_MS = 1000;
 const GATE_LOG_MS = 1000;
 /** A wake claim whose commit lost its row to a concurrent write is read and tried again this often. */
 const WAKE_CLAIM_RETRIES = 2;
+/**
+ * The most admissions of one database in a minute that `DATABASE_CONNECTION_LIMIT_PER_MINUTE` may
+ * allow, and what an unset variable allows. The intended live value is 60 000 (1 000 a second,
+ * the HTTP SQL path's admission per request); a value above the ceiling refuses every admission.
+ */
+const MAX_ADMISSIONS_PER_MINUTE = 120_000;
+const DEFAULT_ADMISSIONS_PER_MINUTE = 12_000;
 /** Actors constructed by this isolate; only for the actor_admit line. */
 let isolateActors = 0;
 /**
@@ -1238,8 +1245,13 @@ export class DatabaseActor extends DurableObject<Env> {
       this.admissionState()?.snapshot?.replacement_active
     )
       return { ok: false, sqlstate: "57P03" };
-    const configured = this.env.DATABASE_CONNECTION_LIMIT_PER_MINUTE ?? "12000";
-    if (!/^[1-9][0-9]{0,4}$/.test(configured) || Number(configured) > 12000)
+    const configured =
+      this.env.DATABASE_CONNECTION_LIMIT_PER_MINUTE ??
+      String(DEFAULT_ADMISSIONS_PER_MINUTE);
+    if (
+      !/^[1-9][0-9]{0,5}$/.test(configured) ||
+      Number(configured) > MAX_ADMISSIONS_PER_MINUTE
+    )
       return { ok: false, sqlstate: "53300" };
     // Only a trusted seeded role is counted; a refused attempt does not count.
     const minute = Math.floor(Date.now() / 60_000);

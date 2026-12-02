@@ -176,7 +176,8 @@ it("atomically bounds a configured aggregate across valid roles and refuses inva
     ),
   ).toBe(2);
   await runInDurableObject(actor(f.id), (instance) => {
-    Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE = "12001";
+    Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE =
+      "120001";
   });
   const count = admissionQueries();
   expect(await actor(f.id).ensureAwake(f.id, "app")).toEqual({
@@ -185,6 +186,35 @@ it("atomically bounds a configured aggregate across valid roles and refuses inva
   });
   expect(count()).toBe(0);
   // The Actor environment is shared by later tests in this file.
+  await runInDurableObject(actor(f.id), (instance) => {
+    delete Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE;
+  });
+});
+
+it("admits above 12 000 per minute when configured and refuses above the configured value", async () => {
+  const f = await ready();
+  vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  const minute = Math.floor(Date.now() / 60000);
+  const attempts = (value: number) =>
+    runInDurableObject(actor(f.id), (instance) => {
+      Reflect.set(instance, "admissions", { minute, attempts: value });
+      Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE =
+        "60000";
+    });
+  await attempts(12000);
+  expect((await actor(f.id).ensureAwake(f.id, "app")).ok).toBe(true);
+  await attempts(59999);
+  expect((await actor(f.id).ensureAwake(f.id, "app")).ok).toBe(true);
+  expect(await actor(f.id).ensureAwake(f.id, "app")).toEqual({
+    ok: false,
+    sqlstate: "53300",
+  });
+  // The ceiling is 120 000: the configured value may reach it and not pass it.
+  await runInDurableObject(actor(f.id), (instance) => {
+    Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE =
+      "120000";
+  });
+  expect((await actor(f.id).ensureAwake(f.id, "app")).ok).toBe(true);
   await runInDurableObject(actor(f.id), (instance) => {
     delete Reflect.get(instance, "env").DATABASE_CONNECTION_LIMIT_PER_MINUTE;
   });

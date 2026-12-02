@@ -18,12 +18,19 @@ import {
 import {
   MAX_SQL_REQUEST_BYTES,
   MAX_SQL_STATEMENTS,
+  MAX_START_WITHIN_MS,
+  START_WITHIN_HEADER,
   connection as sqlConnection,
   decodeBody,
   forwardBody,
+  startWithin as sqlStartWithin,
   statements as sqlStatements,
   transaction as sqlTransaction,
 } from "../src/edge-sql.ts";
+import {
+  CONNECTION_REFUSALS,
+  refusalMessage,
+} from "../src/connection-refusals.ts";
 import {
   ACCESS_CLIENT_ID_HEADER,
   ACCESS_CLIENT_SECRET_HEADER,
@@ -53,6 +60,7 @@ export function edgeContract() {
       DECOY_SCRAM_ITERATIONS,
       MAX_SQL_REQUEST_BYTES,
       MAX_SQL_STATEMENTS,
+      MAX_START_WITHIN_MS,
       REFUSAL_BYTES,
     },
     wire: {
@@ -63,6 +71,7 @@ export function edgeContract() {
       accessSecretsIncomplete: ACCESS_SECRETS_INCOMPLETE,
       accessSecretsMissing: ACCESS_SECRETS_MISSING,
       decoySaltDomain: DECOY_SALT_DOMAIN,
+      startWithinHeader: START_WITHIN_HEADER,
     },
     gatewayRegion: z.toJSONSchema(DatabaseRegionRoute),
     databaseAdmission: z.toJSONSchema(DatabaseAdmission),
@@ -309,6 +318,37 @@ function sqlVectors() {
     headers,
     expected: sqlOutcome(() => sqlTransaction(new Headers(headers))),
   }));
+  const startWithin = [
+    undefined,
+    "1",
+    "60000",
+    "3500",
+    "0",
+    "60001",
+    "100000",
+    "05",
+    "+5",
+    "-1",
+    "1.5",
+    "1e3",
+    "0x10",
+    "",
+    "5 ms",
+    "\u00b3",
+  ].map((value) => ({
+    header: value ?? null,
+    expected: sqlOutcome(() =>
+      sqlStartWithin(
+        new Headers(
+          value === undefined ? {} : { [START_WITHIN_HEADER]: value },
+        ),
+      ),
+    ),
+  }));
+  const deadline = {
+    code: CONNECTION_REFUSALS.deadline.sqlstate,
+    message: refusalMessage("deadline"),
+  };
   const queries = (count: number) =>
     JSON.stringify({
       queries: Array.from({ length: count }, () => ({ query: "SELECT 1" })),
@@ -410,5 +450,13 @@ function sqlVectors() {
       forwardBody(row.password, sqlStatements(row.text), row.transaction),
     ),
   }));
-  return { connections, transactions, bodies, decoded, forwards };
+  return {
+    connections,
+    transactions,
+    startWithin,
+    deadline,
+    bodies,
+    decoded,
+    forwards,
+  };
 }

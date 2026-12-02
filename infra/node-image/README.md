@@ -349,7 +349,7 @@ under its new definition with them in place.
 | `pgcf.slice` | | All databases; the agent sets the awake-database memory budget, 80 % of RAM until then |
 | `pgcfbackup.slice` | | barman-cloud jobs (transient units the agent starts); 512 MiB, CPU and IO weight 20; no dash in the name, because systemd nests `pgcf-backup.slice` inside `pgcf.slice` and the jobs would run under the databases' memory ceiling |
 | `pgcf-agent.service` | root | `pgcf-agent run`, `Type=notify`; a mount namespace of its own, `PrivateMounts=yes` (see [The agent unit](#the-agent-unit)); creates `/run/pgcf/agent` |
-| `pgcf-gateway.service` | `pgcf-gateway` | `pgcf-native-gateway` in local mode on loopback; starts once `/var/lib/pgcf/credentials/gateway.env` exists |
+| `pgcf-gateway.service` | `pgcf-gateway` | `pgcf-native-gateway` in local mode on loopback; starts once `/var/lib/pgcf/credentials/gateway.env` exists; `LimitCORE=0` and `MemorySwapMax=0`, because the gateway holds salted passwords in memory for a minute (and `LimitNOFILE=65536`, which sizes its queues) |
 | `pgcf-cloudflared.service` | `pgcf-cloudflared` | The Tunnel; starts once `/var/lib/pgcf/credentials/tunnel-token.cred` exists |
 | `ssh.service` | root | Loopback only, user certificates only (no CA ships, so no login until the agent writes the operator's CA key, which it does only while the shell is on); host keys are created at first boot |
 
@@ -413,7 +413,9 @@ package from creating a default cluster.
   `Restart=no`: every start goes through the agent's admission.
 - **Limits:** `MemorySwapMax=0`, `TasksMax=64` and, until the agent applies the database's size, the
   smallest class (`MemoryMax=256M`, `MemoryHigh=230M`). The agent sets `MemoryMax`, `MemoryHigh` (90 %),
-  `CPUWeight`, `IOWriteBandwidthMax`, `IOWriteIOPSMax`, `IOReadBandwidthMax`, `IOReadIOPSMax` and `TasksMax` as persistent unit properties
+  `CPUWeight`, `IOWriteBandwidthMax`, `IOWriteIOPSMax`, `IOReadBandwidthMax`, `IOReadIOPSMax` and `TasksMax`
+  (the database's `max_connections` and 40 more: the template's 64 refused the fork of a backend long before a
+  class of 200 connections was full) as persistent unit properties
   (`SetUnitProperties`), never by `daemon-reload`. `CPUQuota` is set only after ready (for a wake, after the policy's `cpu_boost_ms`, so that the
   start-up and the first requests are not throttled) and cleared
   at stop with the empty assignment `CPUQuota=` (`CPUQuotaPerSecUSec` = `UINT64_MAX` over D-Bus
@@ -853,7 +855,14 @@ token or the route keyring changed.
   (databases, identified by uid); the archive clients are reached as
   `/usr/libexec/pgcf/pgcf-archive` and `/usr/libexec/pgcf/pgcf-wal-fetch`.
 - After enrollment it writes `/var/lib/pgcf/credentials/gateway.env` (`PGCF_REGION_ID`,
-  `PGCF_ROUTE_KEY`, mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
+  `PGCF_NODE_ID`, `PGCF_ROUTE_KEY` and, from the node's `MemTotal` and cores, the gateway's
+  `PGCF_GATEWAY_MEMORY_BYTES` (a thirty-second of the memory, 192 MiB to 2 GiB),
+  `PGCF_GATEWAY_RESERVE_BYTES` (half of it), `PGCF_GATEWAY_TOTAL_SESSIONS` (the sessions those buffers
+  hold at 144 KiB, 2,000 to 24,000) and `PGCF_GATEWAY_HANDSHAKES` (32 for each core, 128 to 1,024);
+  it writes the file again with every start of the agent, but the gateway reads it only when it
+  starts, and a release installs its binaries and restarts the gateway before the new agent has
+  rewritten the file: a bigger node's caps are live from the gateway's next restart after that, for
+  example the following release; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
   then starts `pgcf-gateway` and `pgcf-cloudflared`. It deletes the enrollment seed
   `/var/lib/pgcf/enrollment/seed.json` afterwards.
 - A release the page names (plan 9.3) changes the binaries without a reboot: the agent downloads

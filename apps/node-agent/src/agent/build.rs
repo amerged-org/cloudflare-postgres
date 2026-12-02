@@ -24,7 +24,7 @@ use crate::{
     sleep,
     state::{self, DatabaseState},
     storage::{self, Removal, VolumeId},
-    units::limits::{Io, Limits},
+    units::limits::{self, Io, Limits},
 };
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Arc, time::Duration};
@@ -44,8 +44,6 @@ macro_rules! build_failed {
     };
 }
 
-/// The tasks one database's unit may have (`TasksMax=` of the unit template).
-const TASKS_MAX: u64 = 64;
 /// One additional attempt after a proven WAL-fetch timeout; other recovery failures are not
 /// retried. The database remains unpublished until its first DONE backup, and the existing API
 /// operation deadlines still apply. A restarted agent resumes an interrupted build as before.
@@ -310,7 +308,7 @@ impl<M: Machine> Core<M> {
         Limits {
             memory_mib: entry.memory_mib,
             cpu_millicores: entry.cpu_millicores,
-            tasks_max: TASKS_MAX,
+            tasks_max: limits::tasks_max(entry.max_connections),
             io: Some(Io::scaled(
                 self.machine.device(volume),
                 policy.write_bytes_per_second,

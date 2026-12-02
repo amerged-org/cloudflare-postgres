@@ -61,8 +61,10 @@
       "namespace_id": "<BINDING_RATE_LIMIT_NAMESPACE_ID>",
       // Per database + role for same-account Workers on a service binding (no CF-Connecting-IP).
       // They use only this bucket; the Actor's per-minute allowance still bounds each database.
+      // Every HTTP SQL request counts once: 60000 per 60 s is 1000 a second, the Actor's intended
+      // allowance (DATABASE_CONNECTION_LIMIT_PER_MINUTE).
       "simple": {
-        "limit": 1200,
+        "limit": 60000,
         "period": 60,
       },
     },

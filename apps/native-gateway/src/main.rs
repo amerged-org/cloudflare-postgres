@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use pgcf_native_gateway::{
     activation, budget, local, sql,
-    transport::{self, Config, Gateway},
+    transport::{self, Config, Gateway, Limits},
 };
 use pgcf_native_protocol::{agent, constant, route::Keyring, valid_pattern};
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
@@ -61,6 +61,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Err("invalid gateway memory bounds".into());
     }
+    // The caps that follow the node's size: only a variable that is set and invalid stops the
+    // gateway, and the event names the variable, never its value.
+    let limits = Limits::from_environment(|name| std::env::var(name).ok()).map_err(|variable| {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"gateway_limit_invalid","variable":variable})
+        );
+        "invalid gateway limit"
+    })?;
     let config = Arc::new(Config {
         region,
         node,
@@ -70,6 +79,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         reserve_memory,
         guaranteed_memory,
         statement_bound: sql::STATEMENT_BOUND,
+        limits,
     });
     let (stop, receiver) = watch::channel(false);
     // On a node: the agent's table over its local channel, PostgreSQL on Unix sockets, and only
@@ -119,6 +129,18 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+/// Makes the process undumpable (no core dump, and no `ptrace` or `/proc/<pid>/mem` for a process
+/// of the same user): the gateway holds salted passwords that are enough to log in as a role.
+#[cfg(target_os = "linux")]
+fn forbid_memory_dumps() {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes plain integers, no pointers, and changes only this
+    // process's dumpable flag.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn forbid_memory_dumps() {}
 #[tokio::main]
 async fn main() {
     if std::env::args_os()
@@ -133,6 +155,7 @@ async fn main() {
         );
         return;
     }
+    forbid_memory_dumps();
     if run().await.is_err() {
         eprintln!("{{\"event\":\"gateway_stopped_with_error\"}}");
         std::process::exit(1);

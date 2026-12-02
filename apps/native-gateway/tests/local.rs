@@ -200,6 +200,7 @@ impl Node {
             reserve_memory: 96 * 1024 * 1024,
             guaranteed_memory: 3 * 1024 * 1024,
             statement_bound: pgcf_native_gateway::sql::STATEMENT_BOUND,
+            limits: pgcf_native_gateway::transport::Limits::default(),
         }));
         let (stop, receiver) = watch::channel(false);
         let channel = tokio::spawn(local::synchronize(
@@ -1445,6 +1446,35 @@ async fn every_connection_is_labelled_warm_or_cold() {
         released.session_ms,
     ] {
         assert!(mark.is_some(), "{released:?}");
+    }
+    node.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn twenty_http_requests_on_a_role_with_a_connection_limit_of_three_all_succeed() {
+    // PostgreSQL itself refuses the role's fourth session (53300, after the password): the
+    // gateway waits for a session in use instead of failing, so every request is answered.
+    let Some(bin) = binaries() else { return };
+    let cluster = blocking(|| database_cluster(&bin));
+    cluster.psql("postgres", "alter role app connection limit 3");
+    let node = Node::start().await;
+    node.table(vec![entry(
+        1,
+        &operation('a'),
+        Mode::Running,
+        Some(unit(&cluster)),
+    )])
+    .await;
+    let port = node.port;
+    let requests: Vec<_> = (0..20)
+        .map(|id| {
+            let route = route(10 + id, 1, INSTANCE);
+            tokio::spawn(async move { Node::sql_on(port, &route, "select pg_sleep(0.1), 1").await })
+        })
+        .collect();
+    for request in requests {
+        let (status, answer) = request.await.unwrap();
+        assert_eq!(status, 200, "{answer}");
     }
     node.finish().await;
 }

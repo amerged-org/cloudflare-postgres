@@ -27,8 +27,10 @@ pub const POLL_HOLD_MS: u64 = 20_000;
 pub const REDELIVER_MS: u64 = 3_000;
 /// How long a delivered ticket whose connections all left is kept for its late result.
 pub const TICKET_LEASE_MS: u64 = 10_000;
-pub const MAX_HELD_PER_DATABASE: usize = 32;
-pub const MAX_HELD_TOTAL: usize = 512;
+/// The most connections of one database a gateway holds for its wake; the next is refused 429.
+pub const MAX_HELD_PER_DATABASE: usize = 64;
+/// The most connections a gateway holds for wakes in all; the next is refused 503.
+pub const MAX_HELD_TOTAL: usize = 2048;
 /// Every reason the node agent's wake result may name (`WAKE_REASONS` of
 /// `packages/contracts/src/node-local.ts`).
 pub const REASONS: [&str; 20] = [

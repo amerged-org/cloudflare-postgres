@@ -24,6 +24,10 @@ RestartSec=1s
 OOMScoreAdjust=-900
 MemoryLow=128M
 LimitNOFILE=65536
+# The gateway holds the salted passwords of the logins PostgreSQL proved for a minute, which are
+# enough to log in as the role: no core dump of the process, and none of its memory in swap.
+LimitCORE=0
+MemorySwapMax=0
 UMask=0077
 
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

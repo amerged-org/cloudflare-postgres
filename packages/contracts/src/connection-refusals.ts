@@ -3,7 +3,7 @@
 // in `error-guide.ts`, which the Edge does not load.
 
 /**
- * Why the Edge refuses a connection or an HTTP query before it reaches PostgreSQL. A SQLSTATE
+ * Why the Edge or the gateway refuses a connection or an HTTP query before it reaches PostgreSQL. A SQLSTATE
  * alone names one of several causes; the closed reason is appended to the message, as
  * `... (pgcf: rate_limited)`, so a client that shows only the message still learns the cause.
  * An unknown or deleted database, an unknown role and a wrong password are one refusal by design
@@ -23,6 +23,11 @@ export const CONNECTION_REFUSALS = {
     message: "connection admission unavailable",
   },
   wake_deadline: { sqlstate: "57P03", message: "database is not ready yet" },
+  deadline: {
+    sqlstate: "57P03",
+    message: "request deadline passed before it was sent",
+  },
+  sql_queue_full: { sqlstate: "53300", message: "too many connections" },
   database_not_accepting: {
     sqlstate: "57P03",
     message: "database is not accepting connections",

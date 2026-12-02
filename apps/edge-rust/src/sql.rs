@@ -54,8 +54,17 @@ impl SqlFailure {
     pub fn too_large() -> Self {
         Self::new("54000", "request is too large")
     }
+    /// A refusal before the send: nothing reached the gateway, so a caller may retry it. After the
+    /// send every failure is [`SqlFailure::unknown_outcome`].
     pub fn gateway() -> Self {
         Self::new("08006", "gateway connection failed")
+    }
+    /// The request's start deadline passed before it was sent; nothing was sent.
+    pub fn deadline() -> Self {
+        Self::new(
+            "57P03",
+            "request deadline passed before it was sent (pgcf: deadline)",
+        )
     }
     /// The Edge never retries a forwarded request: an answer that does not come from the gateway
     /// is reported as an unknown outcome.
@@ -172,6 +181,25 @@ pub fn transaction(header: impl Fn(&str) -> Option<String>) -> Result<Transactio
     characteristics.read_only = flag("Neon-Batch-Read-Only")?;
     characteristics.deferrable = flag("Neon-Batch-Deferrable")?;
     Ok(characteristics)
+}
+
+/// The optional start deadline of a request (`Pgcf-Start-Within-Ms`): an integer from 1 to
+/// `MAX_START_WITHIN_MS` written plainly (digits only, no leading zero). Anything else is a request
+/// the Edge refuses, as `contracts/src/edge-sql.ts` `startWithin` does.
+pub fn start_within(header: Option<&str>) -> Result<Option<u32>, SqlFailure> {
+    let Some(value) = header else {
+        return Ok(None);
+    };
+    let plain = !value.is_empty()
+        && value.len() <= 5
+        && !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit());
+    match value.parse::<u32>() {
+        Ok(milliseconds) if plain && u64::from(milliseconds) <= constant("MAX_START_WITHIN_MS") => {
+            Ok(Some(milliseconds))
+        }
+        _ => Err(SqlFailure::invalid()),
+    }
 }
 
 /// The body, as text: the gateway's bound has been kept while reading it.

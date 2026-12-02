@@ -998,8 +998,10 @@ own that counts every route of one source network (600 per 60 s, a product defau
 without it every public WebSocket connection and HTTP query is refused with `53300` "connection
 admission unavailable", so add the namespace before or with the deploy), a
 `BINDING_CONNECTION_RATE_LIMITER` rate limit with a namespace of its own for same-account Workers
-on a service binding (without it every such caller is refused with `53300` "connection admission
-unavailable"), and `DATABASE_ACTOR_LOCATION_HINT`,
+on a service binding (60,000 per 60 s in the example: every HTTP SQL request counts once, and 1,000 a
+second for one database needs the API Worker's `DATABASE_CONNECTION_LIMIT_PER_MINUTE` at 60,000 as well,
+up to its ceiling of 120,000; without the limiter every such caller is refused with `53300` "connection
+admission unavailable"), and `DATABASE_ACTOR_LOCATION_HINT`,
 which must equal the API Worker's value; the hint places only DatabaseActor objects created after
 it is set.
 

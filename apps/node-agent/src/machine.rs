@@ -154,13 +154,53 @@ async fn postgres_version(program: &Path) -> io::Result<()> {
     }
 }
 
+/// What the gateway's caps follow: the node's memory (`MemTotal`) and its cores.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeSize {
+    pub memory_bytes: u64,
+    pub cores: u32,
+}
+#[cfg(any(target_os = "linux", test))]
+impl NodeSize {
+    /// The gateway's caps for a node of this size, as the variables the gateway reads
+    /// (`apps/native-gateway/README.md`). The accounted buffer memory is a thirty-second of the
+    /// node's memory (192 MiB is the least, what the gateway has without a variable, and 2 GiB the
+    /// most) and its reserve half of that; the sessions of all databases are as many as those
+    /// buffers hold at 144 KiB a session (2,000 at the least, 24,000 at the most, which the
+    /// gateway's descriptor limit allows beside its queues); and 32 connections for each core may
+    /// have their request read at once (128 at the least, 1,024 at the most).
+    pub(crate) fn gateway_limits(self) -> [(&'static str, u64); 4] {
+        const MIB: u64 = 1 << 20;
+        // The gateway's accounted memory for one session (`SESSION_MEMORY_BYTES` of its transport).
+        const SESSION_BYTES: u64 = 144 * 1024;
+        let memory = (self.memory_bytes / 32 / MIB).clamp(192, 2_048) * MIB;
+        let reserve = memory / MIB / 2 * MIB;
+        [
+            ("PGCF_GATEWAY_MEMORY_BYTES", memory),
+            ("PGCF_GATEWAY_RESERVE_BYTES", reserve),
+            (
+                "PGCF_GATEWAY_TOTAL_SESSIONS",
+                (memory / SESSION_BYTES).clamp(2_000, 24_000),
+            ),
+            (
+                "PGCF_GATEWAY_HANDSHAKES",
+                (u64::from(self.cores) * 32).clamp(128, 1_024),
+            ),
+        ]
+    }
+}
+
 /// The gateway's environment file (`EnvironmentFile=` of `pgcf-gateway.service`): the node's
-/// region and ID, and the keyring derived for the node, which verifies only the routes made for
-/// it. The keyring is one line in single quotes, which an environment file takes literally.
+/// region and ID, the caps that follow the node's size when it is known (without them the gateway
+/// runs with its defaults), and the keyring derived for the node, which verifies only the routes
+/// made for it. The keyring is one line in single quotes, which an environment file takes
+/// literally.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn gateway_environment(
     node: &NodeIdentity,
     credentials: &serde_json::Value,
+    size: Option<NodeSize>,
 ) -> io::Result<String> {
     let keyring = serde_json::to_string(&crate::node_link::route_keyring(credentials))?;
     if keyring.contains(['\'', '\n'])
@@ -169,8 +209,14 @@ pub(crate) fn gateway_environment(
     {
         return Err(io::Error::other("credentials that cannot be written"));
     }
+    let limits: String = size
+        .map(NodeSize::gateway_limits)
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| format!("{name}={value}\n"))
+        .collect();
     Ok(format!(
-        "PGCF_REGION_ID={}\nPGCF_NODE_ID={}\nPGCF_ROUTE_KEY='{keyring}'\n",
+        "PGCF_REGION_ID={}\nPGCF_NODE_ID={}\n{limits}PGCF_ROUTE_KEY='{keyring}'\n",
         node.region_id, node.id
     ))
 }
@@ -686,10 +732,76 @@ mod tests {
     }
 
     #[test]
+    fn the_gateways_caps_follow_the_nodes_memory_and_cores_and_never_fall_below_its_defaults() {
+        let environment = |size: NodeSize| {
+            let keyring = json!({"active": "k1", "keys": {"k1": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}});
+            gateway_environment(&node(), &json!({"route_keyring": keyring}), Some(size)).unwrap()
+        };
+        let value = |text: &str, name: &str| -> u64 {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        const GIB: u64 = 1 << 30;
+        // A node of 12 GiB and 6 cores: a thirty-second of its memory for the gateway's buffers,
+        // half of that for the reserve, the sessions those buffers hold, 32 handshakes a core.
+        let text = environment(NodeSize {
+            memory_bytes: 12 * GIB,
+            cores: 6,
+        });
+        assert_eq!(value(&text, "PGCF_GATEWAY_MEMORY_BYTES"), 384 << 20);
+        assert_eq!(value(&text, "PGCF_GATEWAY_RESERVE_BYTES"), 192 << 20);
+        assert_eq!(value(&text, "PGCF_GATEWAY_TOTAL_SESSIONS"), 2_730);
+        assert_eq!(value(&text, "PGCF_GATEWAY_HANDSHAKES"), 192);
+        // A small node gets what the gateway has without them, and a very large one is capped.
+        let small = environment(NodeSize {
+            memory_bytes: GIB,
+            cores: 1,
+        });
+        assert_eq!(
+            [
+                value(&small, "PGCF_GATEWAY_MEMORY_BYTES"),
+                value(&small, "PGCF_GATEWAY_RESERVE_BYTES"),
+                value(&small, "PGCF_GATEWAY_TOTAL_SESSIONS"),
+                value(&small, "PGCF_GATEWAY_HANDSHAKES"),
+            ],
+            [192 << 20, 96 << 20, 2_000, 128]
+        );
+        let large = environment(NodeSize {
+            memory_bytes: 512 * GIB,
+            cores: 128,
+        });
+        assert_eq!(value(&large, "PGCF_GATEWAY_MEMORY_BYTES"), 2 * GIB);
+        assert_eq!(value(&large, "PGCF_GATEWAY_HANDSHAKES"), 1_024);
+        // The gateway takes every value of every size: its own parser and byte-budget check.
+        for size in [(GIB, 1), (12 * GIB, 6), (64 * GIB, 16), (512 * GIB, 128)] {
+            let text = environment(NodeSize {
+                memory_bytes: size.0,
+                cores: size.1,
+            });
+            let read = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('=').map(String::from))
+            };
+            pgcf_native_gateway::transport::Limits::from_environment(read).unwrap();
+            let bytes = |name| value(&text, name) as usize;
+            pgcf_native_gateway::budget::check_bounds(
+                bytes("PGCF_GATEWAY_MEMORY_BYTES"),
+                96 << 20,
+                bytes("PGCF_GATEWAY_RESERVE_BYTES"),
+                3 << 20,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn the_gateways_environment_names_its_region_its_node_and_the_nodes_keyring() {
         let keyring =
             json!({"active": "k1", "keys": {"k1": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}});
-        let text = gateway_environment(&node(), &json!({"route_keyring": keyring})).unwrap();
+        let text = gateway_environment(&node(), &json!({"route_keyring": keyring}), None).unwrap();
         assert_eq!(
             text,
             format!(
@@ -877,15 +989,15 @@ mod tests {
         let mut later = keyring.clone();
         later["a_property_of_a_later_release"] = 1.into();
         assert_eq!(
-            gateway_environment(&node(), &json!({"route_keyring": later})).unwrap(),
-            gateway_environment(&node(), &json!({"route_keyring": keyring})).unwrap()
+            gateway_environment(&node(), &json!({"route_keyring": later}), None).unwrap(),
+            gateway_environment(&node(), &json!({"route_keyring": keyring}), None).unwrap()
         );
     }
 
     #[test]
     fn credentials_that_could_break_out_of_the_line_are_not_written() {
         let credentials = json!({"route_keyring": {"active": "it's"}});
-        assert!(gateway_environment(&node(), &credentials).is_err());
+        assert!(gateway_environment(&node(), &credentials, None).is_err());
         let credentials = json!({"route_keyring": {"active": "k1"}});
         for broken in [
             NodeIdentity {
@@ -897,7 +1009,7 @@ mod tests {
                 ..node()
             },
         ] {
-            assert!(gateway_environment(&broken, &credentials).is_err());
+            assert!(gateway_environment(&broken, &credentials, None).is_err());
         }
     }
 }

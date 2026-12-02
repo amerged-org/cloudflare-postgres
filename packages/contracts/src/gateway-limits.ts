@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+// The gateway's defaults, which it runs with when its environment names none: the node agent
+// writes PGCF_GATEWAY_MEMORY_BYTES, PGCF_GATEWAY_RESERVE_BYTES, PGCF_GATEWAY_TOTAL_SESSIONS and
+// PGCF_GATEWAY_HANDSHAKES from the node's memory and cores (`NodeSize::gateway_limits` in
+// apps/node-agent/src/machine.rs), and none of them goes below the values here.
+//
 // The gateway's accounted buffer memory in all. A database within its guaranteed share may draw on
 // all of it; beyond the share a database competes only for what is left after the reserve (96
 // MiB), which one database can occupy alone. The reserve covers the guaranteed share of reserve /
