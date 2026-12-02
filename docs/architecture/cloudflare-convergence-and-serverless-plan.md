@@ -1,8 +1,20 @@
-# HTTP SQL scale wave: built on `feat/scale-path`, not released — 2026-12-02
+# HTTP SQL scale wave: merged, Edge and API live, node release pending — 2026-12-02
 
 The HTTP SQL scale wave (an integrator's request for many concurrent HTTP queries on one database
-and on many) is committed on the branch `feat/scale-path` and neither merged, deployed nor released.
-What changed:
+and on many) is merged as [PR #68](https://github.com/amerged-org/cloudflare-postgres/pull/68)
+(main `ddcaa5f7`, CI run [46953650036](https://github.com/amerged-org/cloudflare-postgres/actions/runs/46953650036),
+signed by `sign-release`). Before the merge an independent security review of the salted-password
+cache, the unit hardening and the queue, and an independent correctness review of the pool, the
+deadline, the Edge mapping and the agent were applied. `pgcf-api-dev` and `pgcf-edge-dev` were
+uploaded from that commit with every live binding kept (57 of 57 and 8 of 8, compatibility
+unchanged) and deployed at 100 %: API `ac12caea` → `a17a5629`, Edge `83eec00c` → `e02bfed8`; SQL
+through the new Edge answered for Development databases in EU and US and a Production database in
+EU. The live admission limits (`DATABASE_CONNECTION_LIMIT_PER_MINUTE` 60000, binding limiter 60000)
+are not set yet; they follow when the adopter switches its HTTP SQL overflow on. The signed node
+release to EU1 and US1 (gateway queue, salted-password cache, start deadline, node-sized caps)
+waits for the owner's release window. The first CI attempt on `main` failed only the workerd test
+"a caller without a source IP counts in the limiter of service bindings", which depends on the
+limiter's time window; the rerun passed. What changed:
 
 - **Edge.** Every failure of an HTTP SQL request after it was sent to the gateway answers `08007`
   (a gateway answer whose body cannot be read was `08006`); `08006` is a refusal before the send.
