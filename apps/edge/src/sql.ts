@@ -7,8 +7,14 @@
  * (`apps/native-gateway/src/sql.rs`). The limiters come first, from the headers alone, so that
  * a client over its budget costs no body read, no parsing and no validation; the Actor's admission
  * and the route follow the understood body (a route token lives 30 s, a slow upload must not
- * outlive it). The Edge never retries a forwarded request: an answer that does not come from the
- * gateway is reported as an unknown outcome (08007).
+ * outlive it). The Edge never retries a forwarded request: from the send on, every failure (a
+ * gateway that does not answer, an answer that does not come from the gateway or cannot be read)
+ * is reported as an unknown outcome (08007), and 08006 is only ever a refusal before the send.
+ *
+ * A request may carry `Pgcf-Start-Within-Ms`, how long it may take until its statements are
+ * sent to PostgreSQL. The Edge takes off its own time, refuses a request whose deadline has passed
+ * before the send (57P03) and forwards what is left in the same header; the gateway holds the rest
+ * of it through the wake, its queue and the login.
  *
  * The password of the connection string goes to the gateway in the request body only; it is
  * never logged, and neither are statements or parameters.

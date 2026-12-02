@@ -231,7 +231,7 @@ A refused database connection or HTTP query reaches the client as a PostgreSQL e
 ### `sql_queue_full` (SQLSTATE 53300)
 
 - Message: `too many connections (pgcf: sql_queue_full)`
-- Cause: The gateway holds at most 4 PostgreSQL sessions of one role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`). Requests that find them busy wait in a queue of at most 256 for at most 10 seconds (or until their start deadline); this one found the queue full or waited that long, or PostgreSQL refused a new session for the role's connection limit while a session of the role was busy. Nothing was sent to PostgreSQL.
+- Cause: By default the gateway holds at most 4 PostgreSQL sessions of one database and role for HTTP queries (`PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE`, at most 32), and fewer while PostgreSQL's own connection limit of the role or the database refuses more. A request that finds them busy waits in a queue of at most 256 for at most 10 seconds (or until its start deadline); this one found the queue full or waited the 10 seconds. Nothing was sent to PostgreSQL.
 - Fix: Retry shortly; raise the role's `connection_limit` or spread the load over more roles if it persists.
 - Retry: Yes: the statement did not run.
 

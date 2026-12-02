@@ -1,3 +1,37 @@
+# HTTP SQL scale wave: built on `feat/scale-path`, not released — 2026-12-02
+
+The HTTP SQL scale wave (an integrator's request for many concurrent HTTP queries on one database
+and on many) is committed on the branch `feat/scale-path` and neither merged, deployed nor released.
+What changed:
+
+- **Edge.** Every failure of an HTTP SQL request after it was sent to the gateway answers `08007`
+  (a gateway answer whose body cannot be read was `08006`); `08006` is a refusal before the send.
+  The Edge reads the optional header `Pgcf-Start-Within-Ms` (1 to 60,000, else `08P01`), takes off its
+  own time and forwards what is left in the same header; a deadline that passed before the send is
+  `57P03` "(pgcf: deadline)". The Rust Edge and the generated vectors follow.
+- **Gateway.** HTTP SQL holds at most `PGCF_GATEWAY_SQL_SESSIONS_PER_ROLE` sessions per database and
+  role (default 4), queues the rest (256, at most 10 s or the start deadline, first come first
+  served, a cleaned session goes straight to the longest waiter) and waits instead of failing when
+  PostgreSQL refuses a new session for a connection limit of its own while sessions of the role are in
+  use; a full or expired queue is `53300` "(pgcf: sql_queue_full)" before anything is sent. A start
+  deadline that passes while the request waits for a wake, the queue, a session or the login is `57P03`;
+  no statement is sent. Idle sessions live 60 s. The salted-password cache (11.4) serves the
+  WebSocket and the HTTP login. Held wakes: 64 per database, 2,048 per gateway.
+- **Admission.** The Actor's ceiling for `DATABASE_CONNECTION_LIMIT_PER_MINUTE` is 120,000 (unset
+  still means 12,000); the example configurations carry 60,000 and the Edge's service-binding limiter
+  60,000 per 60 s. No live setting was changed.
+- **Node.** The agent writes the gateway's memory (a thirty-second of `MemTotal`, 192 MiB to 2 GiB),
+  reserve (half), total sessions (what that memory holds at 144 KiB, 2,000 to 30,000) and handshakes
+  (32 a core, 128 to 1,024) to `gateway.env`; a database unit's `TasksMax` is `max_connections + 40`;
+  `pgcf-cloudflared.service` has `LimitNOFILE=70000`.
+
+Verified locally and nowhere else: the tests of the gateway (`tests/sql.rs` against the PostgreSQL
+double; `tests/local.rs` against a real PostgreSQL 18.6, where 20 concurrent HTTP requests on a role with
+`connection limit 3` all succeeded), the Edge, the contracts, the API, the agent's pure tests and the
+image tests. Not done: the security review of the
+cache, the PGCF release (Edge and API deploy, signed node release, the two live limits), the readback
+of the agent and gateway versions and of the admission lines, and any measurement of throughput.
+
 # Role connection-limit update and admission network class — 2026-12-02
 
 [PR #66](https://github.com/amerged-org/cloudflare-postgres/pull/66) (main `7e12978c`, CI run
@@ -18,6 +52,7 @@ same-account service binding. One customer page that issued four parallel reques
 2.3 to 9.1 s to 1.8 to 3.0 s; about 75 to 80 ms per sequential statement remain, the round trip from
 the adopter's Durable Object to the node, which the HTTP SQL queue, salted-password cache, start
 deadline and node-sized gateway caps of the next PGCF wave address.
+
 
 # PostgreSQL 18.7 and managed extensions live rollout — 2026-11-18
 
@@ -3558,6 +3593,7 @@ From the canary on, the EU1 stack is production.
 | The Edge target is not part of this rework | The deployed Edge is TypeScript; the approved Rust/Wasm target stays until the owner decides D12 |
 | Contabo Custom Images not bought | Pull install through rescue; buying becomes a costed decision only if the rescue path fails |
 | `.prettierignore` keeps `*.md` and `infra` out of `format:check` | A one-time reformat would touch the documents and image files that parallel work edits; the check covers the code and its configuration |
+| The gateway keeps the salted password of a login PostgreSQL proved, for at most 60 s (proposed 2026-12-02 and built on branch `feat/scale-path`; it takes effect only after a security review) | Every HTTP SQL request ran 4,096 rounds of PBKDF2 to match a pooled session, and that cost, serialized per database, bounded a database's request rate. The cache stores only salted passwords of logins whose server signature PostgreSQL checked, so a wrong guess never takes a place or evicts one; the key is HMAC-SHA-256 under a process-random key over length-prefixed database, role, salt, iteration count and password, so nothing that identifies a password or role is a map key; entries are zeroized, last at most 60 s (the lifetime of a pooled session, so a rotated password stops working as it did) and are at most 4,096. The alternative (no cache, a bigger derivation budget) buys CPU on the node for the same result. Not cached: the password itself, and any derivation PostgreSQL did not prove |
 
 ### 11.5 Decisions open for the owner
 

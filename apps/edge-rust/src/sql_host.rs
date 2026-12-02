@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! HTTP SQL at the Edge (`POST /sql`): admitted as a WebSocket connection is admitted, signed a
 //! route and forwarded once to the gateway of the node that serves the database, which runs it on
-//! a pooled PostgreSQL session. The Edge never retries a forwarded request.
+//! a pooled PostgreSQL session. The Edge never retries a forwarded request: from the send on every
+//! failure is an unknown outcome (08007). The optional header `Pgcf-Start-Within-Ms` is forwarded
+//! less the Edge's own time, as `apps/edge/src/sql.ts` does.
 //!
 //! Limiters run from the headers alone before any body is read, parsed or validated, matching
 //! `apps/edge/src/sql.ts`; the Actor's admission and route signing follow the understood body.
