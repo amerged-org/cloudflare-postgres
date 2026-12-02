@@ -1099,8 +1099,12 @@ test(
               { query: "SELECT 1" },
               { database, ...withDeadline(ms) },
             );
-            assert.equal(refused.status, 400);
-            assert.equal(refused.json.code, "08P01");
+            assert.equal(refused.status, 400, `Pgcf-Start-Within-Ms: "${ms}"`);
+            assert.equal(
+              refused.json.code,
+              "08P01",
+              `Pgcf-Start-Within-Ms: "${ms}"`,
+            );
           }
           assert.equal((await stats()).length, 0);
           // Without the header nothing is forwarded.
