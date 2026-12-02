@@ -1,4 +1,4 @@
-# HTTP SQL scale wave: merged, Edge and API live, node release pending — 2026-12-02
+# HTTP SQL scale wave: live on the Edge, the API and both nodes — 2026-12-02
 
 The HTTP SQL scale wave (an integrator's request for many concurrent HTTP queries on one database
 and on many) is merged as [PR #68](https://github.com/amerged-org/cloudflare-postgres/pull/68)
@@ -9,10 +9,19 @@ deadline, the Edge mapping and the agent were applied. `pgcf-api-dev` and `pgcf-
 uploaded from that commit with every live binding kept (57 of 57 and 8 of 8, compatibility
 unchanged) and deployed at 100 %: API `ac12caea` → `a17a5629`, Edge `83eec00c` → `e02bfed8`; SQL
 through the new Edge answered for Development databases in EU and US and a Production database in
-EU. The live admission limits (`DATABASE_CONNECTION_LIMIT_PER_MINUTE` 60000, binding limiter 60000)
-are not set yet; they follow when the adopter switches its HTTP SQL overflow on. The signed node
-release to EU1 and US1 (gateway queue, salted-password cache, start deadline, node-sized caps)
-waits for the owner's release window. The first CI attempt on `main` failed only the workerd test
+EU. On the owner's instruction the same evening ("ALLES LIVE PROD DEPLOY AUSROLLEN") the signed
+release `sha-ddcaa5f73af6` (spec SHA-256 `23c6c9042fb508b1a4ab41aaf1c29fa010304da12ebfd154b53ce0cab3029174`)
+was registered from the artifacts of main CI run 46953650036 (checksums and signature verified)
+and added to `NATIVE_COLD_STORAGE_RELEASE_IDS`, `NATIVE_EXTENDED_RESOURCES_RELEASE_IDS` and
+`NATIVE_MANAGED_EXTENSIONS_RELEASE_IDS`, because both regions have raised the qualified-release
+floor and the API refuses an unqualified assignment there. The same API version (`cd696cc3`) set
+`DATABASE_CONNECTION_LIMIT_PER_MINUTE` to 60000, and the Edge version `42de53bb` set
+`BINDING_CONNECTION_RATE_LIMITER` to 60000 per 60 s; every other binding was kept. EU assignment
+revision 26 → 27 at 21:41:15 UTC converged in about 15 s, US revision 26 → 27 at 21:41:55 UTC in
+about 10 s; both nodes read back `sha-ddcaa5f73af6` converged and ready, and SQL answered on
+Development databases in EU and US and a Production database in EU right after each step. Rollback
+is the reassignment of `sha-ae97f55752a7` (revision 27 as the expected revision). The derived
+gateway caps take effect at the gateway's next restart after the new agent wrote `gateway.env`. The first CI attempt on `main` failed only the workerd test
 "a caller without a source IP counts in the limiter of service bindings", which depends on the
 limiter's time window; the rerun passed. What changed:
 
