@@ -413,7 +413,9 @@ package from creating a default cluster.
   `Restart=no`: every start goes through the agent's admission.
 - **Limits:** `MemorySwapMax=0`, `TasksMax=64` and, until the agent applies the database's size, the
   smallest class (`MemoryMax=256M`, `MemoryHigh=230M`). The agent sets `MemoryMax`, `MemoryHigh` (90 %),
-  `CPUWeight`, `IOWriteBandwidthMax`, `IOWriteIOPSMax`, `IOReadBandwidthMax`, `IOReadIOPSMax` and `TasksMax` as persistent unit properties
+  `CPUWeight`, `IOWriteBandwidthMax`, `IOWriteIOPSMax`, `IOReadBandwidthMax`, `IOReadIOPSMax` and `TasksMax`
+  (the database's `max_connections` and 40 more: the template's 64 refused the fork of a backend long before a
+  class of 200 connections was full) as persistent unit properties
   (`SetUnitProperties`), never by `daemon-reload`. `CPUQuota` is set only after ready (for a wake, after the policy's `cpu_boost_ms`, so that the
   start-up and the first requests are not throttled) and cleared
   at stop with the empty assignment `CPUQuota=` (`CPUQuotaPerSecUSec` = `UINT64_MAX` over D-Bus
@@ -794,7 +796,8 @@ before inside the namespace; the database units and the backup jobs mount their 
 %d/tunnel-token`, with the token from `LoadCredentialEncrypted=` (`--token-file` exists since
 2025.4.0). Ingress goes to the gateway and, once the shell hostname is on, to `ssh://localhost:22`,
 both behind Cloudflare Access (`scripts/operations/setup-access.ts`, the operator installation
-runbook). The shell hostname, `pgcf-shell-<id>.<domain>`, is off until its Access application
+runbook). The unit sets `LimitNOFILE=70000`: cloudflared holds one local connection to the gateway
+for each of its sessions (at most 30,000) beside the QUIC streams that carry them. The shell hostname, `pgcf-shell-<id>.<domain>`, is off until its Access application
 exists: the API makes it only while its Worker variable `NODE_SHELL_HOSTNAME` is `"true"` (plan 8).
 A change of that variable reaches a running node as a new credentials revision, so the node reads
 its credentials again within one pull and cloudflared keeps running: the Tunnel's ingress is
@@ -853,7 +856,12 @@ token or the route keyring changed.
   (databases, identified by uid); the archive clients are reached as
   `/usr/libexec/pgcf/pgcf-archive` and `/usr/libexec/pgcf/pgcf-wal-fetch`.
 - After enrollment it writes `/var/lib/pgcf/credentials/gateway.env` (`PGCF_REGION_ID`,
-  `PGCF_ROUTE_KEY`, mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
+  `PGCF_NODE_ID`, `PGCF_ROUTE_KEY` and, from the node's `MemTotal` and cores, the gateway's
+  `PGCF_GATEWAY_MEMORY_BYTES` (a thirty-second of the memory, 192 MiB to 2 GiB),
+  `PGCF_GATEWAY_RESERVE_BYTES` (half of it), `PGCF_GATEWAY_TOTAL_SESSIONS` (the sessions those buffers
+  hold at 144 KiB, 2,000 to 30,000) and `PGCF_GATEWAY_HANDSHAKES` (32 for each core, 128 to 1,024);
+  it writes the file again with every start of the agent, so a bigger node raises the caps at the
+  gateway's next start; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
   then starts `pgcf-gateway` and `pgcf-cloudflared`. It deletes the enrollment seed
   `/var/lib/pgcf/enrollment/seed.json` afterwards.
 - A release the page names (plan 9.3) changes the binaries without a reboot: the agent downloads

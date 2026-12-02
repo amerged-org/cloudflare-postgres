@@ -2,7 +2,8 @@
 //! The node itself: `Storage` on LVM, `Units` over systemd's D-Bus, the users in `/etc/passwd`
 //! and `initdb` as the database's user.
 use super::{
-    Account, Boot, CpuTimes, Machine, Memory, Throttle, gateway_environment, initdb_arguments,
+    Account, Boot, CpuTimes, Machine, Memory, NodeSize, Throttle, gateway_environment,
+    initdb_arguments,
 };
 use crate::{
     diagnostics::probe,
@@ -185,6 +186,14 @@ impl Node {
             .ok_or_else(|| io::Error::other("the account is missing after it was made"))
     }
 
+    /// The node's memory and cores, which the gateway's caps follow; none where either is unreadable.
+    fn size(&self) -> Option<NodeSize> {
+        Some(NodeSize {
+            memory_bytes: self.memory()?.total_bytes,
+            cores: self.cpu()?.cores,
+        })
+    }
+
     fn users(&self) -> std::sync::MutexGuard<'_, Users> {
         self.users.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -212,7 +221,7 @@ impl Node {
         create_private_directory(&directory)?;
         write_private(
             &directory.join("gateway.env"),
-            gateway_environment(node, credentials)?.as_bytes(),
+            gateway_environment(node, credentials, self.size())?.as_bytes(),
         )?;
         // The Tunnel token becomes an encrypted systemd credential: through a file, since a
         // command line is public to the node's users.

@@ -13,7 +13,7 @@ use crate::{
     state::{ProvenSleepRecord, Resources},
     storage::{Removal, VolumeId},
     units::{
-        limits::{Io, Limits},
+        limits::{self, Io, Limits},
         slots::Bind,
     },
 };
@@ -928,7 +928,7 @@ impl<M: Machine> Scratch<'_, M> {
             properties: Limits {
                 memory_mib: self.request.resources.memory_mib,
                 cpu_millicores: self.request.resources.cpu_millicores,
-                tasks_max: 64,
+                tasks_max: limits::tasks_max(self.request.settings.max_connections),
                 io: Some(Io::scaled(
                     machine.device(&self.volume),
                     io.write_bytes_per_second,

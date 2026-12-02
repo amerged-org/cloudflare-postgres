@@ -18,6 +18,9 @@ ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol quic --metrics 
 Restart=always
 RestartSec=5s
 TimeoutStartSec=60
+# One local connection to the gateway for each of its sessions (at most 30,000, apps/native-gateway)
+# and the QUIC streams that carry them: well above the 1024 of a default unit.
+LimitNOFILE=70000
 UMask=0077
 
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

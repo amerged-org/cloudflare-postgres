@@ -15,6 +15,15 @@ const IDLE_MEMORY_HIGH_MIB: u64 = 28;
 const IDLE_CPU_WEIGHT: u64 = 10;
 const IDLE_TASKS_MAX: u64 = 64;
 
+/// The tasks a database's unit may have: one for every connection PostgreSQL may accept
+/// (`max_connections`) and forty more for its own processes (the postmaster, the checkpointer, the
+/// writer, the WAL writer, the autovacuum launcher and its workers, the archiver, the logical
+/// replication launcher and the parallel workers it may start). A fixed 64 refused the fork of a
+/// backend long before a class of 200 connections was full.
+pub fn tasks_max(max_connections: u32) -> u64 {
+    u64::from(max_connections) + 40
+}
+
 /// A unit property in the form systemd's cgroup settings take it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Property {
@@ -177,6 +186,18 @@ mod tests {
             tasks_max: 64,
             io,
         }
+    }
+
+    #[test]
+    fn a_unit_may_have_a_task_for_every_connection_and_forty_more_for_postgresqls_own_processes() {
+        assert_eq!(tasks_max(25), 65);
+        assert_eq!(tasks_max(160), 200);
+        let properties = Limits {
+            tasks_max: tasks_max(160),
+            ..limits(256, 1000, None)
+        }
+        .properties();
+        assert!(properties.contains(&Property::TasksMax(200)));
     }
 
     #[test]

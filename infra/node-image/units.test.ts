@@ -268,6 +268,11 @@ test("the agent may hold 65536 descriptors, so one uid's connections to the arch
   assert.deepEqual(assignments(unit, "LimitNOFILE"), ["65536"]);
 });
 
+test("cloudflared may hold 70000 descriptors, so a stream and its local connection for every session of a large gateway fit its table", () => {
+  const unit = readFileSync(new URL("pgcf-cloudflared.service", units), "utf8");
+  assert.deepEqual(assignments(unit, "LimitNOFILE"), ["70000"]);
+});
+
 test("a killed agent is started again within a quarter of a second, and a start that fails waits in the agent", () => {
   // The first wake after `kill -9` of the agent waits for the next process: systemd starts it after
   // RestartSec (1 s on EU1, 2026-10-23, of 46 s to the first served wake). The back-off of a start

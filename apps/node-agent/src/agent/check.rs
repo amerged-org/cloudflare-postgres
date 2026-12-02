@@ -31,7 +31,6 @@ pub const SCRATCH: &str = "pgcfcheckscratch0000";
 const VOLUME_BYTES: u64 = 1 << 30;
 const MEMORY_MIB: u64 = 256;
 const MAX_CONNECTIONS: u32 = 10;
-const TASKS_MAX: u64 = 64;
 const ARCHIVE_TIMEOUT_SECONDS: u32 = 60;
 
 /// What a check found.
@@ -150,7 +149,7 @@ async fn answer<M: Machine>(
         properties: Limits {
             memory_mib: MEMORY_MIB,
             cpu_millicores: 1000,
-            tasks_max: TASKS_MAX,
+            tasks_max: crate::units::limits::tasks_max(MAX_CONNECTIONS),
             io: None,
         }
         .properties(),
