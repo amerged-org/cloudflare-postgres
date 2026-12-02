@@ -738,6 +738,16 @@ describe("HTTP SQL in the Neon serverless driver's wire format", () => {
     });
     expect(connection.limit).not.toHaveBeenCalled();
     expect(perDatabase.limit).not.toHaveBeenCalled();
+    // The log names the caller's network class, never its address.
+    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string)).toMatchObject({
+      event: "sql_admission",
+      network: "binding",
+    });
+    await post(admitting(awake()), { query: "select 1" });
+    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string)).toMatchObject({
+      event: "sql_admission",
+      network: "public",
+    });
   });
 
   it("gets the DatabaseActor with the configured location hint, and none without one", async () => {

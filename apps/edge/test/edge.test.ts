@@ -1823,9 +1823,11 @@ describe("native edge admission with real Workers D1 and route-token modules", (
       DATABASE_CONNECTION_RATE_LIMITER: databaseLimit,
     };
     const connected = await open({ ip: null, bindings });
-    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string).outcome).toBe(
-      "accepted",
-    );
+    // The log names the caller's network class, never its address.
+    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string)).toMatchObject({
+      outcome: "accepted",
+      network: "binding",
+    });
     expect(binding.limit).toHaveBeenCalledExactlyOnceWith({
       key: JSON.stringify([database, "app", "binding"]),
     });
@@ -1840,6 +1842,9 @@ describe("native edge admission with real Workers D1 and route-token modules", (
     expect(await errorCode(await open({ ip: null, bindings }))).toBe("53300");
     allow = true;
     await open({ bindings });
+    expect(JSON.parse(logs.mock.calls.at(-1)![0] as string).network).toBe(
+      "public",
+    );
     expect(binding.limit).toHaveBeenCalledTimes(2);
     expect(connection.limit).toHaveBeenCalledTimes(1);
     expect(databaseLimit.limit).toHaveBeenCalledTimes(1);

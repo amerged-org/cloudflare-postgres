@@ -68,6 +68,17 @@ export function edgeShare(duration: number, ...waits: (number | undefined)[]) {
   );
 }
 
+/**
+ * The caller's network class for the log: a request without `CF-Connecting-IP` arrived over a
+ * service binding; every other one, a malformed address included, is public. Never the address.
+ */
+export function callerNetwork(request: Request): "binding" | "public" {
+  return connectionRateKey(request.headers.get("CF-Connecting-IP")) ===
+    "binding"
+    ? "binding"
+    : "public";
+}
+
 export class AdmissionFailure extends Error {
   readonly sqlstate: string;
   /** The refusal is answered as an unknown database or role is: by the decoy. */
