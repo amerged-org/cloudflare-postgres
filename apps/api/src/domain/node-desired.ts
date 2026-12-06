@@ -165,7 +165,13 @@ async function databaseRoles(
     // A deleted role is only named: the node removes it from PostgreSQL and reports back, and its
     // credential is never sent again.
     if (role.deleted_at !== null) {
-      roles.push({ name: role.name, state: "absent" });
+      roles.push({
+        name: role.name,
+        state: "absent",
+        ...(role.delete_reassign_to === null
+          ? {}
+          : { reassign_owned_to: role.delete_reassign_to }),
+      });
       continue;
     }
     roles.push({
@@ -310,7 +316,7 @@ export async function nodeDesiredPage(
           ORDER BY o.generation DESC,o.created_at DESC,o.id DESC LIMIT 1)) operation,
        (SELECT json_group_array(json_object('database_id',r.database_id,'name',r.name,'owner',r.owner,'password_revision',r.password_revision,
           'password_ciphertext',r.password_ciphertext,'password_iv',r.password_iv,'password_kid',r.password_kid,'deleted_at',r.deleted_at,
-          'valid_until',r.valid_until,'connection_limit',r.connection_limit,'member_of',json(r.member_of_json),'membership_options',r.membership_options,'bypass_rls',r.bypass_rls))
+          'delete_reassign_to',r.delete_reassign_to,'valid_until',r.valid_until,'connection_limit',r.connection_limit,'member_of',json(r.member_of_json),'membership_options',r.membership_options,'bypass_rls',r.bypass_rls))
           FROM roles r WHERE r.database_id=d.id) roles_json,
        EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.database_id=d.id AND e.kind='ready') ever_ready,
        EXISTS(SELECT 1 FROM operations co WHERE co.database_id=d.id AND co.kind='database.create' AND co.status='failed') create_failed,

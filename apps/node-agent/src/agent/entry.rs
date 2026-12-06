@@ -201,7 +201,7 @@ impl Entry {
     pub fn role_hash(&self) -> String {
         wake::role_revision_hash(self.roles.iter().filter_map(|role| match role {
             Wanted::Present(role) => Some((role.name.as_str(), role.revision)),
-            Wanted::Absent(_) => None,
+            Wanted::Absent { .. } => None,
         }))
     }
     /// The revision of every present role.
@@ -210,7 +210,7 @@ impl Entry {
             .iter()
             .filter_map(|role| match role {
                 Wanted::Present(role) => Some((role.name.clone(), role.revision)),
-                Wanted::Absent(_) => None,
+                Wanted::Absent { .. } => None,
             })
             .collect()
     }

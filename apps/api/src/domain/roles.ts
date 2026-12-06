@@ -433,14 +433,32 @@ export async function deleteRole(
   c: ApiContext,
   id: string,
   name: string,
+  reassignOwnedTo?: string,
 ): Promise<Response> {
   const db = await databaseForRequest(c, id);
   if (name === OWNER_ROLE_NAME)
     throw new ApiError("invalid_request", "The owner role cannot be deleted");
+  if (reassignOwnedTo === name)
+    throw new ApiError(
+      "invalid_request",
+      "reassign_owned_to must name a different role",
+    );
   return withIdempotency(c, {
     replay: (operation, status) =>
       databaseOperationResponse(c, operation, status),
     execute: async (lease) => {
+      if (reassignOwnedTo !== undefined) {
+        const target = await c.env.DB.prepare(
+          "SELECT 1 FROM roles WHERE database_id=? AND name=? AND deleted_at IS NULL",
+        )
+          .bind(id, reassignOwnedTo)
+          .first();
+        if (!target)
+          throw new ApiError(
+            "invalid_request",
+            "reassign_owned_to must name a live role of this database",
+          );
+      }
       const row = await c.env.DB.prepare(
         "SELECT * FROM roles WHERE database_id=? AND name=?",
       )
@@ -495,10 +513,11 @@ export async function deleteRole(
         const scope = `EXISTS(SELECT 1 FROM databases d JOIN projects p ON p.id=d.project_id AND p.deleted_at IS NULL WHERE d.id=roles.database_id AND d.project_id=? AND d.generation=? AND d.deleted_at IS NULL)`;
         return mutation.batch([
           c.env.DB.prepare(
-            `UPDATE roles SET deleted_at=COALESCE(deleted_at,?),updated_at=?,deleted_by_key_id=?,delete_operation_id=?
+            `UPDATE roles SET deleted_at=COALESCE(deleted_at,?),updated_at=?,deleted_by_key_id=?,delete_operation_id=?,delete_reassign_to=?
             WHERE database_id=? AND name=? AND owner=0
             AND ${tombstone ? "deleted_at IS NOT NULL AND delete_operation_id IS ?" : "deleted_at IS NULL"}
             AND ${scope}
+            AND (? IS NULL OR EXISTS(SELECT 1 FROM roles target WHERE target.database_id=roles.database_id AND target.name=? AND target.deleted_at IS NULL AND target.name<>roles.name))
             AND NOT EXISTS(SELECT 1 FROM roles m, json_each(m.member_of_json) j WHERE m.database_id=roles.database_id AND m.deleted_at IS NULL AND m.name<>roles.name AND j.value=roles.name)
             AND ${guard.sql} AND (${lease.guard.sql})`,
           ).bind(
@@ -506,11 +525,14 @@ export async function deleteRole(
             now,
             issuer,
             operation,
+            reassignOwnedTo ?? null,
             id,
             name,
             ...(tombstone ? [row.delete_operation_id] : []),
             db.project_id,
             db.generation,
+            reassignOwnedTo ?? null,
+            reassignOwnedTo ?? null,
             ...guard.bindings,
             ...lease.guard.bindings,
           ),

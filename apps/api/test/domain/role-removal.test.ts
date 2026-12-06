@@ -558,4 +558,40 @@ describe("role removal", () => {
       (await desired(f)).roles.find((role) => role.name === "report_job"),
     ).toEqual({ name: "report_job", state: "absent" });
   });
+
+  it("persists reassign_owned_to and forwards it to the node, rejecting invalid targets", async () => {
+    const f = await ready({ name: "migrator" }, { name: "temp_admin" });
+    const selfRef = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=temp_admin`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(selfRef.status).toBe(400);
+    const missing = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=no_such_role`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(missing.status).toBe(400);
+
+    const ok = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=migrator`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(ok.status).toBe(202);
+    expect(
+      (await desired(f)).roles.find((role) => role.name === "temp_admin"),
+    ).toEqual({
+      name: "temp_admin",
+      state: "absent",
+      reassign_owned_to: "migrator",
+    });
+  });
 });

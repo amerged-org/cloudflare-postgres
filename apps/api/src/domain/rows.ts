@@ -97,6 +97,7 @@ export interface RoleRow {
   created_by_key_id: string | null;
   deleted_by_key_id: string | null;
   delete_operation_id: string | null;
+  delete_reassign_to: string | null;
 }
 
 export function managedExtensionsOf(row: {
