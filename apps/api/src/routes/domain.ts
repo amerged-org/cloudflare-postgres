@@ -22,6 +22,7 @@ import {
   OperationId,
   Role,
   RoleCreate,
+  RoleDeleteQuery,
   RoleName,
   RoleUpdate,
   listEnvelope,
@@ -476,8 +477,8 @@ export function registerDomain(app: ApiApp): void {
       security,
       tags: ["Roles"],
       description:
-        "Deletes a role. From the moment the request is accepted the role cannot connect: the edge refuses it and it is no longer listed. The answer is 202 with an operation of kind `database.role.delete`. The region sets the role to NOLOGIN, ends its sessions and drops it; the operation succeeds when PostgreSQL has confirmed that. A role that owns objects or holds privileges cannot be dropped: the operation then fails with `role_not_droppable` while the role stays unable to log in; remove those objects, then delete the role again, which starts a new operation. A hibernated database applies the removal at its next wake; the operation succeeds at once, because the role is already unroutable, and deleting the role again once the database runs starts an operation that reports what PostgreSQL did. The owner `app` cannot be deleted, and neither can a role that other roles are `member_of` until they are deleted. The name can be created again once the removal is confirmed. An Idempotency-Key is required; another request for a role whose removal is in progress returns the same operation.",
-      request: { headers, params: roleParams },
+        "Deletes a role. From the moment the request is accepted the role cannot connect: the edge refuses it and it is no longer listed. The answer is 202 with an operation of kind `database.role.delete`. The region sets the role to NOLOGIN, ends its sessions and drops it; the operation succeeds when PostgreSQL has confirmed that. Optional query `reassign_owned_to` names a live role of the same database to receive owned objects (`REASSIGN OWNED BY` + `DROP OWNED BY`) before `DROP ROLE`. A role that owns objects or holds privileges cannot be dropped without reassigning or removing them: the operation then fails with `role_not_droppable` while the role stays unable to log in; remove those objects or pass `reassign_owned_to`, then delete the role again, which starts a new operation. A hibernated database applies the removal at its next wake; the operation succeeds at once, because the role is already unroutable, and deleting the role again once the database runs starts an operation that reports what PostgreSQL did. The owner `app` cannot be deleted, and neither can a role that other roles are `member_of` until they are deleted. The name can be created again once the removal is confirmed. An Idempotency-Key is required; another request for a role whose removal is in progress returns the same operation.",
+      request: { headers, params: roleParams, query: RoleDeleteQuery },
       responses: {
         ...responses(DatabaseWithOperation, 202),
         202: {
@@ -499,6 +500,7 @@ export function registerDomain(app: ApiApp): void {
         c,
         DatabaseId.parse(c.req.param("id")),
         RoleName.parse(c.req.param("name")),
+        RoleDeleteQuery.parse(c.req.query()).reassign_owned_to,
       ),
   );
   register(

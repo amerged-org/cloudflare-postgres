@@ -8,6 +8,7 @@
 use crate::{
     Error,
     node_link::constant,
+    pgcf,
     postgres::{
         DEPENDENCIES_QUERY, MEMBERSHIP_QUERY, ROLE_CATALOG_QUERY, SESSIONS_QUERY, Session,
         TERMINATE_QUERY,
@@ -18,6 +19,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     time::Duration,
 };
 
@@ -62,7 +64,10 @@ pub struct Role {
 pub enum Wanted {
     Present(Role),
     /// `DesiredRoleRemoval`: a role the API deleted, to be removed from PostgreSQL.
-    Absent(String),
+    Absent {
+        name: String,
+        reassign_owned_to: Option<String>,
+    },
 }
 
 /// Whether a role entry of the page is a removal (`DesiredRoleRemoval`): `state: "absent"` and no
@@ -97,7 +102,22 @@ pub fn parse(roles: &[Value]) -> Option<Vec<Wanted>> {
         .map(|role| {
             let name = role["name"].as_str().filter(|name| role_name(name))?;
             if role.get("state").is_some() {
-                return removal(role).then(|| Wanted::Absent(name.into()));
+                if !removal(role) {
+                    return None;
+                }
+                let reassign_owned_to = match role.get("reassign_owned_to") {
+                    None => None,
+                    Some(target) => Some(
+                        target
+                            .as_str()
+                            .filter(|t| role_name(t) && *t != name)?
+                            .into(),
+                    ),
+                };
+                return Some(Wanted::Absent {
+                    name: name.into(),
+                    reassign_owned_to,
+                });
             }
             let member_of = role["member_of"]
                 .as_array()
@@ -189,12 +209,12 @@ pub fn needs_apply(wanted: &[Wanted], applied: &BTreeMap<String, u64>) -> bool {
         .iter()
         .filter_map(|role| match role {
             Wanted::Present(role) => Some(role.name.as_str()),
-            Wanted::Absent(_) => None,
+            Wanted::Absent { .. } => None,
         })
         .collect();
     wanted.iter().any(|role| match role {
         Wanted::Present(role) => applied.get(&role.name) != Some(&role.revision),
-        Wanted::Absent(_) => true,
+        Wanted::Absent { .. } => true,
     }) || applied.keys().any(|name| !present.contains(name.as_str()))
 }
 
@@ -367,9 +387,14 @@ async fn end_sessions(session: &Session, name: &str) -> Result<bool, Error> {
     }
 }
 
-/// Removes a role the API deleted: NOLOGIN first, then its sessions, then the role. `true` when it
-/// is gone.
-async fn remove(session: &Session, name: &str) -> Result<bool, Error> {
+/// Removes a role the API deleted: NOLOGIN first, then its sessions, optionally reassigning owned
+/// objects in the tenant database, then dropping the role. `true` when it is gone.
+async fn remove(
+    session: &Session,
+    tenant: Option<(&Path, &str)>,
+    name: &str,
+    reassign_owned_to: Option<&str>,
+) -> Result<bool, Error> {
     let login = match held(session, name).await? {
         Held::Absent => return Ok(true),
         Held::Login => true,
@@ -383,6 +408,26 @@ async fn remove(session: &Session, name: &str) -> Result<bool, Error> {
     }
     if !end_sessions(session, name).await? {
         return Ok(false);
+    }
+    if let (Some(target), Some((socket_directory, database))) = (reassign_owned_to, tenant) {
+        if matches!(held(session, target).await?, Held::Absent) {
+            return Ok(false);
+        }
+        let tenant_session = pgcf::connect(socket_directory, database, None).await?;
+        let quoted_target = quote_identifier(target);
+        tenant_session.batch("BEGIN").await?;
+        let reassigned = tenant_session
+            .batch(&format!(
+                "REASSIGN OWNED BY {quoted} TO {quoted_target}; DROP OWNED BY {quoted}"
+            ))
+            .await;
+        match reassigned {
+            Ok(()) => tenant_session.batch("COMMIT").await?,
+            Err(error) => {
+                let _ = tenant_session.batch("ROLLBACK").await;
+                return Err(error);
+            }
+        }
     }
     let rows = session.query(DEPENDENCIES_QUERY, &[&name]).await?;
     let [row] = rows.as_slice() else {
@@ -443,6 +488,7 @@ pub async fn ensure_database(session: &Session, database: &str, owner: &str) -> 
 /// cluster are the source's, and only the page's may log in.
 pub async fn apply(
     session: &Session,
+    tenant: Option<(&Path, &str)>,
     wanted: &[Wanted],
     applied: &BTreeMap<String, u64>,
     exact: bool,
@@ -464,8 +510,12 @@ pub async fn apply(
     reconcile_memberships(session, wanted).await?;
     let (mut removed, mut blocked) = (Vec::new(), Vec::new());
     for role in wanted {
-        if let Wanted::Absent(name) = role {
-            if remove(session, name).await? {
+        if let Wanted::Absent {
+            name,
+            reassign_owned_to,
+        } = role
+        {
+            if remove(session, tenant, name, reassign_owned_to.as_deref()).await? {
                 removed.push(name.clone());
             } else {
                 blocked.push(name.clone());
@@ -477,7 +527,7 @@ pub async fn apply(
             .iter()
             .map(|role| match role {
                 Wanted::Present(role) => role.name.as_str(),
-                Wanted::Absent(name) => name.as_str(),
+                Wanted::Absent { name, .. } => name.as_str(),
             })
             .chain([AGENT_ROLE, BACKUP_ROLE])
             .collect();
@@ -562,7 +612,13 @@ mod tests {
         ]));
         assert_eq!(roles.len(), 3);
         assert!(matches!(&roles[0], Wanted::Present(role) if role.owner && role.revision == 1));
-        assert_eq!(roles[1], Wanted::Absent("gone".into()));
+        assert_eq!(
+            roles[1],
+            Wanted::Absent {
+                name: "gone".into(),
+                reassign_owned_to: None
+            }
+        );
         let Wanted::Present(reader) = &roles[2] else {
             panic!("a present role")
         };
@@ -622,7 +678,21 @@ mod tests {
         }
         assert_eq!(
             wanted(json!([{"name":"gone","state":"absent"}])),
-            [Wanted::Absent("gone".into())]
+            [Wanted::Absent {
+                name: "gone".into(),
+                reassign_owned_to: None
+            }]
+        );
+        assert_eq!(
+            wanted(json!([{"name":"gone","state":"absent","reassign_owned_to":"app"}])),
+            [Wanted::Absent {
+                name: "gone".into(),
+                reassign_owned_to: Some("app".into())
+            }]
+        );
+        // Self-reassignment is rejected.
+        assert!(
+            parse(&[json!({"name":"gone","state":"absent","reassign_owned_to":"gone"})]).is_none()
         );
     }
 
@@ -657,7 +727,7 @@ mod tests {
         let Some((cluster, agent)) = started().await else {
             return;
         };
-        let report = apply(&agent, &wanted(page()), &BTreeMap::new(), false)
+        let report = apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
             .await
             .unwrap();
         assert_eq!(
@@ -718,7 +788,7 @@ mod tests {
         let owner = wanted(json!([
             {"name":"app","owner":true,"password":pw(),"revision":1}
         ]));
-        apply(&agent, &owner, &BTreeMap::new(), false)
+        apply(&agent, None, &owner, &BTreeMap::new(), false)
             .await
             .unwrap();
         ensure_database(&agent, &cluster.id, "app").await.unwrap();
@@ -822,7 +892,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let first = apply(&agent, &wanted_roles, &BTreeMap::new(), false)
+        let first = apply(&agent, None, &wanted_roles, &BTreeMap::new(), false)
             .await
             .unwrap();
         let rows = agent.query("SELECT m.inherit_option,m.set_option,m.admin_option,g.rolname::text \
@@ -865,7 +935,7 @@ mod tests {
         if let Wanted::Present(role) = &mut revised[2] {
             role.revision += 1;
         }
-        apply(&agent, &revised, &first.revisions, false)
+        apply(&agent, None, &revised, &first.revisions, false)
             .await
             .unwrap();
         assert_eq!(
@@ -884,7 +954,7 @@ mod tests {
             .batch("GRANT base TO reader WITH ADMIN TRUE")
             .await
             .unwrap();
-        apply(&agent, &wanted_roles, &first.revisions, false)
+        apply(&agent, None, &wanted_roles, &first.revisions, false)
             .await
             .unwrap();
         assert!(!agent.query("SELECT admin_option FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname='reader'", &[])
@@ -897,7 +967,7 @@ mod tests {
             return;
         };
         let roles = wanted(page());
-        let first = apply(&agent, &roles, &BTreeMap::new(), false)
+        let first = apply(&agent, None, &roles, &BTreeMap::new(), false)
             .await
             .unwrap();
         let mut invalid = roles.clone();
@@ -905,13 +975,13 @@ mod tests {
             reader.member_of = vec!["nonexistent".into()];
         }
         assert!(
-            apply(&agent, &invalid, &first.revisions, false)
+            apply(&agent, None, &invalid, &first.revisions, false)
                 .await
                 .is_err()
         );
         assert_eq!(held_roles(&agent, "reader").await.unwrap(), ["base"]);
         // A later valid pass can use the same session after the failed transaction was rolled back.
-        apply(&agent, &roles, &first.revisions, false)
+        apply(&agent, None, &roles, &first.revisions, false)
             .await
             .unwrap();
     }
@@ -921,7 +991,7 @@ mod tests {
         let Some((cluster, agent)) = started().await else {
             return;
         };
-        let first = apply(&agent, &wanted(page()), &BTreeMap::new(), false)
+        let first = apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
             .await
             .unwrap();
         assert!(!needs_apply(&wanted(page()), &first.revisions));
@@ -930,7 +1000,7 @@ mod tests {
             .batch(&format!("ALTER ROLE reader PASSWORD '{}'", other_pw()))
             .await
             .unwrap();
-        apply(&agent, &wanted(page()), &first.revisions, false)
+        apply(&agent, None, &wanted(page()), &first.revisions, false)
             .await
             .unwrap();
         assert!(login(&cluster, "reader", pw()).await.is_err());
@@ -939,7 +1009,7 @@ mod tests {
         let mut next = page();
         next[2] = json!({"name":"reader","owner":false,"password":other_pw(),"revision":4});
         assert!(needs_apply(&wanted(next.clone()), &first.revisions));
-        let second = apply(&agent, &wanted(next), &first.revisions, false)
+        let second = apply(&agent, None, &wanted(next), &first.revisions, false)
             .await
             .unwrap();
         assert_eq!(second.revisions["reader"], 4);
@@ -960,7 +1030,7 @@ mod tests {
         login(&cluster, "base", pw()).await.unwrap();
         // A role that PostgreSQL lost is made again although its revision was applied.
         agent.batch("DROP ROLE bypasser").await.unwrap();
-        apply(&agent, &wanted(page()), &second.revisions, false)
+        apply(&agent, None, &wanted(page()), &second.revisions, false)
             .await
             .unwrap();
         login(&cluster, "bypasser", pw()).await.unwrap();
@@ -971,7 +1041,7 @@ mod tests {
         let Some((cluster, agent)) = started().await else {
             return;
         };
-        let report = apply(&agent, &wanted(page()), &BTreeMap::new(), false)
+        let report = apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
             .await
             .unwrap();
         // `reader` has a session; `bypasser` owns a table.
@@ -990,10 +1060,19 @@ mod tests {
         agent.batch("CREATE TABLE owned_by_bypasser (a int); ALTER TABLE owned_by_bypasser OWNER TO bypasser").await.unwrap();
         let mut roles = wanted(page());
         roles.retain(|role| !matches!(role, Wanted::Present(r) if r.name == "reader" || r.name == "bypasser"));
-        roles.push(Wanted::Absent("reader".into()));
-        roles.push(Wanted::Absent("bypasser".into()));
-        roles.push(Wanted::Absent("never_existed".into()));
-        let after = apply(&agent, &roles, &report.revisions, false)
+        roles.push(Wanted::Absent {
+            name: "reader".into(),
+            reassign_owned_to: None,
+        });
+        roles.push(Wanted::Absent {
+            name: "bypasser".into(),
+            reassign_owned_to: None,
+        });
+        roles.push(Wanted::Absent {
+            name: "never_existed".into(),
+            reassign_owned_to: None,
+        });
+        let after = apply(&agent, None, &roles, &report.revisions, false)
             .await
             .unwrap();
         assert_eq!(after.removed, ["never_existed", "reader"]);
@@ -1015,11 +1094,61 @@ mod tests {
         assert!(login(&cluster, "bypasser", pw()).await.is_err());
         // Once the tenant has dropped what it owned, the next pass drops the role.
         agent.batch("DROP TABLE owned_by_bypasser").await.unwrap();
-        let later = apply(&agent, &roles, &after.revisions, false)
+        let later = apply(&agent, None, &roles, &after.revisions, false)
             .await
             .unwrap();
         assert_eq!(later.removed, ["bypasser", "never_existed", "reader"]);
         assert!(later.blocked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_role_with_reassign_owned_to_transfers_ownership_and_is_dropped() {
+        let Some((cluster, agent)) = started().await else {
+            return;
+        };
+        let report = apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
+            .await
+            .unwrap();
+        ensure_database(&agent, "tenant_reassign", "app")
+            .await
+            .unwrap();
+        let tenant = postgres::connect(&cluster.socket_directory(), AGENT_ROLE, "tenant_reassign")
+            .await
+            .unwrap();
+        tenant
+            .batch("CREATE TABLE owned_by_bypasser (id int); INSERT INTO owned_by_bypasser VALUES (7); ALTER TABLE owned_by_bypasser OWNER TO bypasser")
+            .await
+            .unwrap();
+        let mut roles = wanted(page());
+        roles.retain(|role| !matches!(role, Wanted::Present(r) if r.name == "bypasser"));
+        roles.push(Wanted::Absent {
+            name: "bypasser".into(),
+            reassign_owned_to: Some("base".into()),
+        });
+        let after = apply(
+            &agent,
+            Some((&cluster.socket_directory(), "tenant_reassign")),
+            &roles,
+            &report.revisions,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after.removed, ["bypasser"]);
+        assert!(after.blocked.is_empty());
+        let owner_rows = tenant
+            .query(
+                "SELECT pg_get_userbyid(relowner)::text FROM pg_class WHERE relname='owned_by_bypasser'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner_rows[0].get::<_, String>(0), "base");
+        let data_rows = tenant
+            .query("SELECT id FROM owned_by_bypasser", &[])
+            .await
+            .unwrap();
+        assert_eq!(data_rows[0].get::<_, i32>(0), 7);
     }
 
     #[tokio::test]
@@ -1036,7 +1165,9 @@ mod tests {
             .await
             .unwrap();
         let roles = wanted(json!([{"name":"app","owner":true,"password":pw(),"revision":1}]));
-        let report = apply(&agent, &roles, &BTreeMap::new(), true).await.unwrap();
+        let report = apply(&agent, None, &roles, &BTreeMap::new(), true)
+            .await
+            .unwrap();
         assert_eq!(report.revisions["app"], 1);
         login(&cluster, "app", pw()).await.unwrap();
         assert!(login(&cluster, "ghost", pw()).await.is_err());
@@ -1068,7 +1199,7 @@ mod tests {
         ensure_backup_role(&agent).await.unwrap();
         // Again changes nothing and fails nothing.
         ensure_backup_role(&agent).await.unwrap();
-        apply(&agent, &wanted(page()), &BTreeMap::new(), false)
+        apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
             .await
             .unwrap();
         ensure_database(&agent, "d0123456789abcdefghi", "app")

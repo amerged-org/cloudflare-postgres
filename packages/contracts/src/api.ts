@@ -695,6 +695,15 @@ export const Role = z
   });
 export type Role = z.infer<typeof Role>;
 
+export const RoleDeleteQuery = z
+  .strictObject({
+    reassign_owned_to: RoleName.describe(
+      "Optional live role of the same database to receive objects owned by the deleted role via REASSIGN OWNED BY / DROP OWNED BY before DROP ROLE.",
+    ).optional(),
+  })
+  .meta({ id: "RoleDeleteQuery" });
+export type RoleDeleteQuery = z.infer<typeof RoleDeleteQuery>;
+
 export const RoleCreate = z
   .strictObject({
     name: RoleName,
