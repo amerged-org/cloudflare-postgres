@@ -447,18 +447,6 @@ export async function deleteRole(
     replay: (operation, status) =>
       databaseOperationResponse(c, operation, status),
     execute: async (lease) => {
-      if (reassignOwnedTo !== undefined) {
-        const target = await c.env.DB.prepare(
-          "SELECT 1 FROM roles WHERE database_id=? AND name=? AND deleted_at IS NULL",
-        )
-          .bind(id, reassignOwnedTo)
-          .first();
-        if (!target)
-          throw new ApiError(
-            "invalid_request",
-            "reassign_owned_to must name a live role of this database",
-          );
-      }
       const row = await c.env.DB.prepare(
         "SELECT * FROM roles WHERE database_id=? AND name=?",
       )
@@ -515,6 +503,21 @@ export async function deleteRole(
             { reason: "role_has_members" },
           );
       }
+      if (reassignOwnedTo !== undefined) {
+        const target = await c.env.DB.prepare(
+          "SELECT 1 FROM roles WHERE database_id=? AND name=? AND deleted_at IS NULL",
+        )
+          .bind(id, reassignOwnedTo)
+          .first();
+        if (!target)
+          throw new ApiError(
+            "invalid_request",
+            "reassign_owned_to must name a live role of this database",
+          );
+      }
+      // A repeat that names no target keeps the one the removal was asked for with.
+      const reassignTo =
+        reassignOwnedTo ?? (tombstone ? row.delete_reassign_to : null);
       const operation = newOperationId(),
         now = new Date().toISOString(),
         issuer = (await getAuth(c)).id,
@@ -536,7 +539,7 @@ export async function deleteRole(
             now,
             issuer,
             operation,
-            reassignOwnedTo ?? null,
+            reassignTo,
             id,
             name,
             ...(tombstone ? [row.delete_operation_id] : []),

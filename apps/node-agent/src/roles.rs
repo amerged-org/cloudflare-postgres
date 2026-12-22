@@ -389,7 +389,8 @@ async fn end_sessions(session: &Session, name: &str) -> Result<bool, Error> {
 }
 
 /// Gives what the role owns in the tenant's database to `target` and drops its privileges there,
-/// both or neither: after an error the session closes and PostgreSQL rolls back.
+/// both or neither: after an error the session closes and PostgreSQL rolls back. PostgreSQL ends the
+/// transaction itself before the session's own time limit, so no lock outlives the attempt.
 async fn transfer_owned(
     socket_directory: &Path,
     database: &str,
@@ -400,7 +401,7 @@ async fn transfer_owned(
     let target = quote_identifier(target);
     tenant
         .batch(&format!(
-            "BEGIN; REASSIGN OWNED BY {quoted} TO {target}; DROP OWNED BY {quoted}"
+            "BEGIN; SET LOCAL transaction_timeout = '4s'; REASSIGN OWNED BY {quoted} TO {target}; DROP OWNED BY {quoted}"
         ))
         .await?;
     tenant.batch("COMMIT").await

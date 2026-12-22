@@ -957,10 +957,11 @@ pgcf -i -X DELETE "$PGCF_API/v1/databases/<database-id>/roles/report_a1b2c3" \
   1.10.0) names a live role of the same database; anything else is `400`. Before `DROP ROLE` the node runs
   `REASSIGN OWNED BY` and `DROP OWNED BY` in one transaction. `DROP OWNED BY` also revokes every
   privilege the role holds in the database, **including those it granted on to other roles**. If the
-  transfer fails (another session locks an owned object, or the role owns more objects than
-  PostgreSQL can lock in one transaction), nothing is transferred, the operation ends
-  `role_not_droppable`, the database keeps running and waking, and the node tries again at the next
-  role change or wake. The query is part of the request: the same `Idempotency-Key` with another
+  transfer fails (another session locks an owned object, the role owns more objects than
+  PostgreSQL can lock in one transaction, or it takes longer than 4 s), nothing is transferred, the
+  operation ends `role_not_droppable`, the database keeps running and waking, and the node tries
+  again whenever it applies the database's roles. A repeated `DELETE` without the parameter keeps the
+  role named before. The query is part of the request: the same `Idempotency-Key` with another
   target is `409 idempotency_conflict`.
 - **The name** is free again only when the removal is confirmed; creating it earlier is `409` with
   reason `role_being_deleted`. A role awaiting its removal counts toward the 100 roles

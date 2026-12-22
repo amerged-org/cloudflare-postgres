@@ -647,5 +647,18 @@ describe("role removal", () => {
         .bind(f.id)
         .first("delete_reassign_to"),
     ).toBe("archivist");
+    // A repeat that names no target, as a client sends to learn the outcome, keeps the last one.
+    await env.DB.prepare(
+      "UPDATE databases SET desired_state='running' WHERE id=?",
+    )
+      .bind(f.id)
+      .run();
+    const repeated = await operationOf(await remove(null));
+    expect(
+      (await desired(f)).roles.find((role) => role.name === "temp_admin"),
+    ).toMatchObject({ reassign_owned_to: "archivist" });
+    // The running removal answers its repeat also after its target was deleted.
+    await removal(f, "archivist");
+    expect(await operationOf(await remove("archivist"))).toBe(repeated);
   });
 });
