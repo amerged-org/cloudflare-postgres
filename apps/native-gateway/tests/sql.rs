@@ -1832,3 +1832,73 @@ async fn a_request_whose_client_went_away_leaves_the_queue_and_sends_nothing() {
     );
     fixture.stop().await;
 }
+#[tokio::test]
+async fn a_batch_whose_early_results_fill_the_socket_is_read_while_it_is_written() {
+    // The double answers each statement before it reads the next, as PostgreSQL does: the answers
+    // must be read while the rest of the pipeline is written, or both sides wait for room.
+    let fixture = Fixture::new().await;
+    let value = "x".repeat(128 * 1024);
+    let queries = vec![("select $1", json!([value])); 16];
+    let (status, answer) = fixture
+        .sql(&route(720), &body(PASSWORD, &queries, Some(json!({}))))
+        .await;
+    assert_eq!((status, &answer["code"]), (200, &Value::Null));
+    assert_eq!(answer["results"].as_array().unwrap().len(), queries.len());
+    fixture.stop().await;
+}
+#[tokio::test]
+async fn a_request_older_than_the_pairs_session_is_refused_as_57p03_instead_of_looping() {
+    // A request admitted just before a role or database change meets a session made after it. The
+    // table is moved back to stand for the admission that came first.
+    let limits = Limits {
+        sql_sessions_per_role: 1,
+        ..Limits::default()
+    };
+    let memory = [192 << 20, 96 << 20, 96 << 20, 3 << 20];
+    let bound = pgcf_native_gateway::sql::STATEMENT_BOUND;
+    let fixture = Fixture::configured(Mode::Running, memory, bound, limits).await;
+    let at = async |generation: u64| {
+        fixture.gateway.table.write().await.update(entry(
+            Mode::Running,
+            generation,
+            &operation(),
+            &fixture.unit,
+        ));
+    };
+    let request = body(PASSWORD, &[("select", json!([]))], None);
+    let older = async |id: usize| {
+        let answer = timeout(Duration::from_secs(5), fixture.sql(&route(id), &request))
+            .await
+            .expect("the older request did not end");
+        assert_eq!(
+            (answer.0, &answer.1["code"]),
+            (400, &json!("57P03")),
+            "{}",
+            answer.1
+        );
+    };
+    // The newer session is in use, and comes to the older request while it waits.
+    fixture.hold.send(false).unwrap();
+    at(2).await;
+    let (port, newer) = (
+        fixture.port,
+        body(PASSWORD, &[("select hold", json!([]))], None).to_string(),
+    );
+    let held = tokio::spawn(async move {
+        post(port, &route_at(721, 2, ROUTE_REVISION), newer.as_bytes()).await
+    });
+    while fixture.journal.count("execute:select hold") == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    at(1).await;
+    tokio::join!(older(722), async {
+        waiting(&fixture, 1).await;
+        fixture.hold.send(true).unwrap();
+    });
+    assert_eq!(held.await.unwrap().0, 200);
+    // The newer session is idle in the pool when the older request arrives.
+    fixture.idle(1).await;
+    older(723).await;
+    assert_eq!(fixture.journal.count("execute:select"), 0);
+    fixture.stop().await;
+}

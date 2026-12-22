@@ -240,7 +240,9 @@ writer and at the generation of the route (a role change moves the generation, s
 logs in itself and PostgreSQL decides; the route revision does not matter), and closed by the
 agent's actions like any idle session. Statement bytes are never resent: a session lost after the
 write answers `08007`, as does an answer the gateway has no memory for (outcome `memory_capacity`;
-`54000` is only an answer over 10 MiB). Each request logs one `sql_stages` line with the database
+`54000` is only an answer over 10 MiB). The answers are read while the pipeline is
+still being written, so large early results cannot stall it. A request that meets a session made at
+a newer generation than its route is the stale one and is refused `57P03`, nothing sent. Each request logs one `sql_stages` line with the database
 ID, a fixed `outcome`, `pooled`, `wake_path` (`warm`, `cold` or null, as for a connection), the statement
 count and `dial_ms`, `auth_ms`, `query_ms` and `request_ms`; roles, statements, parameters and
 passwords are never logged.

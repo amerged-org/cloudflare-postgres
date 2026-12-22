@@ -61,7 +61,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UnixStream},
     sync::{OwnedSemaphorePermit, oneshot, watch},
     time::{error::Elapsed, timeout, timeout_at},
@@ -1534,9 +1534,10 @@ async fn checkout(gateway: &Arc<Gateway>, asked: &Asked<'_>) -> Result<Checkout,
         match fit(gateway, &backend, asked).await {
             Fit::Fits => return Ok(Checkout::Taken(Box::new(backend))),
             Fit::Stale => terminate(backend).await,
+            // The request is the stale one. Looking again would find this session again.
             Fit::Newer => {
                 give_back(gateway, backend, asked);
-                break;
+                return Err(not_accepting("route_stale"));
             }
         }
     }
@@ -1633,7 +1634,7 @@ async fn obtain(
                             continue;
                         }
                         Err(refusal) => {
-                            // The deadline passed while the password was matched.
+                            // The request is stale, or its deadline passed during the match.
                             give_back(gateway, *backend, asked);
                             return Err(refusal);
                         }
@@ -1657,8 +1658,8 @@ enum Handed {
     Usable,
     /// Stale: it is ended.
     Dead,
-    /// Another password's, or a newer generation's: it is not the request's. The verifier the
-    /// request's password derives for the session's salt, when there was one to derive.
+    /// Another password's: it is not the request's. The verifier the request's password derives
+    /// for the session's salt, when there was one to derive.
     Foreign(Option<Verifier>),
 }
 async fn serves(
@@ -1668,7 +1669,7 @@ async fn serves(
 ) -> Result<Handed, Refused> {
     match fit(gateway, backend, asked).await {
         Fit::Stale => return Ok(Handed::Dead),
-        Fit::Newer => return Ok(Handed::Foreign(None)),
+        Fit::Newer => return Err(not_accepting("route_stale")),
         Fit::Fits => {}
     }
     let Some(verifier) = &backend.verifier else {
@@ -1933,11 +1934,27 @@ async fn write_guarded(
             deadline,
         )
         .await
-        .map_err(|blocked| match blocked {
-            Blocked::Fenced | Blocked::TargetChanged => Guard::Fenced,
-            Blocked::Late => Guard::Late,
-            Blocked::Lost => Guard::Lost,
-        })
+        .map_err(Guard::from)
+}
+/// [`write_guarded`] up to the first bytes: how many crossed, and the bound of the rest, which the
+/// caller writes.
+async fn begin_guarded(
+    gateway: &Gateway,
+    backend: &mut Backend,
+    bytes: &[u8],
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(usize, tokio::time::Instant), Guard> {
+    gateway
+        .begin_admitted(
+            &backend.lease.id,
+            &backend.database,
+            &backend.lease.target,
+            &backend.postgres,
+            bytes,
+            deadline,
+        )
+        .await
+        .map_err(Guard::from)
 }
 enum Guard {
     /// Nothing was written.
@@ -1946,6 +1963,15 @@ enum Guard {
     Late,
     /// The write failed: its bytes may have reached PostgreSQL.
     Lost,
+}
+impl From<Blocked> for Guard {
+    fn from(blocked: Blocked) -> Self {
+        match blocked {
+            Blocked::Fenced | Blocked::TargetChanged => Self::Fenced,
+            Blocked::Late => Self::Late,
+            Blocked::Lost => Self::Lost,
+        }
+    }
 }
 /// Maximum size of a PostgreSQL message accepted while recycling an idle session.
 const MAX_RECYCLE_MESSAGE_BYTES: usize = 64 * 1024;
@@ -1956,7 +1982,7 @@ enum ReadMessageError {
 }
 
 async fn read_message_bounded(
-    postgres: &mut UnixStream,
+    postgres: &mut (impl AsyncRead + Unpin),
     max_body: usize,
     memory: Option<&mut Lease>,
 ) -> Result<(u8, Vec<u8>), ReadMessageError> {
@@ -2237,12 +2263,12 @@ async fn execute(
         statement(&mut pipeline, "COMMIT", &[], false);
     }
     message(&mut pipeline, b'S', &[]);
-    match write_guarded(gateway, backend, &pipeline, start).await {
-        Ok(()) => {}
+    let (written, write_until) = match begin_guarded(gateway, backend, &pipeline, start).await {
+        Ok(begun) => begun,
         Err(Guard::Fenced) => return Err(not_accepting("fenced")),
         Err(Guard::Late) => return Err(deadline_passed()),
         Err(Guard::Lost) => return Err(unknown("postgres_error")),
-    }
+    };
     let answer = Answer::new(
         gateway.memory.lease(&backend.database),
         transaction.is_some(),
@@ -2255,8 +2281,20 @@ async fn execute(
         ..
     } = backend;
     let key = *key;
+    // PostgreSQL stops reading while its answers find no room, so they are read while the rest of
+    // the pipeline is written.
+    let (mut reading, mut writing) = postgres.split();
+    let exchange = async {
+        let rest = async {
+            match timeout_at(write_until, writing.write_all(&pipeline[written..])).await {
+                Ok(Ok(())) => Ok(()),
+                _ => Err(unknown("postgres_error")),
+            }
+        };
+        tokio::try_join!(rest, results(&mut reading, answer)).map(|((), result)| result)
+    };
     tokio::select! {
-        result = timeout_at(deadline, results(postgres, answer)) => match result {
+        result = timeout_at(deadline, exchange) => match result {
             Ok(result) => result,
             Err(_) => {
                 cancel(&lease.target, key).await;
@@ -2270,7 +2308,7 @@ async fn retired(actions: &mut watch::Receiver<Action>) {
     sessions::until(actions, |action| action == Action::Retire).await;
 }
 async fn results(
-    postgres: &mut UnixStream,
+    postgres: &mut (impl AsyncRead + Unpin),
     mut answer: Answer,
 ) -> Result<(Result<Answer, Vec<u8>>, u8), Refused> {
     let mut error = None;

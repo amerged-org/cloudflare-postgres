@@ -419,8 +419,8 @@ the same error has the same event ID and a new `occurred_at`.
 | `regional_node_stale` | a node's observation is older than 180 s, or the node is marked lost and a database is still placed on it | fixed; never-observed nodes are ignored | Check the server and its node agent; if it is gone follow the lost-node runbook |
 | `infrastructure_backup_failed` | the latest daily D1 attempt failed | fixed | Read `GET /v1/infrastructure-backups` for the artifact's `error_code`; same-day retries run by themselves |
 | `infrastructure_backup_stale` | no complete daily backup for 36 h | fixed | Read the same route and the cron heartbeat; fix the cause before the next 00:00Z run |
-| `database_archive_failing` | a running, awake database reports `health.archiving: failing` | fixed | Check R2 reachability and archive credentials; WAL accumulates on the volume meanwhile |
-| `database_base_backup_stale` | an awake database has no completed base backup within 36 h of awake time | fixed | Check its scheduled backup and R2 access; `backup.status` in `GET /v1/operational-health?scope=databases` |
+| `database_archive_failing` | a running, awake database reports `health.archiving: failing`, or the oldest WAL segment waiting on a node is more than 15 minutes old | fixed | Check R2 reachability, archive credentials and, for a node in `node_ids`, its upload rate; WAL accumulates on the volume meanwhile and is lost with the node |
+| `database_base_backup_stale` | an awake database has no completed base backup within 36 h of its last wake, or went to sleep 36 h or more after its last one without taking the next | fixed | Check its scheduled backup and R2 access; `backup.status` in `GET /v1/operational-health?scope=databases` |
 | `thin_storage_blocked` | a node's newest sample says its thin pool has no room, or a node that holds databases has no sample of its pool within 180 s | fixed | With `thin_pool_no_room`, free space by deleting databases on the node; with `thin_pool_unobserved`, fix the node's samples |
 | `database_delete_incomplete` | a database was deleted more than 10 minutes ago and its node has not finished: it has not reported the database `deleted`, or its volume report (every 60 s) still names a volume of it; a node marked lost is ignored | fixed; the episode lists the databases in `database_ids`, oldest first, and ends when the node has reported the database `deleted` and names no volume of it | Read the `delete_incomplete` lines of the node in Workers Logs for the `step` and `class` and follow "A delete that does not finish" in `docs/operations/recovery.md`; the agent tries again every 30 s |
 | `regional_node_capacity_refusals` | a node refused 5 or more wakes for awake capacity or for a full start queue (`57P03` "node at awake capacity" or "node busy starting databases") in the last 10 minutes | fixed | Move the node's most active databases to another node, or add a node |
@@ -439,9 +439,18 @@ Rules of the database and Thin storage kinds:
   backlog of 32 or more segments). `unknown` and
   `ok` never fire. A database that is asleep, suspended or deleted cannot archive
   and is left out.
+- **WAL lag.** A node is judged too, from its newest sample (at most 180 s old): an oldest
+  waiting segment of more than 900 s lists the node in `node_ids`, whether or not an upload
+  failed. A sample with no waiting segment, or a younger one, ends it; an unknown backlog keeps
+  it (one database with an unknown backlog makes the node's unknown), and a node marked lost is
+  left out.
 - **Base backup.** The 36 h count starts at the latest of the last completed base backup,
   the database's placement (`created`) and its last wake (`woke`, written by every resume
-  and wake). A `ready` event is not a wake: any generation bump, such as a role change or a
+  and wake). A wake does not restart it once the database went to sleep (`hibernated`) 36 h or
+  more after its last completed base backup: an idle sleep takes a due backup first, so that
+  one failed. An early or ordered sleep takes none and can list a database whose backup did not
+  fail; its next completed backup clears it.
+  A `ready` event is not a wake: any generation bump, such as a role change or a
   resize, writes one. The node takes a base backup when a database is created and after a
   restore, before an idle sleep when one is due (none on the current timeline, or the newest is
   older than 24 h) and, for an always-warm database, once the newest is older than 24 h; it never
