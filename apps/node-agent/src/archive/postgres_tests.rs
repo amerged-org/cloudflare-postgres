@@ -504,7 +504,7 @@ async fn archived_source(node: &Node, bin: &Path, settings: &str) -> Archived {
             r#"#!/bin/sh
 STORE='{store}'
 {CREDENTIAL_CHECK}
-while [ $# -gt 0 ]; do case "$1" in --gzip|--immediate-checkpoint) ;; -J|--endpoint-url) shift ;; --host) host=$2; shift ;; -U) user=$2; shift ;; -d) db=$2; shift ;; *) break ;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in --gzip|--immediate-checkpoint) ;; -J|--max-archive-size|--endpoint-url) shift ;; --host) host=$2; shift ;; -U) user=$2; shift ;; -d) db=$2; shift ;; *) break ;; esac; shift; done
 dest=$1; server=$2
 psql='{psql}'
 sys=$("$psql" -X -At -h "$host" -U "$user" -d "$db" -c 'SELECT system_identifier FROM pg_control_system()') || exit 3

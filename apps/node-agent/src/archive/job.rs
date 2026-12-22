@@ -39,8 +39,18 @@ pub const STATE_DIRECTORY: &str = "/var/lib/pgcf";
 /// read-write fails with it (status 226/NAMESPACE), so a read-only job uses `ReadOnlyPaths=`.
 pub const MOUNT_OPTIONS: &str = "nosuid,nodev,noexec,noatime";
 pub const AGENT_RUN_DIRECTORY: &str = "/run/pgcf/agent";
-/// Barman's temporary files go to the node's disk, not to a tmpfs.
+/// Barman's temporary files go to a tmpfs of the job's own (`Kind::scratch_mib`).
 pub const TEMPORARY_DIRECTORY: &str = "/var/tmp";
+/// The scratch space of a job. It counts towards the job's memory limit.
+pub const SCRATCH_MIB: u64 = 16;
+/// `barman-cloud-backup` writes every part of the upload to a file before it sends it, and holds
+/// several at once. With 5.4 MB parts (`BACKUP_ARCHIVE_SIZE`) a 147 MB database over a slow store
+/// peaked at 25.6 MiB on 2026-12-22. With 16 MiB every backup above 16 MiB compressed failed with
+/// `No space left on device`.
+pub const BASE_BACKUP_SCRATCH_MIB: u64 = 64;
+/// `--max-archive-size`: barman derives the size of an upload part from it. The default of 100 GB
+/// makes parts of 21.5 MB, 25 GB makes parts of 5.4 MB. A larger cluster becomes several tars.
+pub const BACKUP_ARCHIVE_SIZE: &str = "25GB";
 /// The role of a base backup (plan 7.6) and the database it connects to. barman 3.20 refuses the
 /// backup unless the role has `pg_checkpoint`, `pg_monitor` and `EXECUTE` on `pg_backup_start`,
 /// `pg_backup_stop`, `pg_switch_wal` and `pg_create_restore_point` (the lab's `roles.sql`); the
@@ -139,6 +149,12 @@ impl Kind {
     }
     fn wal(self) -> bool {
         matches!(self, Self::WalArchive | Self::WalFetch)
+    }
+    fn scratch_mib(self) -> u64 {
+        match self {
+            Kind::BaseBackup => BASE_BACKUP_SCRATCH_MIB,
+            _ => SCRATCH_MIB,
+        }
     }
     pub fn memory_mib(self, limits: &Limits) -> u64 {
         match self {
@@ -261,6 +277,8 @@ impl Job {
                 "--immediate-checkpoint",
                 "-J",
                 &BACKUP_WORKERS.to_string(),
+                "--max-archive-size",
+                BACKUP_ARCHIVE_SIZE,
                 "--host",
                 &text(&db.socket_directory),
                 "-U",
@@ -373,7 +391,8 @@ pub fn systemd_run_arguments(
         // Bounded private tmpfs scratch space so a job cannot fill the node's root filesystem.
         "TemporaryFileSystem=/tmp:size=16M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev".into(),
         format!(
-            "TemporaryFileSystem={TEMPORARY_DIRECTORY}:size=16M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev"
+            "TemporaryFileSystem={TEMPORARY_DIRECTORY}:size={}M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev",
+            job.kind.scratch_mib()
         ),
         // Every other database and the agent's state vanish; the job mounts its own volume.
         format!("TemporaryFileSystem={STATE_DIRECTORY}:ro"),
@@ -1007,6 +1026,8 @@ mod tests {
                 "--immediate-checkpoint",
                 "-J",
                 "2",
+                "--max-archive-size",
+                "25GB",
                 "--host",
                 "/run/pgcf/abcdefghijklmnopqrst",
                 "-U",
@@ -1127,6 +1148,35 @@ mod tests {
         assert!(arguments.contains(&"MemoryMax=256M".to_string()));
         assert!(arguments.contains(&"MemorySwapMax=0".to_string()));
         assert_eq!(busiest_mib(&Limits::default()), 512);
+    }
+
+    /// Barman writes every part of an upload to the scratch directory before it sends it. Larger
+    /// parts than the directory holds end the backup of any database above it.
+    #[test]
+    fn a_base_backup_has_scratch_space_for_the_parts_its_workers_hold() {
+        let db = database();
+        let scratch = |job: &Job| {
+            systemd_run_arguments(
+                "unit",
+                &db,
+                job,
+                256,
+                Path::new("/e"),
+                Path::new("/usr/bin"),
+            )
+            .into_iter()
+            .find(|argument| argument.starts_with("TemporaryFileSystem=/var/tmp:"))
+            .unwrap()
+        };
+        assert_eq!(
+            scratch(&Job::base_backup(&store('a'), &db)),
+            "TemporaryFileSystem=/var/tmp:size=64M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev"
+        );
+        // Every other job keeps the small one.
+        assert_eq!(
+            scratch(&Job::backup_list(&store('a'))),
+            "TemporaryFileSystem=/var/tmp:size=16M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev"
+        );
     }
 
     #[test]

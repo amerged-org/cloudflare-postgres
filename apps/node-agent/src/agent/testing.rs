@@ -117,7 +117,7 @@ host=; user=; db=
 while [ $# -gt 0 ]; do
   case "$1" in
     --gzip|--immediate-checkpoint) ;;
-    -J|--endpoint-url) shift ;;
+    -J|--max-archive-size|--endpoint-url) shift ;;
     --host) host=$2; shift ;;
     -U) user=$2; shift ;;
     -d) db=$2; shift ;;
