@@ -15,8 +15,9 @@ use crate::{
     },
     scram,
     settings::{AGENT_ROLE, BACKUP_ROLE},
+    timing::emit_event,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -387,6 +388,24 @@ async fn end_sessions(session: &Session, name: &str) -> Result<bool, Error> {
     }
 }
 
+/// Gives what the role owns in the tenant's database to `target` and drops its privileges there,
+/// both or neither: after an error the session closes and PostgreSQL rolls back.
+async fn transfer_owned(
+    socket_directory: &Path,
+    database: &str,
+    quoted: &str,
+    target: &str,
+) -> Result<(), Error> {
+    let tenant = pgcf::connect(socket_directory, database, None).await?;
+    let target = quote_identifier(target);
+    tenant
+        .batch(&format!(
+            "BEGIN; REASSIGN OWNED BY {quoted} TO {target}; DROP OWNED BY {quoted}"
+        ))
+        .await?;
+    tenant.batch("COMMIT").await
+}
+
 /// Removes a role the API deleted: NOLOGIN first, then its sessions, optionally reassigning owned
 /// objects in the tenant database, then dropping the role. `true` when it is gone.
 async fn remove(
@@ -413,20 +432,15 @@ async fn remove(
         if matches!(held(session, target).await?, Held::Absent) {
             return Ok(false);
         }
-        let tenant_session = pgcf::connect(socket_directory, database, None).await?;
-        let quoted_target = quote_identifier(target);
-        tenant_session.batch("BEGIN").await?;
-        let reassigned = tenant_session
-            .batch(&format!(
-                "REASSIGN OWNED BY {quoted} TO {quoted_target}; DROP OWNED BY {quoted}"
-            ))
-            .await;
-        match reassigned {
-            Ok(()) => tenant_session.batch("COMMIT").await?,
-            Err(error) => {
-                let _ = tenant_session.batch("ROLLBACK").await;
-                return Err(error);
-            }
+        // The removal stays on the page and every wake repeats it. A transfer that fails (a lock,
+        // a full lock table, the time limit) therefore blocks this role only: an error here would
+        // end the pass, and the database could not wake again.
+        if let Err(error) = transfer_owned(socket_directory, database, &quoted, target).await {
+            emit_event(json!({
+                "event": "role_transfer_failed", "database_id": database,
+                "class": crate::diagnostics::error_code(&error),
+            }));
+            return Ok(false);
         }
     }
     let rows = session.query(DEPENDENCIES_QUERY, &[&name]).await?;
@@ -558,7 +572,6 @@ pub async fn apply(
 mod tests {
     use super::*;
     use crate::{postgres, testpg::Cluster};
-    use serde_json::json;
 
     fn pw() -> String {
         crate::testpg::password(1)
@@ -1149,6 +1162,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data_rows[0].get::<_, i32>(0), 7);
+    }
+
+    /// The removal stays on the page and every wake applies it again, so a transfer that fails must
+    /// not fail the pass: the database would never wake.
+    #[tokio::test]
+    async fn a_failed_transfer_blocks_only_the_role_and_is_repeated() {
+        let Some((cluster, agent)) = started().await else {
+            return;
+        };
+        let report = apply(&agent, None, &wanted(page()), &BTreeMap::new(), false)
+            .await
+            .unwrap();
+        ensure_database(&agent, "tenant_locked", "app")
+            .await
+            .unwrap();
+        let tenant = postgres::connect(&cluster.socket_directory(), AGENT_ROLE, "tenant_locked")
+            .await
+            .unwrap();
+        tenant
+            .batch("CREATE TABLE first_owned (id int); ALTER TABLE first_owned OWNER TO bypasser; CREATE TABLE locked_owned (id int); ALTER TABLE locked_owned OWNER TO bypasser")
+            .await
+            .unwrap();
+        tenant
+            .batch("BEGIN; LOCK TABLE locked_owned IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let mut roles = wanted(page());
+        roles.retain(|role| !matches!(role, Wanted::Present(r) if r.name == "bypasser"));
+        roles.push(Wanted::Absent {
+            name: "bypasser".into(),
+            reassign_owned_to: Some("base".into()),
+        });
+        let socket_directory = cluster.socket_directory();
+        let database = Some((socket_directory.as_path(), "tenant_locked"));
+        let after = apply(&agent, database, &roles, &report.revisions, false)
+            .await
+            .unwrap();
+        assert!(after.removed.is_empty());
+        assert_eq!(after.blocked, ["bypasser"]);
+        assert!(login(&cluster, "bypasser", pw()).await.is_err());
+        tenant.batch("ROLLBACK").await.unwrap();
+        // Nothing of the failed transfer remains.
+        let owners = tenant
+            .query("SELECT DISTINCT pg_get_userbyid(relowner)::text FROM pg_class WHERE relname IN ('first_owned','locked_owned')", &[])
+            .await
+            .unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].get::<_, String>(0), "bypasser");
+        let later = apply(&agent, database, &roles, &after.revisions, false)
+            .await
+            .unwrap();
+        assert_eq!(later.removed, ["bypasser"]);
+        assert!(later.blocked.is_empty());
     }
 
     #[tokio::test]

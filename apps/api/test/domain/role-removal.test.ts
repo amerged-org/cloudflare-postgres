@@ -594,4 +594,58 @@ describe("role removal", () => {
       reassign_owned_to: "migrator",
     });
   });
+
+  it("never answers a removal with the operation of another reassign_owned_to", async () => {
+    const f = await ready(
+      { name: "migrator" },
+      { name: "archivist" },
+      { name: "temp_admin" },
+    );
+    const remove = (target: string | null, idempotency = key()) =>
+      request(
+        `/v1/databases/${f.id}/roles/temp_admin${target ? `?reassign_owned_to=${target}` : ""}`,
+        f.integrator,
+        "DELETE",
+        undefined,
+        idempotency,
+      );
+    const operationOf = async (response: Response) => {
+      expect(response.status).toBe(202);
+      return DatabaseWithOperation.parse(await response.json()).operation.id;
+    };
+    const first = key();
+    const operation = await operationOf(await remove("migrator", first));
+    // The same key with another target is another request.
+    expect(await refusal(await remove("archivist", first))).toMatchObject({
+      status: 409,
+      code: "idempotency_conflict",
+    });
+    // While the removal is in progress its target stands; the same request is the same operation.
+    expect(await refusal(await remove("archivist"))).toMatchObject({
+      status: 409,
+      code: "conflict",
+    });
+    expect(await operationOf(await remove("migrator"))).toBe(operation);
+    expect(await operationOf(await remove(null))).toBe(operation);
+    // A database that sleeps has not transferred anything yet: a new target is a new removal.
+    await env.DB.prepare(
+      "UPDATE role_deletions SET status='succeeded',completed_at=updated_at WHERE id=?",
+    )
+      .bind(operation)
+      .run();
+    await env.DB.prepare(
+      "UPDATE databases SET desired_state='suspended' WHERE id=?",
+    )
+      .bind(f.id)
+      .run();
+    expect(await operationOf(await remove("migrator"))).toBe(operation);
+    expect(await operationOf(await remove("archivist"))).not.toBe(operation);
+    expect(
+      await env.DB.prepare(
+        "SELECT delete_reassign_to FROM roles WHERE database_id=? AND name='temp_admin'",
+      )
+        .bind(f.id)
+        .first("delete_reassign_to"),
+    ).toBe("archivist");
+  });
 });

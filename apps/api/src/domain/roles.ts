@@ -481,11 +481,22 @@ export async function deleteRole(
               .bind(row.delete_operation_id, id)
               .first<{ id: string; status: string }>()
           : null;
+        const inProgress =
+          latest?.status === "pending" || latest?.status === "running";
+        const retargeted =
+          reassignOwnedTo !== undefined &&
+          reassignOwnedTo !== row.delete_reassign_to;
+        if (inProgress && retargeted)
+          throw new ApiError(
+            "conflict",
+            "The role is being deleted with another reassign_owned_to; wait for its operation",
+            { reason: "mutation_in_progress" },
+          );
+        // A sleeping database has transferred nothing yet, so another target starts a new removal.
         if (
           latest &&
-          (latest.status === "pending" ||
-            latest.status === "running" ||
-            (latest.status === "succeeded" && dormant))
+          (inProgress ||
+            (latest.status === "succeeded" && dormant && !retargeted))
         ) {
           await lease.completeStatement(latest.id, 202).run();
           return databaseOperationResponse(c, latest.id);
