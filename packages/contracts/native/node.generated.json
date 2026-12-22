@@ -1864,7 +1864,8 @@
                       "type": "object",
                       "properties": {
                         "name": { "$ref": "#/$defs/RoleName" },
-                        "state": { "type": "string", "const": "absent" }
+                        "state": { "type": "string", "const": "absent" },
+                        "reassign_owned_to": { "$ref": "#/$defs/RoleName" }
                       },
                       "required": ["name", "state"],
                       "description": "A deleted role the node must remove; it carries no credential."

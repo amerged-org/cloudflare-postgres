@@ -962,6 +962,9 @@ impl<M: Machine> Core<M> {
             }
             if changed {
                 view.refusal = None;
+                // They answer the removals of the entry before; the roles are applied again.
+                view.roles_removed.clear();
+                view.roles_blocked.clear();
             }
             view.entry = Some(entry);
             view.acceptance_pending = false;

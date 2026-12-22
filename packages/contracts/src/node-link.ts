@@ -646,6 +646,7 @@ export const DesiredRoleRemoval = z
   .strictObject({
     name: RoleName,
     state: z.literal("absent"),
+    reassign_owned_to: RoleName.optional(),
   })
   .describe("A deleted role the node must remove; it carries no credential.");
 export type DesiredRoleRemoval = z.infer<typeof DesiredRoleRemoval>;
@@ -685,6 +686,12 @@ export function refineRoles(
           code: "custom",
           path: ["roles"],
           message: "The owner role cannot be removed",
+        });
+      if (role.reassign_owned_to === role.name)
+        ctx.addIssue({
+          code: "custom",
+          path: ["roles"],
+          message: "reassign_owned_to must name another role",
         });
       continue;
     }

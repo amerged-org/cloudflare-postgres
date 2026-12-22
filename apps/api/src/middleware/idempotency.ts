@@ -41,8 +41,10 @@ function canonical(value: unknown): string {
 export async function requestHash(c: ApiContext): Promise<string> {
   const text = c.req.raw.body === null ? "" : await c.req.text();
   const body: unknown = text === "" ? null : JSON.parse(text);
+  // The query is part of the request: `reassign_owned_to` of a role deletion decides its effect.
+  const { pathname, search } = new URL(c.req.url);
   const bytes = new TextEncoder().encode(
-    `${c.req.method}\n${new URL(c.req.url).pathname}\n${canonical(body)}`,
+    `${c.req.method}\n${pathname}${search}\n${canonical(body)}`,
   );
   return bytesToHex(
     new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
