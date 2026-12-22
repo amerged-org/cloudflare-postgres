@@ -343,9 +343,15 @@ impl<M: Machine> Core<M> {
         let session = postgres::agent(&self.layout().socket_directory(&db.id))
             .await
             .map_err(|_| "release_failed")?;
-        let report = roles::apply(&session, &entry.roles, &applied, false)
-            .await
-            .map_err(|_| "release_failed")?;
+        let report = roles::apply(
+            &session,
+            Some((&self.layout().socket_directory(&db.id), &db.id)),
+            &entry.roles,
+            &applied,
+            false,
+        )
+        .await
+        .map_err(|_| "release_failed")?;
         self.save_state(db, |state| state.roles = report.revisions)
             .map_err(|_| "release_failed")?;
         self.set(db, |view| {
@@ -953,7 +959,7 @@ impl<M: Machine> Core<M> {
         roles::ensure_backup_role(&session)
             .await
             .map_err(|_| build_failed!())?;
-        let applied = roles::apply(&session, &entry.roles, &Default::default(), false)
+        let applied = roles::apply(&session, None, &entry.roles, &Default::default(), false)
             .await
             .map_err(|_| build_failed!())?;
         roles::ensure_database(&session, id, roles::OWNER_ROLE)
@@ -1548,9 +1554,18 @@ impl<M: Machine> Host for Rebuild<M> {
                 return Err(Failed);
             }
         }
-        let applied = roles::apply(&session, &self.entry.roles, &Default::default(), true)
-            .await
-            .map_err(|_| Failed)?;
+        let applied = roles::apply(
+            &session,
+            Some((
+                &core.layout().socket_directory(&self.entry.id),
+                &self.entry.id,
+            )),
+            &self.entry.roles,
+            &Default::default(),
+            true,
+        )
+        .await
+        .map_err(|_| Failed)?;
         *self
             .applied
             .lock()

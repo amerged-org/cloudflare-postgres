@@ -433,10 +433,16 @@ export async function deleteRole(
   c: ApiContext,
   id: string,
   name: string,
+  reassignOwnedTo?: string,
 ): Promise<Response> {
   const db = await databaseForRequest(c, id);
   if (name === OWNER_ROLE_NAME)
     throw new ApiError("invalid_request", "The owner role cannot be deleted");
+  if (reassignOwnedTo === name)
+    throw new ApiError(
+      "invalid_request",
+      "reassign_owned_to must name a different role",
+    );
   return withIdempotency(c, {
     replay: (operation, status) =>
       databaseOperationResponse(c, operation, status),
@@ -463,11 +469,22 @@ export async function deleteRole(
               .bind(row.delete_operation_id, id)
               .first<{ id: string; status: string }>()
           : null;
+        const inProgress =
+          latest?.status === "pending" || latest?.status === "running";
+        const retargeted =
+          reassignOwnedTo !== undefined &&
+          reassignOwnedTo !== row.delete_reassign_to;
+        if (inProgress && retargeted)
+          throw new ApiError(
+            "conflict",
+            "The role is being deleted with another reassign_owned_to; wait for its operation",
+            { reason: "mutation_in_progress" },
+          );
+        // A sleeping database has transferred nothing yet, so another target starts a new removal.
         if (
           latest &&
-          (latest.status === "pending" ||
-            latest.status === "running" ||
-            (latest.status === "succeeded" && dormant))
+          (inProgress ||
+            (latest.status === "succeeded" && dormant && !retargeted))
         ) {
           await lease.completeStatement(latest.id, 202).run();
           return databaseOperationResponse(c, latest.id);
@@ -486,6 +503,21 @@ export async function deleteRole(
             { reason: "role_has_members" },
           );
       }
+      if (reassignOwnedTo !== undefined) {
+        const target = await c.env.DB.prepare(
+          "SELECT 1 FROM roles WHERE database_id=? AND name=? AND deleted_at IS NULL",
+        )
+          .bind(id, reassignOwnedTo)
+          .first();
+        if (!target)
+          throw new ApiError(
+            "invalid_request",
+            "reassign_owned_to must name a live role of this database",
+          );
+      }
+      // A repeat that names no target keeps the one the removal was asked for with.
+      const reassignTo =
+        reassignOwnedTo ?? (tombstone ? row.delete_reassign_to : null);
       const operation = newOperationId(),
         now = new Date().toISOString(),
         issuer = (await getAuth(c)).id,
@@ -495,10 +527,11 @@ export async function deleteRole(
         const scope = `EXISTS(SELECT 1 FROM databases d JOIN projects p ON p.id=d.project_id AND p.deleted_at IS NULL WHERE d.id=roles.database_id AND d.project_id=? AND d.generation=? AND d.deleted_at IS NULL)`;
         return mutation.batch([
           c.env.DB.prepare(
-            `UPDATE roles SET deleted_at=COALESCE(deleted_at,?),updated_at=?,deleted_by_key_id=?,delete_operation_id=?
+            `UPDATE roles SET deleted_at=COALESCE(deleted_at,?),updated_at=?,deleted_by_key_id=?,delete_operation_id=?,delete_reassign_to=?
             WHERE database_id=? AND name=? AND owner=0
             AND ${tombstone ? "deleted_at IS NOT NULL AND delete_operation_id IS ?" : "deleted_at IS NULL"}
             AND ${scope}
+            AND (? IS NULL OR EXISTS(SELECT 1 FROM roles target WHERE target.database_id=roles.database_id AND target.name=? AND target.deleted_at IS NULL AND target.name<>roles.name))
             AND NOT EXISTS(SELECT 1 FROM roles m, json_each(m.member_of_json) j WHERE m.database_id=roles.database_id AND m.deleted_at IS NULL AND m.name<>roles.name AND j.value=roles.name)
             AND ${guard.sql} AND (${lease.guard.sql})`,
           ).bind(
@@ -506,11 +539,14 @@ export async function deleteRole(
             now,
             issuer,
             operation,
+            reassignTo,
             id,
             name,
             ...(tombstone ? [row.delete_operation_id] : []),
             db.project_id,
             db.generation,
+            reassignOwnedTo ?? null,
+            reassignOwnedTo ?? null,
             ...guard.bindings,
             ...lease.guard.bindings,
           ),

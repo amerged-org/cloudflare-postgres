@@ -214,6 +214,38 @@ it("never alarms an unknown archive, keeps an episode through an unknown reading
   expect(hook.events).toHaveLength(2);
 });
 
+it("alarms a node whose oldest waiting WAL is over 15 minutes old although no upload fails", async () => {
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    report = async (
+      at: number,
+      ready: number | null,
+      oldest: number | null,
+    ) => {
+      await env.DB.prepare(
+        "UPDATE nodes SET last_observed_at=?,last_sample_json=? WHERE id=?",
+      )
+        .bind(
+          new Date(at).toISOString(),
+          JSON.stringify({
+            archive: { ready_files: ready, oldest_ready_seconds: oldest },
+          }),
+          f.node,
+        )
+        .run();
+      await runInfrastructureHealthAlerts(hook.env, at, hook.fetcher);
+      return status(f, "database_archive_failing");
+    };
+  expect(await report(now, 40, 900)).toBeUndefined();
+  expect(await report(now + 1000, 400, 1800)).toMatchObject({ active: true });
+  expect(hook.events[0]!.event).toMatchObject({ node_ids: [f.node] });
+  // An unknown backlog keeps the episode; a drained one ends it.
+  expect(await report(now + 2000, null, null)).toMatchObject({ active: true });
+  expect(await report(now + 3000, 0, null)).toMatchObject({ active: false });
+  expect(hook.events).toHaveLength(1);
+});
+
 it("does not alarm a database that cannot archive and announces each database that newly fails", async () => {
   const f = await fixture(),
     now = Date.now(),
@@ -372,6 +404,38 @@ it("alarms a base backup older than 36 h of awake time and excludes hibernated, 
   )
     .bind(ago(now, HOUR), woke)
     .run();
+  // Both woke 1 h ago. One slept 50 h ago with its backup already overdue, so that backup failed;
+  // the other slept 88 h ago, right after its backup, and has missed none.
+  const lifecycle = async (
+    id: string,
+    kind: "woke" | "hibernated",
+    hours: number,
+  ) =>
+    env.DB.prepare(
+      "INSERT INTO lifecycle_events(database_id,kind,node_id,size_class_id,generation,occurred_at) SELECT id,?,node_id,size_class_id,generation,? FROM databases WHERE id=?",
+    )
+      .bind(kind, ago(now, hours * HOUR), id)
+      .run();
+  const [rewoken, rested] = [
+    await database(
+      f,
+      "rewoken",
+      awake(now, { ...sample, backup_last_completed_at: ago(now, 90 * HOUR) }),
+    ),
+    await database(
+      f,
+      "rested",
+      awake(now, { ...sample, backup_last_completed_at: ago(now, 90 * HOUR) }),
+    ),
+  ];
+  for (const [id, slept] of [
+    [rewoken, 50],
+    [rested, 88],
+  ] as const) {
+    await lifecycle(id, "woke", 89);
+    await lifecycle(id, "hibernated", slept);
+    await lifecycle(id, "woke", 1);
+  }
   await database(
     f,
     "hibernated",
@@ -408,15 +472,15 @@ it("alarms a base backup older than 36 h of awake time and excludes hibernated, 
   expect(hook.events).toHaveLength(1);
   expect(hook.events[0]!.event).toMatchObject({
     kind: "database_base_backup_stale",
-    database_ids: expect.arrayContaining([stale, quiet]),
+    database_ids: expect.arrayContaining([stale, quiet, rewoken]),
     action: INFRA_ALERT_ACTIONS.database_base_backup_stale,
   });
-  expect(hook.events[0]!.event.database_ids).toHaveLength(2);
+  expect(hook.events[0]!.event.database_ids).toHaveLength(3);
   // The next completed backup clears the episode.
   await env.DB.prepare(
-    "UPDATE databases SET backup_last_completed_at=? WHERE id IN(?,?)",
+    "UPDATE databases SET backup_last_completed_at=? WHERE id IN(?,?,?)",
   )
-    .bind(ago(now, 1000), stale, quiet)
+    .bind(ago(now, 1000), stale, quiet, rewoken)
     .run();
   await runInfrastructureHealthAlerts(hook.env, now + 1000, hook.fetcher);
   expect(await status(f, "database_base_backup_stale")).toMatchObject({

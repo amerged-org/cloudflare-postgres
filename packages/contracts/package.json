@@ -36,7 +36,7 @@
     "test": "node native/generate.ts --check && node native/generate-node.ts --check && node native/generate-power.ts --check && node native/generate-measurements.ts --check && node native/generate-installer.ts --check && node native/generate-release-key.ts --check && vitest run --passWithNoTests"
   },
   "dependencies": {
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "vitest": "^4.1.0"

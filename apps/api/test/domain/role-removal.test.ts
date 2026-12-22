@@ -558,4 +558,107 @@ describe("role removal", () => {
       (await desired(f)).roles.find((role) => role.name === "report_job"),
     ).toEqual({ name: "report_job", state: "absent" });
   });
+
+  it("persists reassign_owned_to and forwards it to the node, rejecting invalid targets", async () => {
+    const f = await ready({ name: "migrator" }, { name: "temp_admin" });
+    const selfRef = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=temp_admin`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(selfRef.status).toBe(400);
+    const missing = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=no_such_role`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(missing.status).toBe(400);
+
+    const ok = await request(
+      `/v1/databases/${f.id}/roles/temp_admin?reassign_owned_to=migrator`,
+      f.integrator,
+      "DELETE",
+      undefined,
+      key(),
+    );
+    expect(ok.status).toBe(202);
+    expect(
+      (await desired(f)).roles.find((role) => role.name === "temp_admin"),
+    ).toEqual({
+      name: "temp_admin",
+      state: "absent",
+      reassign_owned_to: "migrator",
+    });
+  });
+
+  it("never answers a removal with the operation of another reassign_owned_to", async () => {
+    const f = await ready(
+      { name: "migrator" },
+      { name: "archivist" },
+      { name: "temp_admin" },
+    );
+    const remove = (target: string | null, idempotency = key()) =>
+      request(
+        `/v1/databases/${f.id}/roles/temp_admin${target ? `?reassign_owned_to=${target}` : ""}`,
+        f.integrator,
+        "DELETE",
+        undefined,
+        idempotency,
+      );
+    const operationOf = async (response: Response) => {
+      expect(response.status).toBe(202);
+      return DatabaseWithOperation.parse(await response.json()).operation.id;
+    };
+    const first = key();
+    const operation = await operationOf(await remove("migrator", first));
+    // The same key with another target is another request.
+    expect(await refusal(await remove("archivist", first))).toMatchObject({
+      status: 409,
+      code: "idempotency_conflict",
+    });
+    // While the removal is in progress its target stands; the same request is the same operation.
+    expect(await refusal(await remove("archivist"))).toMatchObject({
+      status: 409,
+      code: "conflict",
+    });
+    expect(await operationOf(await remove("migrator"))).toBe(operation);
+    expect(await operationOf(await remove(null))).toBe(operation);
+    // A database that sleeps has not transferred anything yet: a new target is a new removal.
+    await env.DB.prepare(
+      "UPDATE role_deletions SET status='succeeded',completed_at=updated_at WHERE id=?",
+    )
+      .bind(operation)
+      .run();
+    await env.DB.prepare(
+      "UPDATE databases SET desired_state='suspended' WHERE id=?",
+    )
+      .bind(f.id)
+      .run();
+    expect(await operationOf(await remove("migrator"))).toBe(operation);
+    expect(await operationOf(await remove("archivist"))).not.toBe(operation);
+    expect(
+      await env.DB.prepare(
+        "SELECT delete_reassign_to FROM roles WHERE database_id=? AND name='temp_admin'",
+      )
+        .bind(f.id)
+        .first("delete_reassign_to"),
+    ).toBe("archivist");
+    // A repeat that names no target, as a client sends to learn the outcome, keeps the last one.
+    await env.DB.prepare(
+      "UPDATE databases SET desired_state='running' WHERE id=?",
+    )
+      .bind(f.id)
+      .run();
+    const repeated = await operationOf(await remove(null));
+    expect(
+      (await desired(f)).roles.find((role) => role.name === "temp_admin"),
+    ).toMatchObject({ reassign_owned_to: "archivist" });
+    // The running removal answers its repeat also after its target was deleted.
+    await removal(f, "archivist");
+    expect(await operationOf(await remove("archivist"))).toBe(repeated);
+  });
 });

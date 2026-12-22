@@ -2176,6 +2176,8 @@ mod tests {
                 .is_some_and(|e| e.generation == 6)
         })
         .await;
+        // What became of the removals of generation 5 is no answer to those of generation 6.
+        assert!(handle.view().roles_removed.is_empty());
         let result = rig.core.wake(&Rig::ticket(&rig.entry_for(&db))).await;
         assert_eq!(result.outcome, Outcome::Started, "{result:?}");
         login(&rig, &id, "app", &testpg::password(5)).await.unwrap();

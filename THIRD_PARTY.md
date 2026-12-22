@@ -37,8 +37,8 @@ archive clients' tests also read the contract's vectors with serde_json). Each `
 direct crates exactly; `Cargo.lock` binds their archive checksums and transitive versions. No
 upstream source is vendored here.
 
-The gateway's direct crates are httparse 1.10.1, time 0.3.55, futures-util 0.3.34, serde 1.0.229,
-serde_json 1.0.151, sha2 0.11.0, hmac 0.13.0 and base64 0.23.1 (all `MIT OR Apache-2.0`), zeroize
+The gateway's direct crates are httparse 1.10.1, time 0.3.55, futures-util 0.3.34, serde 1.0.230,
+serde_json 1.0.157, sha2 0.11.0, hmac 0.13.0 and base64 0.23.1 (all `MIT OR Apache-2.0`), zeroize
 1.9.1 (`Apache-2.0 OR MIT`), ring 0.17.14 (`Apache-2.0 AND ISC`), and tokio 1.53.3 and
 tokio-tungstenite 0.30.0 (MIT). The protocol crate adds regex 1.13.1 (`MIT OR Apache-2.0`) and,
 outside Wasm, time 0.3.55 (the agent channel's timestamps). The node agent adds reqwest 0.13.5,
@@ -70,7 +70,7 @@ The shared native protocol crate remains first-party Apache-2.0.
 
 The host bindings use wasm-bindgen 0.2.129, js-sys/web-sys 0.3.106 and
 wasm-bindgen-futures 0.4.79 (`MIT OR Apache-2.0`), serde-wasm-bindgen 0.6.5 (MIT),
-futures-channel/futures-util 0.3.34 and url 2.5.8 (`MIT OR Apache-2.0`). Preserve their
+futures-channel/futures-util 0.3.34 and url 2.5.9 (`MIT OR Apache-2.0`). Preserve their
 notices and the Rust standard-library notices with distributed Worker artifacts.
 
 The build-only `worker-build` 0.8.7 tool is Apache-2.0; its verified crate archive
@@ -96,14 +96,14 @@ snapshot and on apt-archive.postgresql.org.
 
 | Component | License | Role |
 | --- | --- | --- |
-| [Debian 13 "trixie"](https://www.debian.org/) packages at snapshot `20261117T204736Z`, Linux 6.12.117 (`6.12.117-1`) | Per package (DFSG); the kernel GPL-2.0 | Node operating system |
+| [Debian 13 "trixie"](https://www.debian.org/) packages at snapshot `20261222T002305Z`, Linux 6.12.122 (`6.12.122-1`) | Per package (DFSG); the kernel GPL-2.0 | Node operating system |
 | [systemd 257](https://github.com/systemd/systemd) (`257.13-1~deb13u1`) | LGPL-2.1-or-later | Units, sandboxing, cgroups, credentials, first-boot partitioning |
 | [GRUB 2](https://www.gnu.org/software/grub/) (`2.12-9+deb13u2`) | GPL-3.0-or-later | BIOS and UEFI boot loader |
-| [PostgreSQL 18.7](https://www.postgresql.org/) (PGDG `18.7-1.pgdg13+2`, with its `libpq5` pinned to the same version) | [PostgreSQL License](https://www.postgresql.org/about/licence/) | The database engine, unmodified |
-| [pgvector 0.8.7](https://github.com/pgvector/pgvector) (PGDG `0.8.7-1.pgdg13+2`) | PostgreSQL License | Extension |
-| [PostGIS 3.7.0](https://postgis.net/) (PGDG `3.7.0+dfsg-1.pgdg13+2`) | GPL-2.0-or-later, with file-specific notices in the Debian packages | Optional spatial types, indexes and predicates. The locked binary and scripts packages retain their notices. [PGDG source archive](https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgis/). |
+| [PostgreSQL 18.7](https://www.postgresql.org/) (PGDG `18.7-1.pgdg13+5`, with its `libpq5` pinned to the same version) | [PostgreSQL License](https://www.postgresql.org/about/licence/) | The database engine, unmodified |
+| [pgvector 0.8.7](https://github.com/pgvector/pgvector) (PGDG `0.8.7-2.pgdg13+1`) | PostgreSQL License | Extension |
+| [PostGIS 3.7.0](https://postgis.net/) (PGDG `3.7.0+dfsg-3.pgdg13+1`) | GPL-2.0-or-later, with file-specific notices in the Debian packages | Optional spatial types, indexes and predicates. The locked binary and scripts packages retain their notices. [PGDG source archive](https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgis/). |
 | [pg_jsonschema 0.3.4](https://github.com/supabase/pg_jsonschema/tree/cbe74b570d38aa0c4d42914e7a118bcb3adaee7a) | [Apache-2.0](https://github.com/supabase/pg_jsonschema/blob/cbe74b570d38aa0c4d42914e7a118bcb3adaee7a/LICENSE) | Optional JSON schema validation. The upstream PG18 Debian amd64 release asset is retained unmodified and pinned by SHA-256. |
-| [barman-cli-cloud 3.20.1](https://github.com/EnterpriseDB/barman) (PGDG `3.20.1-1.pgdg13+1`) | GPL-3.0 | WAL archive, base backup and restore to R2; run as a separate program, not linked |
+| [barman-cli-cloud 3.21.0](https://github.com/EnterpriseDB/barman) (PGDG `3.21.0-1.pgdg13+1`) | GPL-3.0 | WAL archive, base backup and restore to R2; run as a separate program, not linked |
 | [Python 3.13](https://www.python.org/) (`3.13.5-2+deb13u5`), [boto3 1.37.9](https://github.com/boto/boto3) and botocore (Debian `python3-boto3`, `python3-botocore`) | PSF-2.0; Apache-2.0 | The runtime barman-cloud runs on |
 | [lvm2 2.03.31](https://sourceware.org/lvm2/) (`2.03.31-2`), [thin-provisioning-tools 1.1.0](https://github.com/jthornber/thin-provisioning-tools) (`1.1.0-4+b1`) | GPL-2.0, LGPL-2.1 / GPL-3.0 | Thin pool and volumes, run as separate programs |
 | [e2fsprogs 1.47.2](https://e2fsprogs.sourceforge.net/) (`1.47.2-3+b12`) | GPL-2.0 (programs), LGPL-2.0 (libraries) | ext4 of each database volume (`mkfs.ext4`, `e2fsck`, `tune2fs`), run as separate programs |
@@ -123,11 +123,11 @@ read from the installed package manifests.
 
 | Package                                                                                                 | Version | License           | Role                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | ------- | ----------------- | ----------------------------------------------------------------------------------------- |
-| [hono](https://github.com/honojs/hono)                                                                  | 4.13.12 | MIT               | HTTP framework of the API Worker.                                                         |
-| [zod](https://github.com/colinhacks/zod)                                                                | 4.6.5   | MIT               | Shared schemas and validation; bundled into the CLI, with its actual LICENSE shipped.     |
+| [hono](https://github.com/honojs/hono)                                                                  | 4.13.27 | MIT               | HTTP framework of the API Worker.                                                         |
+| [zod](https://github.com/colinhacks/zod)                                                                | 4.6.7   | MIT               | Shared schemas and validation; bundled into the CLI, with its actual LICENSE shipped.     |
 | [@hono/zod-openapi](https://github.com/honojs/middleware/tree/main/packages/zod-openapi)                | 1.6.3   | MIT               | OpenAPI document generated from the route schemas.                                        |
 | [wrangler](https://github.com/cloudflare/workers-sdk)                                                   | 4.145.0 (4.146.0 for `apps/edge-rust`) | MIT OR Apache-2.0 | Worker build, type generation and deployment tooling.                                     |
-| [ws](https://github.com/websockets/ws)                                                                  | 8.22.0  | MIT               | CLI WebSocket client, the probe tests, the SaaS benchmark's socket and the Edge benchmark's loopback shim; the CLI installs the upstream runtime package with its notice. |
+| [ws](https://github.com/websockets/ws)                                                                  | 8.23.4  | MIT               | CLI WebSocket client, the probe tests, the SaaS benchmark's socket and the Edge benchmark's loopback shim; the CLI installs the upstream runtime package with its notice. |
 | [esbuild](https://github.com/evanw/esbuild)                                                             | 0.25.12 | MIT               | Bundles the installable CLI (build only).                                                 |
 | [@neondatabase/serverless](https://github.com/neondatabase/serverless)                                  | 1.2.0   | MIT               | Client driver used by the probe Worker and the Edge HTTP query mode test (also listed above). |
 | [pg](https://github.com/brianc/node-postgres)                                                           | 8.23.1  | MIT               | PostgreSQL client of the Edge runtime tests and benchmark (development only).             |

@@ -953,6 +953,16 @@ pgcf -i -X DELETE "$PGCF_API/v1/databases/<database-id>/roles/report_a1b2c3" \
   deleting it. Afterwards `DELETE` the role again under a new `Idempotency-Key` (the old key
   replays the failed operation): a failed removal starts a new operation, and the node drops the
   role as soon as nothing depends on it. The old operation stays `failed`.
+- **Hand its objects to another role.** `DELETE .../roles/{name}?reassign_owned_to=<role>` (contract
+  1.10.0) names a live role of the same database; anything else is `400`. Before `DROP ROLE` the node runs
+  `REASSIGN OWNED BY` and `DROP OWNED BY` in one transaction. `DROP OWNED BY` also revokes every
+  privilege the role holds in the database, **including those it granted on to other roles**. If the
+  transfer fails (another session locks an owned object, the role owns more objects than
+  PostgreSQL can lock in one transaction, or it takes longer than 4 s), nothing is transferred, the
+  operation ends `role_not_droppable`, the database keeps running and waking, and the node tries
+  again whenever it applies the database's roles. A repeated `DELETE` without the parameter keeps the
+  role named before. The query is part of the request: the same `Idempotency-Key` with another
+  target is `409 idempotency_conflict`.
 - **The name** is free again only when the removal is confirmed; creating it earlier is `409` with
   reason `role_being_deleted`. A role awaiting its removal counts toward the 100 roles
   (`role_limit`).
@@ -966,7 +976,8 @@ pgcf -i -X DELETE "$PGCF_API/v1/databases/<database-id>/roles/report_a1b2c3" \
   `role_not_droppable`; once the removal is complete the role is gone (`404`).
 - **Repeats.** Another `DELETE` of a role whose removal is still running, or whose operation
   completed for a database that still is not running, returns the same operation, without a new
-  generation. After a removal was confirmed the role is `404`.
+  generation. If it names another `reassign_owned_to`, a running removal answers `409` with reason
+  `mutation_in_progress`, and a database that is not running starts a new removal. After a removal was confirmed the role is `404`.
 - **Refusals.** `400` for the owner `app`; `404` for an unknown role;
   `409` for a role that other live roles are `member_of` (`role_has_members`: delete the members
   first). Deleting a database ends a pending removal with `superseded`.
@@ -2150,8 +2161,8 @@ purchase authorization remain separate, and no automatic redistribution is added
 | `regional_node_cap_reached`                                   | allocated nodes reach `max_nodes`                                                                                                            | `cap_warning_enabled`, off by default            |
 | `regional_node_stale`                                         | a node's observation is older than 180 s, or the node is marked lost and a database is still placed on it                                                                         | fixed                                             |
 | `infrastructure_backup_failed`, `infrastructure_backup_stale` | the daily D1 backup fails, or none completed for 36 h                                                                                        | fixed                                             |
-| `database_archive_failing`                                    | a running, awake database reports `health.archiving: failing`                                                                                | fixed    |
-| `database_base_backup_stale`                                  | an awake database has no completed base backup within 36 h of awake time; hibernated ones are excluded and a wake restarts the count         | fixed                              |
+| `database_archive_failing`                                    | a running, awake database reports `health.archiving: failing`, or the oldest waiting WAL segment of a node is over 15 minutes old | fixed    |
+| `database_base_backup_stale`                                  | an awake database has no completed base backup within 36 h of its last wake, or went to sleep 36 h or more after its last one without taking the next; hibernated ones are excluded | fixed                              |
 | `thin_storage_blocked`                                        | a node's newest sample says its thin pool has no room, or a node that holds databases has no sample of its pool within 180 s (`thin_pool_*`) | fixed                                             |
 | `database_delete_incomplete`                                  | a database was deleted more than 10 minutes ago and its node has not removed all of it (not reported `deleted`, or a volume of it still reported) | fixed                                             |
 | `regional_node_capacity_refusals`                             | a node refused 5 or more wakes for awake capacity or a full start queue (`57P03`) in 10 minutes                                                                    | fixed                                             |

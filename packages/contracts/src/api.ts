@@ -30,7 +30,7 @@ export { Timestamp, roleExpiryInstant } from "./timestamp.ts";
  * Raise the major for a change a client written against the previous version can break on, the
  * minor for an addition, and the patch for a correction of the documentation alone.
  */
-export const API_CONTRACT_VERSION = "1.9.0";
+export const API_CONTRACT_VERSION = "1.10.0";
 
 /** The pattern of `Timestamp` in the contract's own JSON Schema, which the OpenAPI generator drops. */
 export const TIMESTAMP_PATTERN: string = (() => {
@@ -694,6 +694,15 @@ export const Role = z
     ],
   });
 export type Role = z.infer<typeof Role>;
+
+export const RoleDeleteQuery = z
+  .strictObject({
+    reassign_owned_to: RoleName.describe(
+      "Optional live role of the same database to receive objects owned by the deleted role via REASSIGN OWNED BY / DROP OWNED BY before DROP ROLE. DROP OWNED BY also revokes every privilege the deleted role holds in the database, including those it granted on to other roles.",
+    ).optional(),
+  })
+  .meta({ id: "RoleDeleteQuery" });
+export type RoleDeleteQuery = z.infer<typeof RoleDeleteQuery>;
 
 export const RoleCreate = z
   .strictObject({
