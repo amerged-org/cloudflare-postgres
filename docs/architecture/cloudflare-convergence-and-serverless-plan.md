@@ -1,3 +1,19 @@
+# Dependency and node image refresh — 2026-12-22
+
+The scheduled `advisories` job reported open findings in all three of its checks. This branch clears
+them in source; nothing is deployed.
+
+- **npm:** hono 4.13.27, zod 4.6.7 and ws 8.23.4. `pnpm audit --prod` reports no known vulnerability.
+- **Rust:** serde_json 1.0.157, url 2.5.9, and serde 1.0.230 and pin-project-lite 0.2.19 in place of
+  yanked versions.
+- **Node image:** Debian snapshot `20261222T002305Z` with Linux 6.12.122, glibc `2.41-12+deb13u6`,
+  OpenSSL 3.5.10 and Kerberos `1.21.3-5+deb13u2`; PGDG rebuilds of PostgreSQL 18.7, pgvector 0.8.7 and
+  PostGIS 3.7.0; barman-cli-cloud 3.21.0. 51 packages changed version and the lock keeps 326. The
+  live-index command reports `the lock is current`.
+
+The rollout needs a node release, a maintenance cycle with a reboot in each region, and a restore
+check with barman-cli-cloud 3.21.0 on an operator-owned database before US1.
+
 # HTTP SQL scale wave: live on the Edge, the API and both nodes — 2026-12-02
 
 The HTTP SQL scale wave (an integrator's request for many concurrent HTTP queries on one database
