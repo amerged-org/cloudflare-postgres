@@ -954,9 +954,22 @@ const lazyAllocated = (db: D1Database, regionId: string) => {
  * The latest of a database's last completed base backup, its placement and its last wake: a
  * database hibernated through its daily 03:00 backup skips it, so its 36 h count from waking. A
  * `ready` event is deliberately not a wake: every generation bump (a role, a resize) writes one.
+ * A wake does not restart the count once the database went to sleep with its backup overdue: an
+ * idle sleep takes a due backup first, so that one failed.
  */
-const backupBaselineSql = (database: string) =>
-  `MAX(COALESCE(${database}.backup_last_completed_at,''),COALESCE((SELECT MAX(e.occurred_at) FROM lifecycle_events e WHERE e.database_id=${database}.id AND e.kind IN('created','woke')),''),${database}.created_at)`;
+const backupBaselineSql = (database: string) => {
+  const last = `COALESCE(${database}.backup_last_completed_at,${database}.created_at)`;
+  return `CASE WHEN EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.database_id=${database}.id AND e.kind='hibernated'
+      AND e.occurred_at>=strftime('%Y-%m-%dT%H:%M:%fZ',${last},'+${BASE_BACKUP_MAX_AGE_MS / 1000} seconds'))
+    THEN ${last}
+    ELSE MAX(${last},COALESCE((SELECT MAX(e.occurred_at) FROM lifecycle_events e WHERE e.database_id=${database}.id AND e.kind IN('created','woke')),''),${database}.created_at) END`;
+};
+
+/**
+ * A node whose oldest WAL segment waiting for archive is older than this is behind, although no
+ * upload has failed: what waits is lost with the node.
+ */
+const ARCHIVE_LAG_ALERT_SECONDS = 900;
 
 interface Subject {
   id: string;
@@ -993,6 +1006,11 @@ async function readRegionSubjects(
   // D1 admits at most five terms in a compound SELECT, so each kind is one term that returns its
   // failing subjects together with the subjects its active episode still names.
   const baseline = backupBaselineSql("d"),
+    reported = "(n.last_observed_at>=p.node_fresh)",
+    lagging = `(${reported} AND json_extract(n.last_sample_json,'$.archive.oldest_ready_seconds')>${ARCHIVE_LAG_ALERT_SECONDS})`,
+    // An unknown backlog or age is not caught up: it keeps the episode.
+    caughtUp = `((${reported} AND (json_extract(n.last_sample_json,'$.archive.ready_files')=0
+      OR json_extract(n.last_sample_json,'$.archive.oldest_ready_seconds')<=${ARCHIVE_LAG_ALERT_SECONDS})) IS TRUE)`,
     backupFailing = `(d.observed_state='ready' AND d.backup_observed_at IS NOT NULL AND d.backup_observed_at>=p.fresh
       AND (d.backup_health='failing' OR (d.backup_health='ok' AND d.backup_last_completed_at IS NOT NULL))
       AND ${baseline}<p.backup_before)`,
@@ -1000,7 +1018,7 @@ async function readRegionSubjects(
       AND ${baseline}>=p.backup_before)`;
   const result = await db
     .prepare(
-      `WITH p AS (SELECT ? region,? fresh,? backup_before,? delete_before)
+      `WITH p AS (SELECT ? region,? fresh,? backup_before,? delete_before,? node_fresh)
       SELECT * FROM (SELECT 'database_archive_failing' kind,
           CASE WHEN d.observed_state='ready' AND d.observed_power='awake' AND d.archiving_health='failing' THEN 'failing' ELSE 'unresolved' END state,
           d.id subject,NULL detail
@@ -1024,7 +1042,13 @@ async function readRegionSubjects(
         WHERE d.region_id=p.region AND d.desired_state='deleted' AND d.deleted_at<p.delete_before
           AND (d.observed_state<>'deleted' OR d.observed_generation<>d.generation
             OR EXISTS(SELECT 1 FROM node_volumes v WHERE v.node_id=d.node_id AND v.database_id=d.id))
-        ORDER BY d.deleted_at,d.id LIMIT 64)`,
+        ORDER BY d.deleted_at,d.id LIMIT 64)
+      UNION ALL SELECT * FROM (SELECT 'database_archive_failing',
+          CASE WHEN ${lagging} THEN 'failing' ELSE 'unresolved' END state,n.id,NULL
+        FROM nodes n,p WHERE n.region_id=p.region AND n.lost_at IS NULL
+          AND (${lagging} OR (NOT ${caughtUp} AND n.id IN(SELECT s.value FROM infrastructure_alerts a,json_each(a.payload,'$.node_ids') s
+            WHERE a.region_id=n.region_id AND a.kind='database_archive_failing' AND a.active=1)))
+        ORDER BY state,n.id LIMIT 64)`,
     )
     .bind(
       regionId,
@@ -1033,6 +1057,7 @@ async function readRegionSubjects(
       new Date(now - NODE_DATABASE_STALE_MS).toISOString(),
       new Date(now - BASE_BACKUP_MAX_AGE_MS).toISOString(),
       new Date(now - DELETE_INCOMPLETE_ALERT_MS).toISOString(),
+      new Date(now - NODE_OBSERVATION_MAX_AGE_MS).toISOString(),
     )
     .all<SubjectRow>();
   return collectSubjects(result.results);
@@ -1291,9 +1316,16 @@ async function regionHealthAlerts(
     ["infrastructure_backup_stale", backupObservation("stale")],
     [
       "database_archive_failing",
-      subjectOf("database_archive_failing", (failing) => ({
-        database_ids: failing.map((subject) => subject.id),
-      })),
+      // Names the databases whose uploads fail and the nodes whose backlog lags.
+      subjectOf("database_archive_failing", (failing) => {
+        const ids = failing.map((subject) => subject.id),
+          nodeIds = ids.filter((id) => id.startsWith("nod_")),
+          databaseIds = ids.filter((id) => !id.startsWith("nod_"));
+        return {
+          ...(databaseIds.length ? { database_ids: databaseIds } : {}),
+          ...(nodeIds.length ? { node_ids: nodeIds } : {}),
+        };
+      }),
     ],
     [
       "database_base_backup_stale",

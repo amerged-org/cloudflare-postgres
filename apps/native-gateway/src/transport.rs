@@ -436,7 +436,26 @@ impl Gateway {
         bytes: &[u8],
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), Blocked> {
-        self.write_fenced(id, postgres, bytes, |table| {
+        let (written, until) = self
+            .begin_admitted(id, database, writer, postgres, bytes, deadline)
+            .await?;
+        match timeout_at(until, postgres.write_all(&bytes[written..])).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Blocked::Lost),
+        }
+    }
+    /// [`Gateway::write_admitted`] up to the first bytes, for a caller that reads while it writes:
+    /// how many crossed, and the instant the caller must have written the rest by.
+    pub(crate) async fn begin_admitted(
+        &self,
+        id: &str,
+        database: &str,
+        writer: &Writer,
+        postgres: &UnixStream,
+        bytes: &[u8],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(usize, tokio::time::Instant), Blocked> {
+        self.begin_fenced(id, postgres, bytes, |table| {
             if !table.admits(database) {
                 return Err(Blocked::Fenced);
             }
@@ -448,8 +467,9 @@ impl Gateway {
             }
             Ok(true)
         })
-        .await
-        .map(|_| ())
+        .await?
+        // This fence holds no bytes back: it lets them through or refuses them.
+        .ok_or(Blocked::Fenced)
     }
     /// Writes `bytes` of a running session while its database runs on `writer`; false, with
     /// nothing written, while the database is quiescing or retired. Without the channel the
@@ -496,6 +516,23 @@ impl Gateway {
         bytes: &[u8],
         fence: impl Fn(&LocalTable) -> Result<bool, Blocked>,
     ) -> Result<bool, Blocked> {
+        let Some((written, deadline)) = self.begin_fenced(id, postgres, bytes, fence).await? else {
+            return Ok(false);
+        };
+        match timeout_at(deadline, postgres.write_all(&bytes[written..])).await {
+            Ok(Ok(())) => Ok(true),
+            _ => Err(Blocked::Lost),
+        }
+    }
+    /// The first write of [`Gateway::write_fenced`]: the bytes that crossed under the fence and the
+    /// bound of the whole write; `None` while the fence holds them.
+    async fn begin_fenced(
+        &self,
+        id: &str,
+        postgres: &UnixStream,
+        bytes: &[u8],
+        fence: impl Fn(&LocalTable) -> Result<bool, Blocked>,
+    ) -> Result<Option<(usize, tokio::time::Instant)>, Blocked> {
         debug_assert!(
             self.sessions.lock().unwrap().marked_busy(id),
             "session {id} writes to PostgreSQL without being marked busy"
@@ -505,17 +542,12 @@ impl Gateway {
             let written = {
                 let table = self.table.read().await;
                 if !fence(&table)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 postgres.try_write(bytes)
             };
             match written {
-                Ok(written) => {
-                    return match timeout_at(deadline, postgres.write_all(&bytes[written..])).await {
-                        Ok(Ok(())) => Ok(true),
-                        _ => Err(Blocked::Lost),
-                    };
-                }
+                Ok(written) => return Ok(Some((written, deadline))),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if !matches!(timeout_at(deadline, postgres.writable()).await, Ok(Ok(()))) {
                         return Err(Blocked::Lost);
