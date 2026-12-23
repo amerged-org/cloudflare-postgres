@@ -534,7 +534,8 @@ jobs:
           sudo apt-get update --quiet
           sudo apt-get install --yes --no-install-recommends "qemu-system-x86=$PGCF_QEMU_VERSION"
           sudo chmod 0666 /dev/kvm
-          node infra/node-image/boot-test.ts --image "$PGCF_NODE_IMAGE_WORK/out/pgcf-node.raw" --accel kvm
+          node infra/node-image/boot-test.ts --image "$PGCF_NODE_IMAGE_WORK/out/pgcf-node.raw" \
+            --packages "$PGCF_NODE_IMAGE_WORK/debs" --accel kvm
       - name: Show the image release
         run: cat "$PGCF_NODE_IMAGE_WORK/out/pgcf-node.json" "$PGCF_NODE_IMAGE_WORK/out/SHA256SUMS"
       - name: Collect the files a release registration takes

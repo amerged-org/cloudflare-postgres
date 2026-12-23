@@ -193,11 +193,12 @@ fn remove_seed(paths: &Paths) -> Result<(), Error> {
     Ok(())
 }
 
-/// The identity of an enrolled node, or the enrollment of a new one.
+/// The identity of an enrolled node, or the enrollment of a new one, which alone needs the version of
+/// the image.
 pub async fn establish(
     paths: &Paths,
     transport: &Transport,
-    image_version: &str,
+    image_version: Option<&str>,
     timing: &Timing,
 ) -> Result<Identity, Error> {
     if let Some(identity) = load(paths)? {
@@ -205,6 +206,7 @@ pub async fn establish(
         return Ok(identity);
     }
     let (seed, origin) = read_seed(paths)?;
+    let image_version = image_version.ok_or("the image has no version")?;
     let key = new_key(paths)?;
     let request = json!({
         "node_id": seed.node_id,
@@ -308,7 +310,9 @@ mod tests {
         let base = tempdir();
         cloud.seed(&base);
         let (paths, transport) = (Paths::new(&base), Transport::new(cloud.roots()).unwrap());
-        let identity = establish(&paths, &transport, "25", &quick()).await.unwrap();
+        let identity = establish(&paths, &transport, Some("25"), &quick())
+            .await
+            .unwrap();
         assert_eq!(identity.node, expected());
         assert_eq!(identity.origin.as_str(), format!("{}/", cloud.origin));
         // Cloudflare bound the key the node stored, and the key never left it.
@@ -330,8 +334,9 @@ mod tests {
             !paths.seed().exists(),
             "the seed is deleted after the enrollment"
         );
-        // A restart reads the identity and asks nobody.
-        let again = establish(&paths, &transport, "25", &quick()).await.unwrap();
+        // A restart reads the identity and asks nobody, and needs no version of the image: an update
+        // of the package that owns os-release has taken it away.
+        let again = establish(&paths, &transport, None, &quick()).await.unwrap();
         assert_eq!(again.node, expected());
         assert_eq!(cloud.requests().len(), 1);
     }
@@ -342,9 +347,15 @@ mod tests {
         let base = tempdir();
         cloud.seed(&base);
         let (paths, transport) = (Paths::new(&base), Transport::new(cloud.roots()).unwrap());
-        establish(&paths, &transport, "25", &quick()).await.unwrap();
+        establish(&paths, &transport, Some("25"), &quick())
+            .await
+            .unwrap();
         std::fs::remove_file(paths.key()).unwrap();
-        assert!(establish(&paths, &transport, "25", &quick()).await.is_err());
+        assert!(
+            establish(&paths, &transport, Some("25"), &quick())
+                .await
+                .is_err()
+        );
         assert!(
             !paths.key().exists(),
             "a key Cloudflare does not know would only be refused"
@@ -367,7 +378,9 @@ mod tests {
         let (paths, transport) = (Paths::new(&base), Transport::new(cloud.roots()).unwrap());
         // The API enrolls the node and the answer is lost; the node asks again.
         cloud.fail_next([Failure::Drop, Failure::Status(503)]);
-        let identity = establish(&paths, &transport, "25", &quick()).await.unwrap();
+        let identity = establish(&paths, &transport, Some("25"), &quick())
+            .await
+            .unwrap();
         assert_eq!(identity.node, expected());
         let keys: Vec<_> = cloud
             .posted("/node/v1/enroll")
@@ -379,7 +392,9 @@ mod tests {
         // A crash after the first request but before the identity was stored repeats it the same.
         std::fs::remove_file(paths.identity()).unwrap();
         cloud.seed(&base);
-        establish(&paths, &transport, "25", &quick()).await.unwrap();
+        establish(&paths, &transport, Some("25"), &quick())
+            .await
+            .unwrap();
         let last = cloud.posted("/node/v1/enroll").pop().unwrap();
         assert_eq!(last["public_key"], keys[0]);
     }
@@ -393,7 +408,7 @@ mod tests {
         let (paths, transport) = (Paths::new(&base), Transport::new(cloud.roots()).unwrap());
         // Another node's key holds the token.
         cloud.with(|inner| inner.public_key = Some(vec![7; 32]));
-        let error = establish(&paths, &transport, "25", &quick())
+        let error = establish(&paths, &transport, Some("25"), &quick())
             .await
             .err()
             .unwrap();
@@ -407,7 +422,7 @@ mod tests {
             enrollment_window: Duration::from_millis(100),
             ..quick()
         };
-        let error = establish(&paths, &transport, "25", &window)
+        let error = establish(&paths, &transport, Some("25"), &window)
             .await
             .err()
             .unwrap();
@@ -430,7 +445,7 @@ mod tests {
             enrollment_window: Duration::from_millis(100),
             ..quick()
         };
-        let error = establish(&paths, &transport, "25", &window)
+        let error = establish(&paths, &transport, Some("25"), &window)
             .await
             .err()
             .expect("the enrollment reached the API over IPv6");
@@ -453,7 +468,11 @@ mod tests {
         let base = tempdir();
         let (paths, transport) = (Paths::new(&base), Transport::new(cloud.roots()).unwrap());
         // No seed and no identity: nothing to enroll with.
-        assert!(establish(&paths, &transport, "25", &quick()).await.is_err());
+        assert!(
+            establish(&paths, &transport, Some("25"), &quick())
+                .await
+                .is_err()
+        );
         // A seed that names a plain-HTTP API, or one with another field.
         for seed in [
             r#"{"node_id":"nod_nnnnnnnnnnnnnnnnnnnn","region":"eu-dev","api_url":"http://api.example","enrollment_token":"pgcf_et_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#,
@@ -463,7 +482,9 @@ mod tests {
             std::fs::create_dir_all(paths.seed().parent().unwrap()).unwrap();
             std::fs::write(paths.seed(), seed).unwrap();
             assert!(
-                establish(&paths, &transport, "25", &quick()).await.is_err(),
+                establish(&paths, &transport, Some("25"), &quick())
+                    .await
+                    .is_err(),
                 "{seed}"
             );
         }
@@ -474,7 +495,11 @@ mod tests {
             serde_json::from_slice(&std::fs::read(paths.seed()).unwrap()).unwrap();
         seed["node_id"] = "nod_zzzzzzzzzzzzzzzzzzzz".into();
         std::fs::write(paths.seed(), seed.to_string()).unwrap();
-        assert!(establish(&paths, &transport, "25", &quick()).await.is_err());
+        assert!(
+            establish(&paths, &transport, Some("25"), &quick())
+                .await
+                .is_err()
+        );
         assert!(!paths.identity().exists());
     }
 }

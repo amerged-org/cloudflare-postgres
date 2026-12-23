@@ -25,7 +25,7 @@
     },
     {
       "path": "docs/architecture/mermaider/ci-pipeline.md",
-      "sha256": "c4c8f19f074a4a2bf4b24ffca8c786e427862e7dfdfb8c338c486574a02a6ebc"
+      "sha256": "2acaabb55dca8978817029ad199fbc129f0cb9c9e140a7253ca2b32f86734ce0"
     },
     {
       "path": "docs/architecture/mermaider/ci-pipeline.mmd",
@@ -49,10 +49,10 @@
     },
     {
       "path": "docs/architecture/mermaider/index.html",
-      "sha256": "44a9934317004ec3cf674669ffa3be9e0ee6be1fe3d1e8d082b02d9126aa2f97"
+      "sha256": "bc18a5dd5c96ec1fdd837d62895609dcbad862765f6a06eea7e777c95bb1479e"
     }
   ],
-  "fingerprint": "738f6baa66305394e271e4a0e8d6d87f1c25a760eacc366380be39e8050015ea",
+  "fingerprint": "e6d109437685186be864620f6d6385ab9654a5098e1a9c2d51f1312ba37eab8a",
   "toolVersion": "0.1.1",
   "version": 1
 }

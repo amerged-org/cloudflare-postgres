@@ -682,7 +682,7 @@ mod tests {
         let (link, _events) = Link::start(
             LinkConfig {
                 paths: Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: os_report(machine).await.unwrap(),

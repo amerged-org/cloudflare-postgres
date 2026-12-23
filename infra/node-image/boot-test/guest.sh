@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Boot test, guest side. boot-test.ts injects this script and a oneshot unit that runs it through
 # SMBIOS credentials, so the image itself carries no test hook. It runs once per boot: the first
-# boot checks first-boot partitioning, the pool and a scratch database, then reboots; the second
-# boot checks that the same scratch database wakes again, then powers off. Results go to the
-# second serial port, one line per check.
+# boot checks first-boot partitioning, the pool and a scratch database, installs every package again
+# in place, then reboots; the second boot checks the updated node and that the same scratch database
+# wakes again, then powers off. Results go to the second serial port, one line per check.
 set -uo pipefail
 exec >/dev/ttyS1 2>&1
 
@@ -1249,6 +1249,69 @@ scratch_database_was_stopped_cleanly() {
 	fi
 }
 
+# What the enrollment leaves on a node: the agent makes its key from the installer's seed, and the
+# identity stands for the answer of an API that this network does not reach.
+node_identity() {
+	local base=/var/lib/pgcf node=nod_pgcfboottest00000000 api=https://api.invalid
+	mkdir -p "$base/enrollment" || return 1
+	printf '{"node_id":"%s","region":"eu-dev","api_url":"%s","enrollment_token":"pgcf_et_%043d"}' \
+		"$node" "$api" 0 >"$base/enrollment/seed.json"
+	systemctl restart pgcf-agent.service || return 1
+	wait_for 30 test -s "$base/credentials/node-key.pk8" || {
+		echo "the agent made no key from the seed"
+		return 1
+	}
+	printf '{"api_url":"%s/","node":{"id":"%s","uid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"boot-test","region_id":"eu-dev"}}' \
+		"$api" "$node" >"$base/credentials/node.json"
+}
+
+# What a maintenance cycle does to a running node: apt, with the options of the agent
+# (install_packages in apps/node-agent/src/machine/node.rs), puts back every file that a package
+# owns. Every package of the lock is installed again, from the archive on the second disk, so
+# whatever the image build changed in a package's file is gone afterwards, as after an update of
+# that package. IMAGE_VERSION in the os-release of base-files is such a change, and it shows that the
+# files were replaced.
+packages_replaced_in_place() {
+	local debs output
+	debs=$(mktemp -d /var/tmp/pgcf-boot-test.XXXXXX) || return 1
+	tar --extract --file=/dev/vdb --directory="$debs" || return 1
+	grep -q '^IMAGE_VERSION=' /usr/lib/os-release || {
+		echo "the image has no IMAGE_VERSION: nothing shows that the files were replaced"
+		return 1
+	}
+	output=$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get install --reinstall --yes --no-install-recommends \
+		--allow-downgrades -o Dpkg::Options::=--force-confold "$debs"/*.deb 2>&1) || {
+		tail -n 40 <<<"$output"
+		return 1
+	}
+	rm -rf "$debs"
+	output=$(dpkg --audit)
+	[ -z "$output" ] || {
+		echo "$output"
+		return 1
+	}
+	if grep -q '^IMAGE_VERSION=' /usr/lib/os-release; then
+		echo "the packages were not replaced"
+		return 1
+	fi
+}
+
+# An enrolled node links after an update of any package. On 2026-12-22 the first update of
+# base-files took IMAGE_VERSION away, the agent refused to start its link without it, and US1 was
+# off for 17 hours (docs/operations/recovery.md).
+agent_says() {
+	# Read whole first: grep ends at the first match, and pipefail would report journalctl's SIGPIPE.
+	local lines
+	lines=$(journalctl --boot=0 --quiet --no-pager --output=cat _SYSTEMD_UNIT=pgcf-agent.service) || return 1
+	grep -m 1 "$1" <<<"$lines"
+}
+enrolled_node_links() {
+	wait_for 30 agent_says '"phase":"link_started"' >/dev/null || {
+		agent_says link_not_started
+		return 1
+	}
+}
+
 check no_failed_units no_failed_units
 check loopback_only loopback_only
 check no_ssh_socket no_ssh_socket
@@ -1298,7 +1361,10 @@ if [ "$phase" = 1 ]; then
 	check slot_isolation slot_isolation
 	check slot_enumeration_sees_an_open_unit slot_enumeration_sees_an_open_unit
 	check slot_keyring_probe_sees_a_key slot_keyring_probe_sees_a_key
+	check node_identity node_identity
+	check packages_replaced_in_place packages_replaced_in_place
 else
+	check enrolled_node_links enrolled_node_links
 	check scratch_database_was_stopped_cleanly scratch_database_was_stopped_cleanly
 fi
 check loopback_only_after_database loopback_only

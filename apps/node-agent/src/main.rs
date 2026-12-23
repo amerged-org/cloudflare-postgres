@@ -50,10 +50,9 @@ mod linux {
 
     /// One attempt to enroll, if the node is not, and to start the link.
     async fn link_once(node: &Node, layout: &Layout) -> Result<(Link, LinkEvents), Error> {
-        let image_version = release::this_image_version().ok_or("the image has no version")?;
         let config = LinkConfig {
             paths: Paths::new(layout.state.clone()),
-            image_version,
+            image_version: release::this_image_version(),
             agent_version: env!("CARGO_PKG_VERSION").into(),
             release_id: release::release_id(&layout.bin().join("current")),
             os: os_report(node).await?,

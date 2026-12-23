@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // QEMU boot test of a built node image (plan 9.1): SeaBIOS, the image disk grown by 40 GiB, an
-// isolated network with the installer's static settings, two boots. Usage (from the repository root):
-//   node infra/node-image/boot-test.ts --image .local/node-image/out/pgcf-node.raw --accel kvm
+// isolated network with the installer's static settings, two boots with an update of every package
+// between them. Usage (from the repository root):
+//   node infra/node-image/boot-test.ts --image .local/node-image/out/pgcf-node.raw \
+//     --packages .local/node-image/debs --accel kvm
 // --accel tcg works without KVM (slow); --qemu names the qemu-system-x86_64 binary.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { copyFile, mkdir, readFile, rm, truncate, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -96,9 +98,10 @@ function option(name: string): string | undefined {
 
 async function main(): Promise<void> {
   const image = option("image");
+  const packages = option("packages");
   const accel = option("accel");
-  if (!image || (accel !== "kvm" && accel !== "tcg")) {
-    console.error("usage: boot-test.ts --image RAW --accel kvm|tcg [--qemu BIN] [--work DIR] [--timeout SECONDS]");
+  if (!image || !packages || (accel !== "kvm" && accel !== "tcg")) {
+    console.error("usage: boot-test.ts --image RAW --packages DEBS --accel kvm|tcg [--qemu BIN] [--work DIR] [--timeout SECONDS]");
     process.exit(2);
   }
   const qemu = option("qemu") ?? "qemu-system-x86_64";
@@ -110,6 +113,10 @@ async function main(): Promise<void> {
   const disk = join(work, "disk.raw");
   await copyFile(resolve(image), disk);
   await truncate(disk, (await stat(disk)).size + 40 * 1024 ** 3);
+
+  // The locked packages the image was built from, as a plain tar archive on a second disk.
+  const archive = join(work, "packages.tar");
+  execFileSync("tar", ["-cf", archive, "-C", resolve(packages), "."]);
 
   const guest = await readFile(join(import.meta.dirname, "boot-test", "guest.sh"), "utf8");
   const credentials = bootCredentials(guest);
@@ -132,6 +139,7 @@ async function main(): Promise<void> {
     "-machine", "q35", "-accel", accel, "-cpu", accel === "kvm" ? "host" : "max",
     "-smp", "2", "-m", "4096",
     "-drive", `file=${disk},format=raw,if=virtio,cache=unsafe`,
+    "-drive", `file=${archive},format=raw,if=virtio,readonly=on`,
     "-nic", "user,model=virtio-net-pci,restrict=on,mac=52:54:00:12:34:56",
     "-chardev", `file,id=console,path=${console_}`, "-serial", "chardev:console",
     "-chardev", `file,id=results,path=${results}`, "-serial", "chardev:results",

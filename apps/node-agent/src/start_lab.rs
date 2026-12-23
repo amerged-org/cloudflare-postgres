@@ -227,7 +227,7 @@ async fn linked(
     let (link, events) = crate::link::Link::start(
         LinkConfig {
             paths: Paths::new(&cloudflare.base),
-            image_version: "25".into(),
+            image_version: Some("25".into()),
             agent_version: "0.1.0".into(),
             release_id: None,
             os: os_report(&*node).await.unwrap(),

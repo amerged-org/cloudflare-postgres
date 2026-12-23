@@ -105,8 +105,9 @@ fn plain(code: &str) -> bool {
 /// What the link needs to know about its node.
 pub struct LinkConfig {
     pub paths: Paths,
-    /// The image version the enrollment token is bound to.
-    pub image_version: String,
+    /// The image version the enrollment token is bound to. An enrolled node does not need it, and
+    /// has none after an update of the package that owns `os-release`.
+    pub image_version: Option<String>,
     pub agent_version: String,
     /// The release the agent runs, for the hello of the link.
     pub release_id: Option<String>,
@@ -159,7 +160,7 @@ impl Link {
         let identity = identity::establish(
             &config.paths,
             &transport,
-            &config.image_version,
+            config.image_version.as_deref(),
             &config.timing,
         )
         .await?;
@@ -415,7 +416,7 @@ mod tests {
         Link::start(
             LinkConfig {
                 paths: Paths::new(base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: Some("release-25".into()),
                 os: os(),
