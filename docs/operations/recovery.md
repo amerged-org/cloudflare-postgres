@@ -689,3 +689,12 @@ that the maintenance cycle has not installed yet), or the new binary needs a uni
    what it had. A release that could not start must not stay assigned.
 5. Fix the release (a unit that starts under the previous one, or two releases) and register it
    again; check `GET /v1/nodes/{id}` for `os_converged` and the event `agent_unit_promoted`.
+
+An agent that runs and does not link says why in the node's journal: `link_not_started` with a class,
+at most a minute apart. A running tunnel (`healthy` in Cloudflare) with an old newest sample is this
+case and not a lost node. On 2026-12-22 US1 said `the_image_has_no_version` for 17 hours: its
+maintenance cycle had updated `base-files`, which took `IMAGE_VERSION` out of
+`/usr/lib/os-release`. An agent up to `sha-6bec1de42467` asks for that line at every start. On such a
+node append `IMAGE_VERSION="<release the node was installed with>"` to the file with the operator
+shell, and the agent links within a minute. Assign such a node a later release before its next
+maintenance cycle.

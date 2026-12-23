@@ -2,7 +2,8 @@
 //! What the agent knows about the image it runs from: the version the image was built as, which the
 //! enrollment token is bound to, and the release whose binaries run (plan 8, 9.1). The image's
 //! builder writes the first as `IMAGE_VERSION` of `os-release`, and the second is the directory
-//! `/var/lib/pgcf/bin/current` links to.
+//! `/var/lib/pgcf/bin/current` links to. `os-release` is a file of the package `base-files`, whose
+//! next update takes the version away: only the enrollment, on the first boot, may need it.
 use crate::node_link::schema_valid;
 use serde_json::json;
 use std::path::Path;

@@ -2006,7 +2006,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2086,7 +2086,7 @@ mod tests {
         let (link, mut events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::link::test_server::vector("AgentLinkMessage", "hello")["os"].clone(),
@@ -2133,7 +2133,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2223,7 +2223,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2431,7 +2431,7 @@ mod tests {
             Link::start(
                 LinkConfig {
                     paths: crate::link::Paths::new(&base),
-                    image_version: "25".into(),
+                    image_version: Some("25".into()),
                     agent_version: "0.1.0".into(),
                     release_id: None,
                     os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2530,7 +2530,7 @@ mod tests {
             Link::start(
                 LinkConfig {
                     paths: crate::link::Paths::new(&base),
-                    image_version: "25".into(),
+                    image_version: Some("25".into()),
                     agent_version: "0.1.0".into(),
                     release_id: None,
                     os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2664,7 +2664,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -2798,7 +2798,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
@@ -3554,7 +3554,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&**machine).await.unwrap(),
@@ -5499,7 +5499,7 @@ mod tests {
         let (link, events) = Link::start(
             LinkConfig {
                 paths: crate::link::Paths::new(&base),
-                image_version: "25".into(),
+                image_version: Some("25".into()),
                 agent_version: "0.1.0".into(),
                 release_id: None,
                 os: crate::machine::os_report(&*machine).await.unwrap(),
