@@ -3050,6 +3050,11 @@ A connect during the move is held, or answered with `57P03`. Stage 5.7 tests a m
 - a webhook: `INFRASTRUCTURE_ALERT_WEBHOOK_URL` and its token;
 - `RESEND_API_KEY`, plus a sender on a Resend-verified domain, plus a recipient.
 
+**Optional private incident sink:** the service binding `INFRASTRUCTURE_INCIDENT_SINK` and the secret `INFRASTRUCTURE_INCIDENT_TOKEN` (its own token, 16 to 512 characters of `A-Za-z0-9._~-`) add a destination beside the webhook and email. Without both, or with an invalid token, it is off.
+- It receives the same alert and recovery events as the webhook, only through the binding.
+- It has its own receipt and retries. An event counts as delivered once every configured destination has accepted it.
+- Once enabled, it also receives the episodes that are still active.
+
 OpenAPI must document email, thresholds and alert status.
 
 **Kinds:**
