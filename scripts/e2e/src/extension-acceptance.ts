@@ -150,16 +150,8 @@ export function validateExtensionObservation(value: unknown): Observation {
 
 const managedExtensionNames = ["postgis", "pg_jsonschema"] as const;
 const managedCatalog = [
-  [
-    "pg_jsonschema",
-    "0.3.4",
-    "pgcf_extensions",
-    "postgres",
-    "postgres",
-    "t",
-    "f",
-  ],
-  ["postgis", "3.7.0", "pgcf_extensions", "postgres", "postgres", "t", "f"],
+  ["pg_jsonschema", "pgcf_extensions", "postgres", "postgres", "t", "f"],
+  ["postgis", "pgcf_extensions", "postgres", "postgres", "t", "f"],
 ];
 const center =
   "pgcf_extensions.ST_SetSRID(pgcf_extensions.ST_MakePoint(13.405, 52.52), 4326)";
@@ -202,7 +194,12 @@ export function validateManagedExtensionObservation(
     managedObservationStatements.length,
   );
   const serverVersion = patchedOwner(server!);
-  if (JSON.stringify(catalog) !== JSON.stringify(managedCatalog))
+  const versions = catalog!.map((row) => String(row[1]));
+  if (
+    JSON.stringify(catalog!.map(([name, , ...rest]) => [name, ...rest])) !==
+      JSON.stringify(managedCatalog) ||
+    !versions.every((version) => /^\d+(\.\d+)+$/.test(version))
+  )
     throw new HarnessError("managed_extension_catalog");
   if (JSON.stringify(witnesses) !== JSON.stringify([["1", "3", "f"]]))
     throw new HarnessError("managed_extension_results");
@@ -216,7 +213,7 @@ export function validateManagedExtensionObservation(
     )
   )
     throw new HarnessError("postgis_radius_index_plan");
-  return { serverVersion, versions: managedCatalog.map((row) => row[1]!) };
+  return { serverVersion, versions };
 }
 
 function checkManagedExtensions(database: unknown): void {

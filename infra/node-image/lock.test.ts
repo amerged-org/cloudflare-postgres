@@ -12,6 +12,8 @@ import {
   lockPackages,
   parsePackagesIndex,
   pinnedPackages,
+  raisePins,
+  releasedExtra,
   snapshotEpoch,
   validateLock,
   type IndexRecord,
@@ -47,20 +49,14 @@ test("the committed lock is complete and pinned", () => {
   }
 });
 
-test("the lock pins the plan's component versions", () => {
-  const version = (name: string) => lock.packages.find((entry) => entry.name === name)?.version;
-  assert.equal(version("postgresql-18"), "18.7-1.pgdg13+5");
-  assert.equal(version("postgresql-client-18"), "18.7-1.pgdg13+5");
-  assert.equal(version("libpq5"), "18.7-1.pgdg13+5");
-  assert.equal(version("postgresql-18-pgvector"), "0.8.7-2.pgdg13+1");
-  assert.equal(version("postgresql-18-postgis-3"), "3.7.0+dfsg-3.pgdg13+1");
-  assert.equal(version("postgresql-18-postgis-3-scripts"), "3.7.0+dfsg-3.pgdg13+1");
-  assert.equal(version("pg-jsonschema-postgresql-18"), "0.3.4");
-  const upstream = lock.extra.find((entry) => entry.name === "pg-jsonschema-postgresql-18");
-  assert.equal(upstream?.architecture, "amd64");
-  assert.equal(upstream?.sha256, "5c7fe6c810835e4242fb0365b57581c0009b0155200dd4f1266cee434295732f");
-  assert.equal(version("barman-cli-cloud"), "3.21.0-1.pgdg13+1");
-  assert.equal(version("cloudflared"), "2026.11.1");
+test("the lock holds what mkosi.conf pins, on PostgreSQL 18", () => {
+  const pinned = pinnedPackages(readFileSync(new URL("mkosi.conf", import.meta.url), "utf8"));
+  for (const [name, version] of pinned) {
+    assert.equal(lock.packages.find((entry) => entry.name === name)?.version, version, name);
+  }
+  for (const entry of lock.extra) assert.equal(pinned.get(entry.name), entry.version, entry.name);
+  assert.match(pinned.get("postgresql-18")!, /^18\./);
+  assert.equal(pinned.get("libpq5"), pinned.get("postgresql-18"));
 });
 
 test("index stanzas parse into checksummed records, ignoring continuation lines", () => {
@@ -342,7 +338,7 @@ test("a package pinned in mkosi.conf is compared within its own major series", (
     record("libexpat1", "3.0.0-1"),
   ];
   assert.deepEqual(
-    behindLock(pinnedLock, records, new Set(["libpq5"])).map((entry) => entry.version),
+    behindLock(pinnedLock, records, new Map([["libpq5", "18.6-1.pgdg13+2"]])).map((entry) => entry.version),
     ["18.7-1.pgdg13+1", "3.0.0-1"],
   );
   assert.deepEqual(
@@ -353,7 +349,7 @@ test("a package pinned in mkosi.conf is compared within its own major series", (
 
 test("the packages pinned in mkosi.conf are read from its Packages list", () => {
   const pinned = pinnedPackages(readFileSync(new URL("mkosi.conf", import.meta.url), "utf8"));
-  assert.deepEqual([...pinned].sort(), [
+  assert.deepEqual([...pinned.keys()].sort(), [
     "barman-cli-cloud",
     "cloudflared",
     "libpq5",
@@ -363,4 +359,39 @@ test("the packages pinned in mkosi.conf are read from its Packages list", () => 
     "postgresql-18-postgis-3",
     "postgresql-18-postgis-3-scripts",
   ]);
+});
+
+test("a refresh raises the server's pin and libpq5 with it, and leaves the rest of mkosi.conf as it is", () => {
+  const conf = "Packages=\n        apt\n        libpq5=18.6-1.pgdg13+2\n        postgresql-18=18.6-1.pgdg13+2\n";
+  const newer = ["18.10-1.pgdg13+1", "18.7-1.pgdg13+1", "18.11~rc1-1.pgdg13+1"].map((version) => ({ name: "postgresql-18", version }));
+  assert.equal(
+    raisePins(conf, [...newer, { name: "apt", version: "3.1" }]),
+    conf.replaceAll("18.6-1.pgdg13+2", "18.10-1.pgdg13+1"),
+  );
+});
+
+test("a refresh takes the same asset of an upstream project's latest release, by its digest", () => {
+  const entry: LockedPackage = {
+    ...held("cloudflared", "2026.11.1"),
+    url: "https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-linux-amd64.deb",
+  };
+  const asset = (name: string, digest: string | null) => ({
+    name,
+    size: 7,
+    digest,
+    browser_download_url: `https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/${name}`,
+  });
+  const digest = `sha256:${"e".repeat(64)}`;
+  const release = { tag_name: "2026.12.2", assets: [asset("cloudflared-linux-arm64.deb", digest), asset("cloudflared-linux-amd64.deb", digest)] };
+  assert.deepEqual(releasedExtra(entry, release), {
+    ...entry,
+    version: "2026.12.2",
+    url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64.deb",
+    sha256: "e".repeat(64),
+    size: 7,
+  });
+  assert.throws(() => releasedExtra(entry, { ...release, assets: [asset("cloudflared-linux-amd64.deb", null)] }), /digest/);
+  const schema = lock.extra.find((item) => item.name === "pg-jsonschema-postgresql-18")!;
+  const next = schema.url.split("/").pop()!.replace(schema.version, "9.8.7");
+  assert.equal(releasedExtra(schema, { tag_name: "v9.8.7", assets: [asset(next, digest)] }).version, "9.8.7");
 });
