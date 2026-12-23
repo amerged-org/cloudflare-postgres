@@ -73,6 +73,9 @@ pub trait Host {
     /// agent wrote (the recovery's settings are gone): the settings that a larger source made the
     /// recovery run with are the class's own again. `Failed` when the unit did not come up.
     fn restart(&self) -> impl Future<Output = Result<(), Failed>> + Send;
+    /// Has the promoted database read its configuration again, which the recovery's settings are
+    /// gone from: the checkpoints are its class's own again.
+    fn reload(&self) -> impl Future<Output = Result<(), Failed>> + Send;
     /// Stops the unit and deletes the volume and the user of a build that failed.
     fn abandon(&self) -> impl Future<Output = ()> + Send;
 }
@@ -251,6 +254,8 @@ impl Restorer<'_> {
             if capacity != class {
                 host.restart().await.map_err(|_| "start_failed")?;
                 phase(order, "restarted", &mut lap);
+            } else {
+                host.reload().await.map_err(|_| "start_failed")?;
             }
             let first = Job::base_backup(order.store, database);
             self.barman(order, order.store, first, "backup")
@@ -419,6 +424,9 @@ mod tests {
             self.started.store(true, Ordering::SeqCst);
             Err(Failed)
         }
+        async fn reload(&self) -> Result<(), Failed> {
+            Err(Failed)
+        }
         async fn abandon(&self) {
             self.abandoned.store(true, Ordering::SeqCst);
         }
@@ -458,6 +466,9 @@ mod tests {
         }
         async fn restart(&self) -> Result<(), Failed> {
             self.restarted.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn reload(&self) -> Result<(), Failed> {
             Ok(())
         }
         async fn abandon(&self) {

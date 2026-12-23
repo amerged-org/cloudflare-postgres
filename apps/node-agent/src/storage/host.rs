@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The kernel side of a volume: mounting it with the new mount API, unmounting, `statvfs`, and
-//! the mount table and ext4's error counter.
-use super::FsUsage;
+//! The kernel side of a volume: mounting it with the new mount API, unmounting, the
+//! mount table and ext4's error counter.
 use std::{
     ffi::CString,
     fs, io,
@@ -213,25 +212,6 @@ pub fn reset_links(dir: &Path) -> io::Result<()> {
         _ => {}
     }
     ensure_link_directory(dir)
-}
-
-pub fn fs_usage(path: &Path) -> io::Result<FsUsage> {
-    let path = path_text(path)?;
-    // SAFETY: statvfs is plain data; zero is a valid value to overwrite.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is NUL-terminated and `stat` is a statvfs the kernel fills in.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Block counts are in units of the fragment size.
-    Ok(FsUsage::from_blocks(
-        stat.f_frsize as u64,
-        stat.f_blocks as u64,
-        stat.f_bfree as u64,
-        stat.f_bavail as u64,
-        stat.f_files as u64,
-        stat.f_ffree as u64,
-    ))
 }
 
 /// The fields of ext4's superblock that the agent reads (`struct ext4_super_block`).
