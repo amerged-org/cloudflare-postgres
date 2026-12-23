@@ -7,11 +7,14 @@
 //! to an archive request only when the object is durably in R2 and the segment is in the fsynced
 //! upload log. Anything else is `failed`, and PostgreSQL retries. The agent never deletes in R2.
 use super::{
-    job::{Busy, Database, Exit, Job, Jobs, Outcome, Store, WAL_PREFETCH},
+    job::{Busy, Database, Exit, Job, Jobs, Outcome, Store, wal_prefetch},
     protocol::{AGENT_BOUND, MAX_LINE_BYTES, Reply, Request, is_segment},
     upload_log::UploadLog,
 };
-use crate::credentials::{Credential, Credentials};
+use crate::{
+    credentials::{Credential, Credentials},
+    storage::FsUsage,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -501,7 +504,9 @@ impl Server {
         // A segment of the wrong size came out of the spool, where a prefetch that failed left it
         // (see `Recovery::segment_bytes`): it is fetched once more, without prefetch, and barman
         // replaces what it delivered.
-        for prefetch in [WAL_PREFETCH, 0] {
+        let available = FsUsage::of(&registration.database.data_directory())
+            .map_or(0, |usage| usage.available_bytes);
+        for prefetch in [wal_prefetch(available, recovery.segment_bytes), 0] {
             let job = Job::wal_fetch(
                 &recovery.source,
                 &recovery.spool,

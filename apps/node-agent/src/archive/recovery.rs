@@ -22,6 +22,12 @@ pub const SIGNAL_FILE: &str = "recovery.signal";
 /// The recovery settings: fetch through the archive socket, follow the latest timeline, run with
 /// `capacity`, and for a point in time (`target_time`, a contract timestamp) stop there and
 /// promote. Without a target the recovery ends where the archive does, and PostgreSQL promotes.
+///
+/// Replayed WAL stays in `pg_wal` until a restartpoint has passed it. On the class's own
+/// checkpoint settings that is more than the source kept: on 2026-12-23 a source with 293 MB in
+/// the 500 MB class filled its restore's volume. The recovery asks for a restartpoint after two
+/// segments and writes it without a pause, so that it fits where its source did.
+///
 /// `None` for a time that is not a contract timestamp. PostgreSQL 18 refuses `Z` here, which it
 /// reads as a time zone abbreviation, so the time is written with a numeric offset.
 ///
@@ -43,6 +49,7 @@ pub fn settings(
     }
     let mut settings = format!(
         "restore_command = '{fetch_command} %f %p'\nrecovery_target_timeline = 'latest'\n\
+         max_wal_size = 32MB\ncheckpoint_completion_target = 0\n\
          max_connections = {}\nmax_worker_processes = {}\nmax_wal_senders = {}\n\
          max_prepared_transactions = {}\nmax_locks_per_transaction = {}\n",
         capacity.max_connections,
@@ -150,7 +157,7 @@ mod tests {
             max_prepared_transactions: 4,
             max_locks_per_transaction: 128,
         };
-        let head = "restore_command = '/usr/libexec/pgcf/pgcf-wal-fetch %f %p'\nrecovery_target_timeline = 'latest'\nmax_connections = 200\nmax_worker_processes = 8\nmax_wal_senders = 10\nmax_prepared_transactions = 4\nmax_locks_per_transaction = 128\n";
+        let head = "restore_command = '/usr/libexec/pgcf/pgcf-wal-fetch %f %p'\nrecovery_target_timeline = 'latest'\nmax_wal_size = 32MB\ncheckpoint_completion_target = 0\nmax_connections = 200\nmax_worker_processes = 8\nmax_wal_senders = 10\nmax_prepared_transactions = 4\nmax_locks_per_transaction = 128\n";
         assert_eq!(settings(WAL_FETCH_COMMAND, None, &capacity).unwrap(), head);
         assert_eq!(
             settings(

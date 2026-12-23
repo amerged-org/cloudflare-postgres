@@ -335,6 +335,10 @@ impl Host for ClusterHost<'_> {
         self.pg.stop();
         self.pg.start().map_err(|_| Failed)
     }
+    async fn reload(&self) -> Result<(), Failed> {
+        self.pg.sql("SELECT pg_reload_conf()");
+        Ok(())
+    }
     async fn abandon(&self) {
         self.pg.stop();
         self.abandoned.store(true, Ordering::SeqCst);
@@ -591,7 +595,7 @@ async fn a_restore_of_a_real_cluster_recovers_to_a_point_in_time_or_to_the_end_a
     // To the end of the archive, as a move target that must reach the source's last segment: all
     // of batch B, and the archive's end is told to PostgreSQL only after that segment.
     let moved = new_database(&node, &bin, "r2");
-    let (result, abandoned, _) = restore(
+    let (result, abandoned, restarts) = restore(
         &node,
         &moved,
         DEFAULTS,
@@ -605,6 +609,12 @@ async fn a_restore_of_a_real_cluster_recovers_to_a_point_in_time_or_to_the_end_a
     assert!(!abandoned);
     assert_eq!(moved.sql("SELECT count(*) FROM t"), "2000");
     assert_eq!(backup.timeline, timeline + 1);
+    // Without a restart, it no longer runs on the checkpoints of its recovery.
+    assert_eq!(restarts, 0);
+    wait_until("the class's own checkpoints", || {
+        moved.sql("SHOW max_wal_size") == "1GB"
+            && moved.sql("SHOW checkpoint_completion_target") == "0.9"
+    });
     moved.stop();
 
     // A move target whose archive lacks a segment of the source's record is not promoted: the

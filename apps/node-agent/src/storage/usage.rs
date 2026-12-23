@@ -2,6 +2,7 @@
 //! How full a database's volume is (plan 4.3, "A full single volume"): the alert levels.
 use super::VolumeId;
 use serde_json::{Value, json};
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Path};
 
 /// A volume at this share of its space or inodes raises a warning.
 pub const WARNING_PERCENT: u64 = 80;
@@ -27,6 +28,26 @@ pub struct FsUsage {
 }
 
 impl FsUsage {
+    /// Of the filesystem that `path` is on.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: statvfs is plain data; zero is a valid value to overwrite.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is NUL-terminated and `stat` is a statvfs the kernel fills in.
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Block counts are in units of the fragment size.
+        Ok(Self::from_blocks(
+            stat.f_frsize as u64,
+            stat.f_blocks as u64,
+            stat.f_bfree as u64,
+            stat.f_bavail as u64,
+            stat.f_files as u64,
+            stat.f_ffree as u64,
+        ))
+    }
     /// From the numbers of `statvfs`: block size, blocks, free blocks, blocks free for users, and
     /// inodes and free inodes.
     pub fn from_blocks(

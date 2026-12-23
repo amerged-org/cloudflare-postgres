@@ -14,7 +14,7 @@ use super::{
     lvm::{self, GroupStep, LogicalVolume, PoolStep},
     mountinfo::{self, Mount},
     pool::{self, parse_pool, parse_thin_mapped},
-    usage::{Inventory, MountInfo, Removal, VolumeInfo},
+    usage::{FsUsage, Inventory, MountInfo, Removal, VolumeInfo},
 };
 use std::{
     fs,
@@ -521,7 +521,7 @@ impl<R: CommandRunner> Storage<R> {
                 .ok_or(Error::Unexpected("a volume that is not active"))?;
             let mount = match self.mount_of(&id, &mounts) {
                 Some(mount) => Some(MountInfo {
-                    usage: host::fs_usage(&mount.mount_point)?,
+                    usage: FsUsage::of(&mount.mount_point)?,
                 }),
                 None => None,
             };

@@ -81,6 +81,18 @@ pub const BASE_BACKUP_MEMORY_MIB: u64 = 256;
 pub const BACKUP_WORKERS: u32 = 2;
 /// WAL files `barman-cloud-wal-restore` fetches ahead into the operation's spool (`-p`, plan 7.8).
 pub const WAL_PREFETCH: u32 = 4;
+/// The free segments of a volume below which nothing is fetched ahead. The spool is on the volume
+/// of the database that recovers: near its end the space is for the data and the WAL that replay
+/// still holds.
+const WAL_PREFETCH_ROOM: u64 = 12;
+/// The `-p` of a fetch into a volume with `available_bytes`.
+pub fn wal_prefetch(available_bytes: u64, segment_bytes: u64) -> u32 {
+    if available_bytes >= WAL_PREFETCH_ROOM * segment_bytes {
+        WAL_PREFETCH
+    } else {
+        0
+    }
+}
 /// A base backup, restore or listing may run this long. The lab moved 557 MB in 65 s (about
 /// 8.5 MB/s); this bound is that rate over 180 GB. Stage 5 measures a large database.
 pub const BIG_JOB_BOUND: Duration = Duration::from_secs(6 * 3600);
@@ -972,6 +984,13 @@ mod tests {
         let limits = Limits::from_policy(&page["value"]["policy"]["backup"]).unwrap();
         assert_eq!(limits, Limits::default());
         assert_eq!(busiest_mib(&limits), 512);
+    }
+
+    #[test]
+    fn a_fetch_takes_files_ahead_only_while_the_volume_has_room() {
+        let segment = 16 * 1024 * 1024;
+        assert_eq!(wal_prefetch(12 * segment, segment), WAL_PREFETCH);
+        assert_eq!(wal_prefetch(12 * segment - 1, segment), 0);
     }
 
     #[test]

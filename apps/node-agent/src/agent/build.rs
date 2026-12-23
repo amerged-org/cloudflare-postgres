@@ -1492,6 +1492,16 @@ impl<M: Machine> Host for Rebuild<M> {
         self.start_unit().await
     }
 
+    async fn reload(&self) -> Result<(), Failed> {
+        let socket = self.core.layout().socket_directory(&self.entry.id);
+        postgres::agent(&socket)
+            .await
+            .map_err(|_| Failed)?
+            .batch("SELECT pg_catalog.pg_reload_conf()")
+            .await
+            .map_err(|_| Failed)
+    }
+
     async fn promoted(&self) -> Result<Restored, Failed> {
         let core = &self.core;
         let socket = core.layout().socket_directory(&self.entry.id);
