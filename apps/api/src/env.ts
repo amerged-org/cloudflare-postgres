@@ -75,6 +75,9 @@ export type Env = Cloudflare.Env & {
   INFRASTRUCTURE_ALERT_WEBHOOK?: Fetcher;
   INFRASTRUCTURE_ALERT_WEBHOOK_URL?: string;
   INFRASTRUCTURE_ALERT_WEBHOOK_TOKEN?: string;
+  /** An additional private alert destination with its own token; both are needed to enable it. */
+  INFRASTRUCTURE_INCIDENT_SINK?: Fetcher;
+  INFRASTRUCTURE_INCIDENT_TOKEN?: string;
   /**
    * The Contabo firewall every node sits behind: active, no inbound rule that accepts, created
    * once by the operator (docs/operations/operator-installation.md). AddNode assigns an instance
