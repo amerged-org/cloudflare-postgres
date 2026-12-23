@@ -4,6 +4,7 @@
 //   node infra/node-image/node-image.ts fetch   [--work DIR]
 //   node infra/node-image/node-image.ts build   --binaries DIR [--work DIR] [--release NAME]
 //   node infra/node-image/node-image.ts advisories [--work DIR]
+//   node infra/node-image/node-image.ts refresh [--work DIR]
 // The work directory defaults to .local/node-image; with Docker in a VM it must be a path the VM
 // shares (Colima and Docker Desktop share the home directory).
 import { spawnSync } from "node:child_process";
@@ -18,6 +19,7 @@ import { download, sha256File } from "./download.ts";
 import {
   aptListName,
   behindLock,
+  compareDebianVersions,
   compareInstalled,
   debFileName,
   debianRepositories,
@@ -26,14 +28,18 @@ import {
   lockPackages,
   parsePackagesIndex,
   pinnedPackages,
+  raisePins,
+  releasedExtra,
   snapshotEpoch,
   validateLock,
   type LockedPackage,
   type PackageLock,
+  type UpstreamRelease,
 } from "./lock.ts";
 
 const here = resolve(import.meta.dirname);
 const lockPath = join(here, "packages.lock.json");
+const confPath = join(here, "mkosi.conf");
 const releasePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function option(name: string, fallback?: string): string | undefined {
@@ -154,37 +160,95 @@ async function resolveLock(work: string): Promise<void> {
   console.log(`locked ${packages.length} packages at snapshot ${lock.debian.snapshot}`);
 }
 
-// The locked packages that today's trixie-security, trixie-updates and PGDG indexes list at a newer
-// version, one "name locked available suite" line each; a package pinned in mkosi.conf counts only
-// within its major series. The run fails if there is any.
-async function checkAdvisories(work: string): Promise<void> {
-  const lock = await readLock();
+async function getJson(url: string, headers: Record<string, string> = {}): Promise<unknown> {
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(60_000) });
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  return response.json();
+}
+
+// An `extra` package at its project's latest GitHub release. GITHUB_TOKEN only raises the rate limit.
+async function latestExtra(entry: LockedPackage): Promise<LockedPackage> {
+  const project = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/releases\/download\//.exec(entry.url)?.[1];
+  if (!project) throw new Error(`${entry.name} does not come from a GitHub release`);
+  const token = process.env.GITHUB_TOKEN;
+  const release = await getJson(
+    `https://api.github.com/repos/${project}/releases/latest`,
+    token ? { authorization: `Bearer ${token}` } : {},
+  );
+  const latest = releasedExtra(entry, release as UpstreamRelease);
+  return compareDebianVersions(latest.version, entry.version) > 0 ? latest : entry;
+}
+
+interface Newer {
+  name: string;
+  version: string;
+  source: string;
+}
+
+// The locked packages that today's trixie-security, trixie-updates and PGDG indexes, or their
+// project's GitHub releases, have at a newer version; a package pinned in mkosi.conf counts in an
+// index only within its major series.
+async function newerPackages(work: string, lock: PackageLock): Promise<{ newer: Newer[]; extra: LockedPackage[] }> {
   const out = join(work, "advisories");
   await rm(out, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   runBuilder(await buildBuilder(lock, work), lock, "advisories", { out }, "advisories");
 
-  const locked = new Map([...lock.extra, ...lock.packages].map((entry) => [entry.name, entry.version]));
-  const pinned = pinnedPackages(await readFile(join(here, "mkosi.conf"), "utf8"));
-  const behind: string[] = [];
+  const pinned = pinnedPackages(await readFile(confPath, "utf8"));
+  const newer: Newer[] = [];
   for (const repository of liveRepositories()) {
     const name = aptListName(repository);
     if (!existsSync(join(out, "lists", name))) throw new Error(`missing signed index ${name}`);
     const records = parsePackagesIndex(await readFile(join(out, "lists", name), "utf8"));
     for (const record of behindLock(lock, records, pinned)) {
-      behind.push(`${record.name} ${locked.get(record.name)} ${record.version} ${repository.suite}`);
+      newer.push({ name: record.name, version: record.version, source: repository.suite });
     }
   }
-  if (behind.length > 0) {
-    console.log(behind.join("\n"));
-    console.error(
-      `${behind.length} locked packages have a newer version: for a Debian package resolve a newer snapshot, ` +
-        "for a package pinned in mkosi.conf raise its pin and then resolve",
-    );
-    process.exitCode = 1;
-  } else {
-    console.log("the lock is current");
+  const extra = await Promise.all(lock.extra.map(latestExtra));
+  for (const [index, entry] of extra.entries()) {
+    if (entry !== lock.extra[index]) newer.push({ name: entry.name, version: entry.version, source: "github" });
   }
+
+  const locked = new Map([...lock.extra, ...lock.packages].map((entry) => [entry.name, entry.version]));
+  for (const { name, version, source } of newer) console.log(`${name} ${locked.get(name)} ${version} ${source}`);
+  if (newer.length === 0) console.log("the lock is current");
+  return { newer, extra };
+}
+
+// One "name locked available source" line for each newer package; the run fails if there is any.
+async function checkAdvisories(work: string): Promise<void> {
+  const { newer } = await newerPackages(work, await readLock());
+  if (newer.length === 0) return;
+  console.error(`${newer.length} locked packages have a newer version: run refresh`);
+  process.exitCode = 1;
+}
+
+// The newest state that snapshot.debian.org holds of either archive; it answers a time between two
+// states of an archive with the earlier one.
+async function newestSnapshot(): Promise<string> {
+  const after = `${new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10).replaceAll("-", "")}T000000Z`;
+  const states = await Promise.all(
+    ["debian", "debian-security"].map(async (archive) => {
+      const url = `https://snapshot.debian.org/mr/timestamp/?archive=${archive}&after=${after}`;
+      const { result } = (await getJson(url)) as { result: Record<string, string[]> };
+      return result[archive] ?? [];
+    }),
+  );
+  const newest = states.flat().sort().at(-1);
+  if (!newest) throw new Error(`snapshot.debian.org lists no state after ${after}`);
+  return newest;
+}
+
+// Brings mkosi.conf and the lock up to today's archives if a locked package has a newer version, and
+// changes nothing otherwise.
+async function refreshLock(work: string): Promise<void> {
+  const lock = await readLock();
+  const { newer, extra } = await newerPackages(work, lock);
+  if (newer.length === 0) return;
+  await writeFile(confPath, raisePins(await readFile(confPath, "utf8"), newer));
+  const next: PackageLock = { ...lock, debian: { snapshot: await newestSnapshot() }, extra };
+  await writeFile(lockPath, `${JSON.stringify(next, null, 2)}\n`);
+  await resolveLock(work);
 }
 
 async function fetchLocked(work: string): Promise<PackageLock> {
@@ -251,6 +315,9 @@ switch (command) {
   case "advisories":
     await checkAdvisories(work);
     break;
+  case "refresh":
+    await refreshLock(work);
+    break;
   case "build": {
     const binaries = option("binaries");
     if (!binaries) throw new Error("--binaries DIR is required: the image bakes in the four binaries a release pins");
@@ -258,6 +325,6 @@ switch (command) {
     break;
   }
   default:
-    console.error("usage: node-image.ts resolve|fetch|advisories [--work DIR] | build --binaries DIR [--work DIR] [--release NAME]");
+    console.error("usage: node-image.ts resolve|fetch|advisories|refresh [--work DIR] | build --binaries DIR [--work DIR] [--release NAME]");
     process.exit(2);
 }

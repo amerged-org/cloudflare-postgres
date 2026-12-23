@@ -186,11 +186,41 @@ function majorSeries(version: string): string {
   return `${epoch}:${/^[0-9]*/.exec(upstream)![0]}`;
 }
 
-// The package names that mkosi.conf pins to an exact version, such as "        libpq5=18.6-1.pgdg13+2".
-export function pinnedPackages(conf: string): Set<string> {
-  const names = new Set<string>();
-  for (const match of conf.matchAll(/^[ \t]+([a-z0-9][a-z0-9+.-]+)=\S+[ \t]*$/gm)) names.add(match[1]!);
-  return names;
+const pinPattern = /^([ \t]+)([a-z0-9][a-z0-9+.-]+)=(\S+)[ \t]*$/gm;
+
+// The packages that mkosi.conf pins to an exact version, such as "        libpq5=18.6-1.pgdg13+2".
+export function pinnedPackages(conf: string): Map<string, string> {
+  return new Map([...conf.matchAll(pinPattern)].map((match) => [match[2]!, match[3]!]));
+}
+
+// mkosi.conf with every pin that `newer` lists at a higher version raised to the highest release.
+export function raisePins(conf: string, newer: { name: string; version: string }[]): string {
+  return conf.replace(pinPattern, (_line, indent: string, name: string, pinned: string) => {
+    let highest = pinned;
+    for (const { name: other, version } of newer) {
+      if (other !== name || prereleasePattern.test(version)) continue;
+      if (compareDebianVersions(version, highest) > 0) highest = version;
+    }
+    return `${indent}${name}=${highest}`;
+  });
+}
+
+// What GitHub's API says of a release.
+export interface UpstreamRelease {
+  tag_name: string;
+  assets: { name: string; size: number; digest: string | null; browser_download_url: string }[];
+}
+
+// A package from an upstream release instead of an archive, at the version of `release`: the asset
+// with the same file name, by the digest GitHub computed when it was uploaded.
+export function releasedExtra(entry: LockedPackage, release: UpstreamRelease): LockedPackage {
+  const version = release.tag_name.replace(/^v/, "");
+  const file = entry.url.split("/").pop()!.replace(entry.version, version);
+  const asset = release.assets.find((candidate) => candidate.name === file);
+  if (!asset?.digest?.startsWith("sha256:")) {
+    throw new Error(`release ${release.tag_name} of ${entry.name} has no ${file} with a sha256 digest`);
+  }
+  return { ...entry, version, url: asset.browser_download_url, sha256: asset.digest.slice(7), size: asset.size };
 }
 
 // The records of an index that carry a locked package's name at a newer version. A pinned package
@@ -199,7 +229,7 @@ export function pinnedPackages(conf: string): Set<string> {
 export function behindLock(
   lock: PackageLock,
   records: IndexRecord[],
-  pinned: ReadonlySet<string> = new Set(),
+  pinned: ReadonlyMap<string, string> = new Map(),
 ): IndexRecord[] {
   const locked = new Map([...lock.extra, ...lock.packages].map((entry) => [entry.name, entry.version]));
   return records.filter((record) => {
