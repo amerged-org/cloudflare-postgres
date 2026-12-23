@@ -41,7 +41,7 @@ From the repository root, with Docker:
 node infra/node-image/node-image.ts resolve   # only when changing the snapshot or the package set
 node infra/node-image/node-image.ts advisories # does the lock lag Debian security, updates or PGDG?
 node infra/node-image/node-image.ts build --binaries DIR --release NAME
-node infra/node-image/boot-test.ts --image .local/node-image/out/pgcf-node.raw --accel kvm
+node infra/node-image/boot-test.ts --image .local/node-image/out/pgcf-node.raw --packages .local/node-image/debs --accel kvm
 ```
 
 - **resolve** builds once from the snapshot and the PGDG archive with network access, maps every
