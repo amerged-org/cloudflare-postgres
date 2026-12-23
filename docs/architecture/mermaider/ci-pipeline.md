@@ -10,6 +10,8 @@ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && 
 github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || !(inputs.external_probe || inputs.advisories))
 - **workflow-condition-detail**: Job external_probe has a compacted condition label; exact condition from .github/workflows/ci.yml:441:
 github.event_name == 'workflow_dispatch' && inputs.external_probe && github.ref == 'refs/heads/main' && github.event.repository.private == false
+- **workflow-condition-detail**: Job propose-refresh has a compacted condition label; exact condition from .github/workflows/ci.yml:757:
+needs.refresh.outputs.changed == 'true' && github.ref == 'refs/heads/main' && !github.event.repository.fork
 - **workflow-condition-detail**: Job refresh has a compacted condition label; exact condition from .github/workflows/ci.yml:706:
 github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.advisories)
 
@@ -21,7 +23,7 @@ flowchart LR
     n_56b02e831561["changes<br/>if: github.event_name != 'schedule'<br/>#38;#38; (github.event_name !=<br/>'workflow_dispatch' ||<br/>!(inputs.extern…"]
     n_961dc845a911["sign-release<br/>if: github.event_name == 'push' #38;#38;<br/>github.ref == 'refs/heads/main' #38;#38;<br/>!github.event.repository.fork"]
     n_ec9d67edffea["kernel<br/>if: needs.changes.outputs.native ==<br/>'true'"]
-    n_9d1f86f76c21["propose-refresh<br/>if: needs.refresh.outputs.changed ==<br/>'true' #38;#38;<br/>!github.event.repository.fork"]
+    n_9d1f86f76c21["propose-refresh<br/>if: needs.refresh.outputs.changed ==<br/>'true' #38;#38; github.ref ==<br/>'refs/heads/main' #38;#38;<br/>!github.event.rep…"]
     n_d92200072b60["external_probe<br/>if: github.event_name ==<br/>'workflow_dispatch' #38;#38;<br/>inputs.external_probe #38;#38; github.ref<br/>== 'refs/heads/…"]
     n_58381b3e9536["check<br/>if: $#123;#123; !cancelled() #38;#38;<br/>needs.changes.result != 'skipped' #125;#125;"]
     n_5672bab297a7["static"]
@@ -63,6 +65,6 @@ flowchart LR
 - [.github/workflows/ci.yml:599](../../../.github/workflows/ci.yml#L599)
 - [.github/workflows/ci.yml:660](../../../.github/workflows/ci.yml#L660)
 - [.github/workflows/ci.yml:706](../../../.github/workflows/ci.yml#L706)
-- [.github/workflows/ci.yml:753](../../../.github/workflows/ci.yml#L753)
+- [.github/workflows/ci.yml:756](../../../.github/workflows/ci.yml#L756)
 
 Freshness checks confirm the recorded source evidence and generated output. They do not establish live deployment or prove every semantic interpretation.

@@ -194,11 +194,14 @@ export function pinnedPackages(conf: string): Map<string, string> {
 }
 
 // mkosi.conf with every pin that `newer` lists at a higher version raised to the highest release.
+// libpq5 follows the server it is built with: the live PGDG index lists it only for the newest
+// PostgreSQL major.
 export function raisePins(conf: string, newer: { name: string; version: string }[]): string {
   return conf.replace(pinPattern, (_line, indent: string, name: string, pinned: string) => {
+    const listed = name === "libpq5" ? "postgresql-18" : name;
     let highest = pinned;
     for (const { name: other, version } of newer) {
-      if (other !== name || prereleasePattern.test(version)) continue;
+      if (other !== listed || prereleasePattern.test(version)) continue;
       if (compareDebianVersions(version, highest) > 0) highest = version;
     }
     return `${indent}${name}=${highest}`;

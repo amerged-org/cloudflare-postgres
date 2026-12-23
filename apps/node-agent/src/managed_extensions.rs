@@ -29,17 +29,16 @@ impl ManagedExtension {
         Some(extensions)
     }
 
-    fn installation(self) -> (&'static str, &'static str, &'static str) {
+    /// The name, and the statement that installs the version of the node's packages.
+    fn installation(self) -> (&'static str, &'static str) {
         match self {
             Self::Postgis => (
                 "postgis",
-                "3.7.0",
-                "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA pgcf_extensions VERSION '3.7.0'",
+                "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA pgcf_extensions",
             ),
             Self::PgJsonschema => (
                 "pg_jsonschema",
-                "0.3.4",
-                "CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA pgcf_extensions VERSION '0.3.4'",
+                "CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA pgcf_extensions",
             ),
         }
     }
@@ -54,12 +53,12 @@ SELECT n.nspowner = 'postgres'::regrole
 FROM pg_catalog.pg_namespace n WHERE n.nspname = 'pgcf_extensions'";
 
 const EXTENSION_CHECK: &str = "
-SELECT e.extversion = $2 AND n.nspname = 'pgcf_extensions' AND e.extowner = 'postgres'::regrole
+SELECT n.nspname = 'pgcf_extensions' AND e.extowner = 'postgres'::regrole
 FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
 WHERE e.extname = $1";
 
 /// Use the agent's peer-authenticated session on the tenant database before first backup and Ready.
-/// A retry accepts only an installation with the expected catalog version, owner and schema.
+/// A retry accepts only an installation with the expected owner and schema.
 pub(crate) async fn install(
     session: &Session,
     extensions: &[ManagedExtension],
@@ -92,9 +91,9 @@ async fn install_within(session: &Session, extensions: &[ManagedExtension]) -> R
         .batch("GRANT USAGE ON SCHEMA pgcf_extensions TO PUBLIC")
         .await?;
     for extension in extensions {
-        let (name, version, statement) = extension.installation();
+        let (name, statement) = extension.installation();
         session.batch_long(statement).await?;
-        let catalog = session.query(EXTENSION_CHECK, &[&name, &version]).await?;
+        let catalog = session.query(EXTENSION_CHECK, &[&name]).await?;
         if !catalog.first().is_some_and(|row| row.get::<_, bool>(0)) {
             return Err(
                 "managed extension catalog does not match the requested installation".into(),

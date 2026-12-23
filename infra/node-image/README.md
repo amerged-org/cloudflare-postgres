@@ -100,8 +100,8 @@ is open: the same job also runs `pnpm audit --prod` and `cargo audit` (cargo-aud
 `nativeRuntime.cargoAuditVersion` in `infra/platform/versions.lock.json`), each whatever the others
 report, and a red audit is a notice, not a release gate. Read the step that is red.
 
-The job `refresh` runs `refresh` at the same time. When it changed the lock, `propose-refresh` replaces the
-branch `automation/node-image-refresh`, starts this workflow on it, which builds the image, boots it and
+The job `refresh` runs `refresh` at the same time. When it changed the lock on `main`, `propose-refresh`
+replaces the branch `automation/node-image-refresh`, starts this workflow on it, which builds the image, boots it and
 updates it in place, and opens one issue that the merge closes. Nothing reaches a node by itself: merge the
 branch when its run is green, register and assign the release, and give each node its
 [maintenance cycle](../../docs/operations/recovery.md#node-maintenance-cycle).

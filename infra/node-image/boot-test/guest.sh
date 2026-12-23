@@ -514,8 +514,8 @@ END $$;
 RESET ROLE;
 CREATE SCHEMA pgcf_extensions AUTHORIZATION postgres;
 GRANT USAGE ON SCHEMA pgcf_extensions TO PUBLIC;
-CREATE EXTENSION postgis WITH SCHEMA pgcf_extensions VERSION '3.7.0';
-CREATE EXTENSION pg_jsonschema WITH SCHEMA pgcf_extensions VERSION '0.3.4';
+CREATE EXTENSION postgis WITH SCHEMA pgcf_extensions;
+CREATE EXTENSION pg_jsonschema WITH SCHEMA pgcf_extensions;
 SET LOCAL search_path TO pg_catalog, pgcf_extensions;
 CREATE TEMP TABLE sample_store (
   id integer PRIMARY KEY,

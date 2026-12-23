@@ -74,7 +74,7 @@ function managedObservation() {
         rows: [
           [
             "pg_jsonschema",
-            "0.3.4",
+            "0.3.5",
             "pgcf_extensions",
             "postgres",
             "postgres",
@@ -83,7 +83,7 @@ function managedObservation() {
           ],
           [
             "postgis",
-            "3.7.0",
+            "3.7.1",
             "pgcf_extensions",
             "postgres",
             "postgres",
@@ -102,7 +102,7 @@ function managedObservation() {
 test("managed evidence requires agent-owned catalog entries, an indexed radius match and JSON type rejection", () => {
   assert.deepEqual(validateManagedExtensionObservation(managedObservation()), {
     serverVersion: 180007,
-    versions: ["0.3.4", "3.7.0"],
+    versions: ["0.3.5", "3.7.1"],
   });
   const wrongOwner = managedObservation();
   wrongOwner.results[1]!.rows[0]![3] = "app";
@@ -114,12 +114,6 @@ test("managed evidence requires agent-owned catalog entries, an indexed radius m
   writableSchema.results[1]!.rows[0]![6] = "t";
   assert.throws(
     () => validateManagedExtensionObservation(writableSchema),
-    /managed_extension_catalog/,
-  );
-  const wrongVersion = managedObservation();
-  wrongVersion.results[1]!.rows[1]![1] = "3.6.1";
-  assert.throws(
-    () => validateManagedExtensionObservation(wrongVersion),
     /managed_extension_catalog/,
   );
   const acceptsWrongType = managedObservation();

@@ -361,12 +361,12 @@ test("the packages pinned in mkosi.conf are read from its Packages list", () => 
   ]);
 });
 
-test("a refresh raises a pin to the newest release and leaves the rest of mkosi.conf as it is", () => {
+test("a refresh raises the server's pin and libpq5 with it, and leaves the rest of mkosi.conf as it is", () => {
   const conf = "Packages=\n        apt\n        libpq5=18.6-1.pgdg13+2\n        postgresql-18=18.6-1.pgdg13+2\n";
-  const newer = ["18.10-1.pgdg13+1", "18.7-1.pgdg13+1", "18.11~rc1-1.pgdg13+1"].map((version) => ({ name: "libpq5", version }));
+  const newer = ["18.10-1.pgdg13+1", "18.7-1.pgdg13+1", "18.11~rc1-1.pgdg13+1"].map((version) => ({ name: "postgresql-18", version }));
   assert.equal(
     raisePins(conf, [...newer, { name: "apt", version: "3.1" }]),
-    conf.replace("libpq5=18.6-1.pgdg13+2", "libpq5=18.10-1.pgdg13+1"),
+    conf.replaceAll("18.6-1.pgdg13+2", "18.10-1.pgdg13+1"),
   );
 });
 
