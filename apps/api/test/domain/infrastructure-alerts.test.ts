@@ -618,6 +618,108 @@ it("supports an authenticated generic service binding without resolving an exter
   });
 });
 
+it("delivers alerts and recoveries to a private incident sink independently of the primary webhook", async () => {
+  const f = await setup(),
+    at = Date.now();
+  await reachCap(f);
+  const calls: {
+    destination: string;
+    url: string;
+    method: string;
+    authorization: string | null;
+    key: string | null;
+    body: string;
+  }[] = [];
+  let failing: string | null = "sink";
+  const receive =
+    (destination: string): typeof fetch =>
+    async (input, init) => {
+      const request = new Request(input, init);
+      calls.push({
+        destination,
+        url: request.url,
+        method: request.method,
+        authorization: request.headers.get("Authorization"),
+        key: request.headers.get("Idempotency-Key"),
+        body: await request.text(),
+      });
+      return new Response(null, {
+        status: destination === failing ? 503 : 204,
+      });
+    };
+  const configuredEnv = {
+    ...configured(),
+    INFRASTRUCTURE_INCIDENT_SINK: {
+      fetch: receive("sink"),
+    } as unknown as Fetcher,
+    INFRASTRUCTURE_INCIDENT_TOKEN: "test-incident-sink-token",
+  };
+  const run = (offset: number) =>
+    runInfrastructureAlerts(
+      configuredEnv,
+      f.region,
+      at + offset,
+      receive("webhook"),
+    );
+  /** Both destinations get one identical event, each with its own URL and token. */
+  const expectBoth = (sent: typeof calls, suffix: string) => {
+    expect(sent.map((c) => c.destination).sort()).toEqual(["sink", "webhook"]);
+    const event = InfraAlert.parse(JSON.parse(sent[0]!.body));
+    const common = {
+      method: "POST",
+      key: `${event.event_id}:${event.occurred_at}${suffix}`,
+      body: sent[0]!.body,
+    };
+    expect(sent.find((c) => c.destination === "webhook")).toEqual({
+      ...common,
+      destination: "webhook",
+      url: "https://receiver.invalid/events",
+      authorization: "Bearer test-alert-receiver-token",
+    });
+    expect(sent.find((c) => c.destination === "sink")).toEqual({
+      ...common,
+      destination: "sink",
+      url: "https://incident-sink.invalid/",
+      authorization: "Bearer test-incident-sink-token",
+    });
+    return event;
+  };
+
+  // The sink rejects the alert: only the sink is retried, once the retry interval has passed.
+  await Promise.all([run(0), run(0)]);
+  expect(expectBoth(calls, "").state).not.toBe("resolved");
+  await run(59_000);
+  expect(calls).toHaveLength(2);
+  failing = null;
+  expect(await run(60_000)).toEqual({ delivered: 1, pending: 0 });
+  expect(calls).toHaveLength(3);
+  expect(calls[2]).toEqual(calls.find((c) => c.destination === "sink"));
+  await run(120_000);
+  expect(calls).toHaveLength(3);
+
+  // The webhook rejects the recovery: only the webhook is retried.
+  await configureNodeRegionPolicy(env.DB, {
+    region_id: f.region,
+    max_nodes: 3,
+  });
+  failing = "webhook";
+  await Promise.all([run(121_000), run(121_000)]);
+  const recoveries = calls.slice(3);
+  expect(expectBoth(recoveries, ":resolved").state).toBe("resolved");
+  failing = null;
+  expect(await run(181_000)).toEqual({ delivered: 1, pending: 0 });
+  expect(calls).toHaveLength(6);
+  expect(calls[5]).toEqual(recoveries.find((c) => c.destination === "webhook"));
+  await run(241_000);
+  expect(calls).toHaveLength(6);
+
+  const [status] = await infrastructureAlertStatus(env.DB, f.region);
+  for (const { deliveries } of [status!, status!.recoveries[0]!]) {
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries.every((d) => d.delivered_at !== null)).toBe(true);
+  }
+});
+
 it("cannot clear a newer cap notice with an older concurrent below-cap observation", async () => {
   const f = await setup({ cap_warning_enabled: true }),
     at = Date.now(),

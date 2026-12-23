@@ -300,6 +300,18 @@ export async function infrastructureAlertStatus(
   );
 }
 
+const bearerToken = /^[A-Za-z0-9._~-]{16,512}$/;
+
+/** The additional private incident destination: reached only through its binding, never by a public fetch. */
+function incidentSink(
+  env: Env,
+): { url: string; token: string; service: Fetcher } | null {
+  const service = env.INFRASTRUCTURE_INCIDENT_SINK,
+    token = env.INFRASTRUCTURE_INCIDENT_TOKEN;
+  if (!service || !token || !bearerToken.test(token)) return null;
+  return { url: "https://incident-sink.invalid/", token, service };
+}
+
 function callback(
   env: Env,
 ): { url: string; token: string; service?: Fetcher } | null {
@@ -322,7 +334,7 @@ function callback(
       url.search ||
       url.hash ||
       url.href.length > 2048 ||
-      !/^[A-Za-z0-9._~-]{16,512}$/.test(token)
+      !bearerToken.test(token)
     )
       return null;
     return {
@@ -522,6 +534,7 @@ export async function deliverAlertRows(
 ) {
   if (!rows.length) return { delivered: 0, pending: 0 };
   const webhook = callback(env),
+    incident = incidentSink(env),
     config = await readInfrastructureBackupConfig(env.DB);
   type Destination = {
     id: string;
@@ -546,6 +559,15 @@ export async function deliverAlertRows(
       channel: "webhook",
       recipient: null,
       legacy: true,
+    });
+  if (incident)
+    destinations.push({
+      ...incident,
+      // The binding's name is no URL, so this never equals the primary webhook's ID.
+      id: `webhook:${await hash("INFRASTRUCTURE_INCIDENT_SINK")}`,
+      channel: "webhook",
+      recipient: null,
+      legacy: false,
     });
   if (env.RESEND_API_KEY && config.notification_sender) {
     const recipients = new Map<string, string>();
