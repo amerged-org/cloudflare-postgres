@@ -614,6 +614,14 @@ The cycle installs the packages that a release pins (a newer Debian snapshot, a 
 one node and reboots it if needed (plan 9.3). Run it one node at a time, in an announced window,
 with the owner's go for a reboot. Starting a cycle requires an `admin` API key; an `admin_read` key reads its state.
 
+Assign a release whose package lock or kernel differs from what the node runs only when the cycle
+follows at once. From the assignment until the cycle is done, `GET /v1/nodes/{id}` says
+`os_converged` false, and the API refuses with 409 (`not_ready`) in that region what needs a
+qualified node: a new database, a resize or a restore with a volume that is not a whole number of
+GiB (the 500 MB class), a role with `membership_options`, a managed extension and a move to cold
+storage. Databases that exist keep working. If the cycle cannot follow, assign the previous release
+again. A release with the same lock and kernel has no such window.
+
 The current agent stages the release's verified `.deb` files under their canonical APT cache
 names in its private maintenance directory. It uses that directory as the archive cache and
 keeps `--no-download` enabled for installation.

@@ -103,8 +103,9 @@ report, and a red audit is a notice, not a release gate. Read the step that is r
 The job `refresh` runs `refresh` at the same time. When it changed the lock on `main`, `propose-refresh`
 replaces the branch `automation/node-image-refresh`, starts this workflow on it, which builds the image, boots it and
 updates it in place, and opens one issue that the merge closes. Nothing reaches a node by itself: merge the
-branch when its run is green, register and assign the release, and give each node its
-[maintenance cycle](../../docs/operations/recovery.md#node-maintenance-cycle).
+branch when its run is green, register the release, and assign it in the same window as each node's
+[maintenance cycle](../../docs/operations/recovery.md#node-maintenance-cycle): until the node has the
+packages, its region refuses new databases of the 500 MB class.
 
 ## Registering a release
 
