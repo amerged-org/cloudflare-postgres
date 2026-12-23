@@ -2234,7 +2234,8 @@ the last committed WAL that reached R2, including the region's archive queue and
 | The same, for a database on US1 | the same archived-WAL rule and backlog/outage caveat; the segments travel from US1 to the EU-jurisdiction bucket | October 26 healthy native observation: 54.674-s acknowledged-attempt-start-to-operator-positive upper bound; this does not isolate per-call upload time |
 | A bulk load that writes WAL faster than the node archives | the lag grows beyond the healthy timeout-plus-upload expectation, and the database stays awake until its WAL is archived | measured 2026-10-20: a node archives about one 16 MiB segment a second ([4.4](#44-capacity-caps)) |
 
-- A segment becomes eligible for archival when it fills or after `archive_timeout_seconds`.
+- A segment becomes eligible for archival when it fills or after `archive_timeout_seconds`; the first one
+  after a wake can take up to 300 seconds.
   Queueing, failed uploads or an R2 outage can delay completion beyond timeout plus upload time.
   Recoverability follows completed archived WAL, not the configured timeout alone.
 - A reboot with an intact volume loses no committed transaction. A clean idle or manual sleep
