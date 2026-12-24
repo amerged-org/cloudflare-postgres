@@ -801,8 +801,8 @@ before inside the namespace; the database units and the backup jobs mount their 
 
 ### cloudflared
 
-`cloudflared tunnel --no-autoupdate --protocol quic --metrics 127.0.0.1:20241 run --token-file
-%d/tunnel-token`, with the token from `LoadCredentialEncrypted=` (`--token-file` exists since
+`cloudflared tunnel --no-autoupdate --protocol quic --post-quantum --metrics 127.0.0.1:20241 run
+--token-file %d/tunnel-token`, with the token from `LoadCredentialEncrypted=` (`--token-file` exists since
 2025.4.0). Ingress goes to the gateway and, once the shell hostname is on, to `ssh://localhost:22`,
 both behind Cloudflare Access (`scripts/operations/setup-access.ts`, the operator installation
 runbook). The shell hostname, `pgcf-shell-<id>.<domain>`, is off until its Access application
@@ -810,7 +810,13 @@ exists: the API makes it only while its Worker variable `NODE_SHELL_HOSTNAME` is
 A change of that variable reaches a running node as a new credentials revision, so the node reads
 its credentials again within one pull and cloudflared keeps running: the Tunnel's ingress is
 remote configuration, and the agent restarts the gateway and cloudflared only when the Tunnel
-token or the route keyring changed.
+token or the route keyring changed. A maintenance cycle that installs another version of cloudflared
+and does not reboot restarts it too, since a running process keeps the binary it started with.
+
+From 2026.12.2 on, `--post-quantum` makes cloudflared read its edge names and root certificates from
+`https://api.cftunnel.com` at every start, and it does not connect until that answers. Before a
+release with a new version, start that version under this unit's sandbox: the boot test has no token
+and does not start the unit.
 
 ## What the image expects from the agent
 

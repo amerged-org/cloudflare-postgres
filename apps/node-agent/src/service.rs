@@ -1611,6 +1611,18 @@ impl<M: Machine> Service<M> {
                 self.machine.reboot().await.map_err(|_| "reboot_failed")?;
                 return Ok(true);
             }
+            // A process keeps the binary it started with: without a boot the Tunnel takes its new
+            // one here, while the databases sleep. A Tunnel that does not come up leaves no way in.
+            if plan
+                .files
+                .iter()
+                .any(|package| package.name == "cloudflared")
+            {
+                self.machine
+                    .restart_service("pgcf-cloudflared.service")
+                    .await
+                    .map_err(|_| "check_failed")?;
+            }
             // Apt may have replaced or removed packages: the purge follows what is installed now.
             installed = self
                 .machine
@@ -5076,8 +5088,11 @@ mod tests {
             ),
             "{calls:?}"
         );
+        // The Tunnel's process keeps the binary it started with, so its unit restarts with the new
+        // one before the node is checked.
         assert!(
-            at("install").unwrap() < at("health_check").unwrap(),
+            at("install").unwrap() < at("restart pgcf-cloudflared.service").unwrap()
+                && at("restart pgcf-cloudflared.service").unwrap() < at("health_check").unwrap(),
             "{calls:?}"
         );
         assert!(at("reboot").is_none(), "{calls:?}");

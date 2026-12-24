@@ -643,6 +643,8 @@ keeps `--no-download` enabled for installation.
    lock and reboots if the kernel or core libraries changed (the release's host files are not
    part of the cycle: they are written when the release is assigned, users and directories
    included, [changing a unit without a new image](operator-installation.md#changing-a-unit-or-a-configuration-file-no-new-image)).
+   Without a reboot it restarts cloudflared if that package changed; a Tunnel that does not come up
+   again fails the cycle with `check_failed`.
    It purges the installed packages the
    lock no longer names (never a kernel image, an essential or protected package) when nothing
    needs a reboot, or, after a reboot, in the cycle it runs for the open order once it is up; then
