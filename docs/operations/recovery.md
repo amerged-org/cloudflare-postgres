@@ -381,20 +381,26 @@ wait for the other node, except those of a session that sets `synchronous_commit
 ### Automatic switchovers
 
 Off for every replica. `PUT /v1/databases/{id}/replica/automation` with
-`{"maintenance":true,"pressure":false}` sets both consents of the running replica; they end with it.
+`{"expected_operation":"<operation>","expected_revision":<revision>,"maintenance":true,"pressure":false}`
+sets both consents of the running replica; they end with it. Both expected values are those of `GET …/replica`
+(`operation`, `automation.revision`): a request that arrives after another decision, a halt or another replica
+is refused with 409.
 Cloudflare then starts the switchover you could start, which loses no acknowledged write, and never a
-failover. `GET …/replica` shows the consents, what the automation waits for and why it halted.
+failover. `GET …/replica` shows the consents and why the automation halted.
 
 - **`maintenance`: a handover window.** `POST /v1/nodes/{id}/handover` with
-  `{"expected_node_uid":"<uid>","not_before":"<time>","not_after":"<time>"}` hands over the databases that
-  the node leads and that consented, one at a time. The window lasts 20 minutes to 24 hours. `GET` shows
-  each database and what it waits for; `DELETE` cancels, and a switchover that already runs ends by itself.
+  `{"expected_node_uid":"<uid>","previous_handover":null,"not_before":"<time>","not_after":"<time>"}` hands over the databases that
+  the node leads and that consented, one at a time. The window lasts 20 minutes to 24 hours.
+  `previous_handover` is the `operation` that `GET` shows, null when the node never had a handover: a request
+  that is repeated answers with the handover it scheduled, and opens no second one, also after that was
+  cancelled. `GET` shows each database and what it waits for. `DELETE /v1/nodes/{id}/handover/{operation}`
+  cancels that one, and a switchover that already runs ends by itself.
   `done` means that no consenting database is left on the node. Under `remaining` it counts what you still
   do before the maintenance cycle: databases without the consent, standbys to remove, and databases
   without a replica, which the cycle takes down.
 - **`pressure`: the region's action thresholds.** It needs a `capacity_alert_policy` with action
   thresholds. When the primary's node stays above one of them and the standby's node is below all, one
-  database is handed over; the next only after the pressure has lasted its whole persistence again.
+  database is handed over, if both nodes still measure exactly that when the switchover is written; the next only after the pressure has lasted its whole persistence again.
 
 Neither ends a session for a busy database: one with an open transaction is asked again every 5
 minutes, and one that is never idle is not handed over. Switch it over by hand in a quiet moment.

@@ -495,6 +495,10 @@ it("takes a decision only on the replica and the revision it was made on", async
     code: "conflict",
   });
   expect((await f.replica()).automation.maintenance).toBe(false);
+  // One that would change nothing was still not made on what is there.
+  await expect(decide(first + 1, false)).rejects.toMatchObject({
+    code: "conflict",
+  });
 
   // The next replica of the database starts at the same revision, and hears none of it.
   const next = newOperationId();
@@ -550,9 +554,13 @@ it("schedules one handover after each, and cancels only the one it is asked to",
     operation: first.operation,
     status: "cancelled",
   });
-  await expect(
-    schedule(null, { notAfter: iso(Date.now() + 90 * MINUTE) }),
-  ).rejects.toMatchObject({ code: "conflict" });
+  for (const change of [
+    { notAfter: iso(Date.now() + 90 * MINUTE) },
+    { notBefore: iso(Date.now() + MINUTE) },
+  ])
+    await expect(schedule(null, change)).rejects.toMatchObject({
+      code: "conflict",
+    });
   await expect(schedule(newOperationId())).rejects.toMatchObject({
     code: "conflict",
   });

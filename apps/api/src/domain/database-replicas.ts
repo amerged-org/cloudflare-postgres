@@ -1085,7 +1085,6 @@ async function advance(
         primary.proven_sleep !== null &&
         primary.generation === database.generation &&
         leads?.held_by === row.turn &&
-        leads.operation === row.operation &&
         leads.epoch === row.epoch &&
         (row.turn_cause === null || leads.durable_hold === true)
       )
