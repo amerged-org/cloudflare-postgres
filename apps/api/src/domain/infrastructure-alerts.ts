@@ -855,6 +855,8 @@ type Observation =
       state: "active";
       detail: EventDetail;
       subjects?: string[];
+      /** A listed subject was fine and fails anew: another event, although its ID is listed. */
+      again?: boolean;
       /** Besides `subjects`, what makes this error another of its kind in `alertEventId`; it never re-announces an active episode. */
       identity?: string[];
     }
@@ -892,7 +894,7 @@ function listedSubjects(payload: string): Set<string> {
  * gets a new event; a continuing one keeps its event ID and payload so retries stay identical. An
  * active episode that fails a subject it does not list is replaced by a new event that lists the
  * current subjects, so a later failure is announced instead of hiding behind the first one; a
- * listed subject that recovers and fails again adds nothing.
+ * listed subject that recovers and fails again adds nothing, unless the observation says `again`.
  */
 async function reconcileEpisode(
   env: Env,
@@ -924,7 +926,7 @@ async function reconcileEpisode(
     const named = observation.subjects;
     if (!named?.length) return false;
     const listed = listedSubjects(current!.payload);
-    if (named.every((id) => listed.has(id))) return false;
+    if (!observation.again && named.every((id) => listed.has(id))) return false;
   }
   const event = InfraAlert.parse({
     version: 1,
@@ -972,17 +974,26 @@ const lazyAllocated = (db: D1Database, regionId: string) => {
   return () => (value ??= allocatedRegionalNodes(db, regionId));
 };
 
+/** A database's last completed base backup, or its creation when none is reported. */
+const lastBackupSql = (database: string) =>
+  `COALESCE(${database}.backup_last_completed_at,${database}.created_at)`;
+
 /**
  * The latest of a database's last completed base backup, its placement and its last wake: a
  * database hibernated through its daily 03:00 backup skips it, so its 36 h count from waking. A
  * `ready` event is deliberately not a wake: every generation bump (a role, a resize) writes one.
  * A wake does not restart the count once the database went to sleep with its backup overdue: an
- * idle sleep takes a due backup first, so that one failed.
+ * idle sleep takes a due backup first, so that one failed. A `hibernated` event is such a sleep
+ * only when the database was awake before it: a generation bump of a sleeping database (a cold
+ * resize) writes one too, and nothing could take a backup then.
  */
 const backupBaselineSql = (database: string) => {
-  const last = `COALESCE(${database}.backup_last_completed_at,${database}.created_at)`;
+  const last = lastBackupSql(database);
   return `CASE WHEN EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.database_id=${database}.id AND e.kind='hibernated'
-      AND e.occurred_at>=strftime('%Y-%m-%dT%H:%M:%fZ',${last},'+${BASE_BACKUP_MAX_AGE_MS / 1000} seconds'))
+      AND e.occurred_at>=strftime('%Y-%m-%dT%H:%M:%fZ',${last},'+${BASE_BACKUP_MAX_AGE_MS / 1000} seconds')
+      AND (SELECT s.kind FROM lifecycle_events s WHERE s.database_id=e.database_id AND s.occurred_at<e.occurred_at
+        AND s.kind IN('created','ready','woke','hibernated','suspended') ORDER BY s.occurred_at DESC,s.id DESC LIMIT 1)
+        IN('created','ready','woke'))
     THEN ${last}
     ELSE MAX(${last},COALESCE((SELECT MAX(e.occurred_at) FROM lifecycle_events e WHERE e.database_id=${database}.id AND e.kind IN('created','woke')),''),${database}.created_at) END`;
 };
@@ -1015,10 +1026,20 @@ type RegionSubjects = Map<
  */
 const DELETE_INCOMPLETE_ALERT_MS = 600_000;
 
+/** `Subject.detail` of a listed database that got its base backup and has missed the next one since. */
+const OVERDUE_AGAIN = "overdue_again";
+
 /**
  * One statement reads every database and Thin storage condition of a region. `failing` rows are
  * the subjects that hold the condition now; `unresolved` rows are the subjects a still active
  * episode names that are not yet known to be fine, so an unknown measurement keeps the episode.
+ *
+ * A stale base backup needs no `unresolved` row. Only an awake database starts to be stale, but
+ * one that an episode named stays so, asleep, suspended or unreported, until a newer base backup
+ * completes or it is deleted: neither a sleep nor a wake backs it up. The episode itself tells:
+ * whatever it named had no backup within the 36 h before its `occurred_at` (`e.before`), so a
+ * later one is new. An inactive episode is read as well: one that ended without that backup
+ * ended by mistake, and is opened again.
  */
 async function readRegionSubjects(
   db: D1Database,
@@ -1033,11 +1054,11 @@ async function readRegionSubjects(
     // An unknown backlog or age is not caught up: it keeps the episode.
     caughtUp = `((${reported} AND (json_extract(n.last_sample_json,'$.archive.ready_files')=0
       OR json_extract(n.last_sample_json,'$.archive.oldest_ready_seconds')<=${ARCHIVE_LAG_ALERT_SECONDS})) IS TRUE)`,
-    backupFailing = `(d.observed_state='ready' AND d.backup_observed_at IS NOT NULL AND d.backup_observed_at>=p.fresh
+    last = lastBackupSql("d"),
+    backupFailing = `(d.desired_state='running' AND d.observed_state='ready' AND d.observed_power='awake'
+      AND d.backup_observed_at IS NOT NULL AND d.backup_observed_at>=p.fresh
       AND (d.backup_health='failing' OR (d.backup_health='ok' AND d.backup_last_completed_at IS NOT NULL))
-      AND ${baseline}<p.backup_before)`,
-    backupGood = `(d.backup_health='ok' AND d.backup_observed_at IS NOT NULL AND d.backup_observed_at>=p.fresh
-      AND ${baseline}>=p.backup_before)`;
+      AND ${baseline}<p.backup_before)`;
   const result = await db
     .prepare(
       `WITH p AS (SELECT ? region,? fresh,? backup_before,? delete_before,? node_fresh)
@@ -1050,15 +1071,15 @@ async function readRegionSubjects(
             OR d.id IN(SELECT n.value FROM infrastructure_alerts a,json_each(a.payload,'$.database_ids') n
               WHERE a.region_id=d.region_id AND a.kind='database_archive_failing' AND a.active=1))
         ORDER BY state,d.archiving_health_since,d.id LIMIT 64)
-      UNION ALL SELECT * FROM (SELECT 'database_base_backup_stale',
-          CASE WHEN ${backupFailing} THEN 'failing' ELSE 'unresolved' END state,d.id,NULL
-        FROM databases d,p WHERE d.region_id=p.region AND d.deleted_at IS NULL AND d.desired_state='running'
-          AND d.observed_power='awake'
-          AND (${backupFailing}
-            OR (d.id IN(SELECT n.value FROM infrastructure_alerts a,json_each(a.payload,'$.database_ids') n
-              WHERE a.region_id=d.region_id AND a.kind='database_base_backup_stale' AND a.active=1)
-              AND NOT ${backupGood}))
-        ORDER BY state,${baseline},d.id LIMIT 64)
+      UNION ALL SELECT * FROM (SELECT 'database_base_backup_stale','failing',d.id,
+          CASE WHEN ${last}>=e.before THEN '${OVERDUE_AGAIN}' END
+        FROM p JOIN databases d ON d.region_id=p.region AND d.deleted_at IS NULL
+          LEFT JOIN (SELECT a.region_id,n.value id,
+              strftime('%Y-%m-%dT%H:%M:%fZ',json_extract(a.payload,'$.occurred_at'),'-${BASE_BACKUP_MAX_AGE_MS / 1000} seconds') before
+            FROM infrastructure_alerts a,json_each(a.payload,'$.database_ids') n
+            WHERE a.kind='database_base_backup_stale') e ON e.region_id=d.region_id AND e.id=d.id
+        WHERE ${last}<e.before OR ${backupFailing}
+        ORDER BY ${last}<e.before DESC,${baseline},d.id LIMIT 64)
       UNION ALL SELECT * FROM (SELECT 'database_delete_incomplete','failing',d.id,NULL
         FROM databases d JOIN nodes n ON n.id=d.node_id AND n.lost_at IS NULL,p
         WHERE d.region_id=p.region AND d.desired_state='deleted' AND d.deleted_at<p.delete_before
@@ -1177,6 +1198,9 @@ const subjectObservation = (
         state: "active",
         detail: detail(entry.failing),
         subjects: entry.failing.map((subject) => subject.id),
+        again: entry.failing.some(
+          (subject) => subject.detail === OVERDUE_AGAIN,
+        ),
       }
     : entry?.unresolved
       ? { state: "retain" }
