@@ -102,6 +102,8 @@ const KILL_GRACE: Duration = Duration::from_secs(10);
 /// How long `systemctl` may take to list the units of earlier jobs or to stop one: a unit gets
 /// `TimeoutStopSec` (5 s) before it is killed.
 const SYSTEMCTL_BOUND: Duration = Duration::from_secs(30);
+/// The status of a `systemctl stop` whose unit is not loaded (systemd 257 on Debian 13).
+const NOT_LOADED: i32 = 5;
 /// What the agent keeps of a job's output.
 const STDOUT_LIMIT: usize = 4 << 20;
 const STDERR_TAIL: usize = 4 << 10;
@@ -552,7 +554,12 @@ impl Runner {
             if !directory.file_type().map_err(|_| Unstopped)?.is_dir() {
                 return Err(Unstopped);
             }
-            std::fs::remove_dir_all(directory.path()).map_err(|_| Unstopped)?;
+            match std::fs::remove_dir_all(directory.path()) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Unstopped);
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -738,7 +745,9 @@ async fn systemctl_output(systemctl: &Path, arguments: &[&str]) -> Result<String
     .await
     .map_err(|_| Unstopped)?
     .map_err(|_| Unstopped)?;
-    if !output.status.success() {
+    // A job that ended by itself after it was listed has no unit any more (`--collect`).
+    let gone = arguments.first() == Some(&"stop") && output.status.code() == Some(NOT_LOADED);
+    if !output.status.success() && !gone {
         return Err(Unstopped);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -1520,6 +1529,54 @@ mod tests {
             assert!(!stopped.succeeded(), "{stopped:?}");
             // Nothing running is nothing to stop.
             runner.stop_earlier(&db.id, Kind::Restore).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_job_that_ends_after_it_was_listed_counts_as_stopped() {
+            let fixture = Fixture::new("stop-ended");
+            let runner = std::sync::Arc::new(fixture.runner());
+            let volume = volume();
+            let (db, job) = wal_job(&volume, Duration::from_secs(60));
+            fixture.set("delay", "30");
+            fixture.set("ends-once-listed", "1");
+            let run = tokio::spawn({
+                let (runner, db) = (runner.clone(), db.clone());
+                async move { runner.run(&db, &job, 128, &credential()).await }
+            });
+            for _ in 0..200 {
+                if fixture.running_units().len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(fixture.running_units().len(), 1);
+            runner.stop_earlier(&db.id, Kind::WalArchive).await.unwrap();
+            assert!(fixture.running_units().is_empty());
+            assert!(!run.await.unwrap().succeeded());
+        }
+
+        /// The run that started a job removes the job's directory as well, once it sees it end.
+        #[tokio::test]
+        async fn directories_that_go_while_the_jobs_are_stopped_are_no_failure() {
+            const COUNT: usize = 1000;
+            let fixture = Fixture::new("stop-directories");
+            let runner = fixture.runner();
+            let scratch = fixture.jobs_directory();
+            let id = database_in(&volume()).id;
+            let directories: Vec<_> = (0..COUNT)
+                .map(|sequence| scratch.join(format!("{UNIT_PREFIX}wal-archive-{id}-{sequence}")))
+                .collect();
+            for directory in &directories {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            let run = std::thread::spawn(move || {
+                while std::fs::read_dir(&scratch).unwrap().count() == COUNT {}
+                for directory in directories {
+                    let _ = std::fs::remove_dir_all(directory);
+                }
+            });
+            runner.stop_earlier(&id, Kind::WalArchive).await.unwrap();
+            run.join().unwrap();
         }
 
         #[tokio::test]
