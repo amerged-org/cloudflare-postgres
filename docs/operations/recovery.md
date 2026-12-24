@@ -352,7 +352,8 @@ A database that never sleeps can have a standby on another node of its region
 ([plan 9.11](../architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
 Everything here needs an `admin` API key; `admin_read` reads.
 
-**Before the first one:** the region has two nodes with room for the database, both run a release
+**Before the first one:** the deployed Edge Worker is of `48dcb79a` or later (it carries the stream; its
+deployment can cut sessions). The region has two nodes with room for the database, both run a release
 listed in `NATIVE_REPLICATION_RELEASE_IDS`, and the database is awake and has a base backup. Each node
 has had a [maintenance cycle](#node-maintenance-cycle) since it took its first such release: a gateway
 serves on over a release, and one from before replication carries no stream. If the primary's node still
