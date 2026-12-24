@@ -742,14 +742,13 @@ async fn both_parts_survive_a_restart_of_the_agent_and_of_postgres() {
     let id = pair.id.clone();
     let standby = pair.replicate(false, 2, 1).await;
     let primary = pair.primary.clone();
-    // None while a PostgreSQL that starts replaces the file the last one left.
     let postmaster = |rig: &Rig| {
-        let file = walk(&rig.machine.layout().volume(&id))?;
-        let text = std::fs::read_to_string(file).ok()?;
-        text.lines().next().map(str::to_string)
+        let path = rig.machine.layout().volume(&id);
+        let file = walk(&path).expect("a running postmaster");
+        let text = std::fs::read_to_string(file).unwrap();
+        text.lines().next().unwrap().to_string()
     };
     let before = (postmaster(&pair.a), postmaster(&pair.b));
-    assert!(before.0.is_some() && before.1.is_some());
     let socket = Pair::socket(&pair.a, &id);
     let Pair { a, b, _looks, .. } = pair;
     drop(_looks);
@@ -781,7 +780,9 @@ async fn both_parts_survive_a_restart_of_the_agent_and_of_postgres() {
         rig.machine.crash(&id);
         rig.core.watch_pass().await;
         eventually(90, &format!("both parts after {other} died"), || {
-            postmaster(rig).is_some_and(|new| Some(new) != pid) && synchronous()
+            walk(&rig.machine.layout().volume(&id)).is_some()
+                && postmaster(rig) != pid
+                && synchronous()
         })
         .await;
     }
