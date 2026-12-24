@@ -31,10 +31,10 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-const NODE: &str = "nod_nnnnnnnnnnnnnnnnnnnn";
-const REGION: &str = "eu-dev";
+pub(super) const NODE: &str = "nod_nnnnnnnnnnnnnnnnnnnn";
+pub(super) const REGION: &str = "eu-dev";
 /// The master key of the Edge; the gateway holds the key derived for its node.
-const MASTER: [u8; 32] = [7; 32];
+pub(super) const MASTER: [u8; 32] = [7; 32];
 
 fn master() -> Keyring {
     Keyring {
@@ -58,13 +58,13 @@ fn cid(number: usize) -> String {
 }
 
 /// The gateway of the node, listening on loopback, on the agent's channel.
-struct Front {
-    port: u16,
+pub(super) struct Front {
+    pub(super) port: u16,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 impl Front {
-    async fn start(rig: &Rig) -> Self {
+    pub(super) async fn start(rig: &Rig) -> Self {
         let derived = route::derive_node_key(&MASTER, NODE).unwrap();
         let gateway = Gateway::new(Arc::new(Config {
             region: REGION.into(),

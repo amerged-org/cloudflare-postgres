@@ -205,6 +205,60 @@ impl Drop for Cloud {
     }
 }
 
+/// An authority, and TLS for the loopback that it certified.
+fn certified() -> (rcgen::CertifiedIssuer<'static, rcgen::KeyPair>, TlsAcceptor) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let authority =
+        rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.subject_alt_names = vec![
+        rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()),
+        rcgen::SanType::IpAddress("::1".parse().unwrap()),
+        rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+    ];
+    let leaf = leaf.signed_by(&key, &authority).unwrap();
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    (authority, TlsAcceptor::from(Arc::new(tls)))
+}
+
+/// TLS in front of the loopback port `target` holds at each connection, as the Edge and the Tunnel
+/// are in front of a gateway. Gives its own port, and the roots a client trusts it with.
+pub(crate) async fn tls_front(
+    target: Arc<std::sync::atomic::AtomicU16>,
+) -> (u16, RootCertStore, JoinHandle<()>) {
+    let (authority, acceptor) = certified();
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der().clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, target) = (acceptor.clone(), target.clone());
+            tokio::spawn(async move {
+                let to = (
+                    "127.0.0.1",
+                    target.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                if let Ok(mut client) = acceptor.accept(tcp).await
+                    && let Ok(mut gateway) = tokio::net::TcpStream::connect(to).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut gateway).await;
+                }
+            });
+        }
+    });
+    (port, roots, task)
+}
+
 impl Cloud {
     /// A double on the IPv4 loopback.
     pub async fn start() -> Self {
@@ -212,28 +266,7 @@ impl Cloud {
     }
     /// A double that listens on `address` alone, the IPv4 or the IPv6 loopback.
     pub async fn start_on(address: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let authority =
-            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
-                .unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        leaf.subject_alt_names = vec![
-            rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()),
-            rcgen::SanType::IpAddress("::1".parse().unwrap()),
-            rcgen::SanType::DnsName("localhost".try_into().unwrap()),
-        ];
-        let leaf = leaf.signed_by(&key, &authority).unwrap();
-        let tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-            )
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let (authority, acceptor) = certified();
         let listener = TcpListener::bind(address)
             .await
             .unwrap_or_else(|error| panic!("the double cannot listen on {address}: {error}"));

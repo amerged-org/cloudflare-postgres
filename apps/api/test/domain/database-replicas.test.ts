@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The replica of a database (ULTRA plan 9.10) on real D1 and Durable Objects. What the two nodes
+// The replica of a database (ULTRA plan 9.11) on real D1 and Durable Objects. What the two nodes
 // say is written here; that they do what they say is proven with real PostgreSQL in the agent.
 import { env } from "cloudflare:workers";
 import {

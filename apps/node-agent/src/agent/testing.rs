@@ -56,6 +56,8 @@ pub(crate) struct Sink {
     /// The PostgreSQL socket a standby of this node reaches its primary on, in place of the Edge
     /// and the gateway; `None` is a node that is cut off.
     pub primary: Mutex<Option<std::path::PathBuf>>,
+    /// The agent's own dialer, in place of `primary`.
+    pub dial: Mutex<Option<super::Dial>>,
     cut: Arc<tokio::sync::Notify>,
 }
 impl Sink {
@@ -66,7 +68,10 @@ impl Sink {
     }
     pub(crate) fn replication(self: &Arc<Self>) -> super::Dial {
         let sink = self.clone();
-        Arc::new(move |_url, _grant, mut local| {
+        Arc::new(move |url, grant, mut local| {
+            if let Some(dial) = sink.dial.lock().unwrap().clone() {
+                return dial(url, grant, local);
+            }
             let sink = sink.clone();
             Box::pin(async move {
                 let cut = sink.cut.notified();

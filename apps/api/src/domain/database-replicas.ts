@@ -41,7 +41,7 @@ import {
 } from "./rows.ts";
 
 /**
- * Replication inside a region (ULTRA plan 9.10): a standby of one database on another node, which
+ * Replication inside a region (ULTRA plan 9.11): a standby of one database on another node, which
  * holds every write its primary acknowledged and takes over when D1 says so. An administrator
  * turns it on for one database; nothing else does.
  *

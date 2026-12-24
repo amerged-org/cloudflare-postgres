@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Replication of a database inside its region (ULTRA plan 9.10): one standby on another node, for a
+-- Replication of a database inside its region (ULTRA plan 9.11): one standby on another node, for a
 -- database an administrator chose. No row means no replica, which is every existing database.
 --
 -- The row is the only right to promote the standby. `epoch` orders its decisions and grows over all

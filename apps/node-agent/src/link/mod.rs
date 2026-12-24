@@ -337,8 +337,7 @@ impl Link {
 
     /// How a standby of the node reaches its primary (`agent::Dial`).
     pub fn replication_dial(&self) -> crate::agent::Dial {
-        let tls = self.inner.api.transport().tls.clone();
-        Arc::new(move |url, grant, local| Box::pin(stream::carry(tls.clone(), url, grant, local)))
+        self.inner.api.transport().replication_dial()
     }
 
     /// Posts a batch of data events (`NodeDataEventReport`) of one database. Any success means the

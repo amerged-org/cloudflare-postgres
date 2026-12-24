@@ -3,10 +3,11 @@
 //! decide is written into their pages by hand.
 use super::{
     Db, Phase,
+    real_gateway::{Front, MASTER, NODE, REGION},
     testing::{Rig, eventually, new_entry_json},
 };
 use crate::{
-    link::Order,
+    link::{Order, Transport, test_server::tls_front},
     machine::Machine,
     node_link::contract_valid,
     postgres::{self, Session},
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -30,6 +31,8 @@ struct Pair {
     /// The entry of the primary, which each step changes and applies.
     primary: Value,
     looks: Vec<tokio::task::JoinHandle<()>>,
+    /// The grant on the standby's page.
+    grant: String,
 }
 impl Drop for Pair {
     fn drop(&mut self) {
@@ -123,6 +126,7 @@ impl Pair {
             id: entry.id,
             primary,
             looks,
+            grant: "r1.a.b".into(),
         })
     }
     fn socket(rig: &Rig, id: &str) -> std::path::PathBuf {
@@ -145,7 +149,8 @@ impl Pair {
         })
         .await;
         let backup = db.state().unwrap().backup.unwrap().backup_id;
-        let standby = standby_of(&self.primary, storage, epoch, &json!(backup));
+        let mut standby = standby_of(&self.primary, storage, epoch, &json!(backup));
+        standby["replication"]["stream"]["grant"] = json!(self.grant);
         let source = self.primary["archive"]["path"].as_str().unwrap();
         to.deliver(source, "read_only");
         to.deliver(standby["archive"]["path"].as_str().unwrap(), "read_write");
@@ -491,4 +496,87 @@ async fn a_primary_armed_again_waits_for_the_writes_it_acknowledged_alone() {
     })
     .await;
     assert_eq!(count(&pair.b, &id).await, 2);
+}
+
+/// The grant the API signs for the standby on another node.
+fn signed_grant(database: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac, KeyInit, Mac};
+    let now = super::now_ms() / 1000;
+    let claims = json!({
+        "v": 1, "db": database, "rg": REGION, "kid": "test", "iat": now, "exp": now + 600,
+        "node": NODE, "gw": "https://gateway.example/pg", "standby": "nod_bbbbbbbbbbbbbbbbbbbb",
+        "op": REPLICA, "sg": 1,
+    });
+    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let key = pgcf_native_protocol::route::derive_node_key(&MASTER, NODE).unwrap();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+    mac.update(pgcf_native_protocol::wire("replicationGrantSignatureDomain").as_bytes());
+    mac.update(payload.as_bytes());
+    format!(
+        "{}.{payload}.{}",
+        pgcf_native_protocol::wire("replicationGrantPrefix"),
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
+
+/// The whole way of the stream: PostgreSQL's receiver, the agent's socket and dialer, TLS, the
+/// real gateway of the primary's node and its agent's table. A gateway that restarts holds the
+/// commits until the standby is back, and nothing acknowledged is missing after a failover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_streams_through_the_real_gateway_and_over_its_restart() {
+    let Some(mut pair) = Pair::new("ha-gateway").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.grant = signed_grant(&id);
+    let front = Front::start(&pair.a).await;
+    let target = Arc::new(AtomicU16::new(front.port));
+    let (port, roots, edge) = tls_front(target.clone()).await;
+    let dial = Transport::new(roots).unwrap().replication_dial();
+    *pair.b.sink.dial.lock().unwrap() = Some(Arc::new(move |_page, grant, local| {
+        dial(
+            format!("https://localhost:{port}/replication"),
+            grant,
+            local,
+        )
+    }));
+    let standby = pair.replicate(false, 2, 1).await;
+    let session = client(&pair.a, &id).await;
+    session
+        .batch("INSERT INTO writes SELECT generate_series(1, 20000)")
+        .await
+        .unwrap();
+
+    drop(front);
+    let held = tokio::time::timeout(
+        Duration::from_secs(3),
+        session.batch("INSERT INTO writes VALUES (20001)"),
+    );
+    assert!(held.await.is_err(), "acknowledged without the standby");
+    let front = Front::start(&pair.a).await;
+    target.store(front.port, Ordering::SeqCst);
+    // The statement that waited is not repeated; the next one finds the standby.
+    client(&pair.a, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (20002)")
+        .await
+        .unwrap();
+
+    let fence = format!("op_{}", "f".repeat(20));
+    let order = Order::Superseded {
+        operation: fence.clone(),
+        database: id.clone(),
+        storage_generation: 1,
+        remove_volume: false,
+    };
+    pair.a.core.apply(&Rig::page(vec![], vec![order])).await;
+    eventually(30, "the old primary to be fenced", || {
+        pair.a.core.pending_order(&fence).is_some()
+    })
+    .await;
+    apply(&pair.b, &promoted(&standby, 3, None), vec![]).await;
+    ready(&pair.b.core.db(&id), "the promotion").await;
+    assert_eq!(count(&pair.b, &id).await, 20_003);
+    edge.abort();
 }
