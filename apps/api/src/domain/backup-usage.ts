@@ -7,11 +7,24 @@ import { recordUsageSample, type BackupUsageIdentity } from "./usage.ts";
 import type { Env } from "../env.ts";
 
 export const BACKUP_LIST_OBJECT_LIMIT = 1000;
-export const BACKUP_LIST_PAGE_LIMIT = 16;
+/**
+ * R2 may return fewer objects than the limit (463 a page for a live archive of 7,748 objects on
+ * 2026-12-24), so the objects are the bound; the pages only stop a listing that does not end.
+ */
+export const BACKUP_LIST_PAGE_LIMIT = 160;
 export const BACKUP_LIST_TOTAL_OBJECT_LIMIT = 16_000;
 export const BACKUP_LIST_KEY_BYTES_LIMIT = 4 * 1024 * 1024;
 export const BACKUP_LIST_CURSOR_BYTES_LIMIT = 2048;
-export const BACKUP_LIST_DEADLINE_MS = 2000;
+/**
+ * The time for the whole walk: 16,000 objects in pages of 463 are 35 pages, and the cron may run
+ * far from the bucket. That archive used up the former two seconds before its last page.
+ */
+export const BACKUP_LIST_DEADLINE_MS = 40_000;
+/**
+ * The time for one page. While R2 does not answer, each database costs one page: the 24 databases
+ * of a cron visit then take 120 s, half of what the cron gives the usage step.
+ */
+export const BACKUP_LIST_PAGE_DEADLINE_MS = 5000;
 interface ArchiveRow {
   id: string;
   region_id: string;
@@ -77,20 +90,34 @@ export async function measureBackupUsage(
   try {
     const selected = archiveBucket(env);
     const prefix = validatedArchivePrefix(row, selected.bucketName);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let expired = false;
     const deadline = Date.now() + BACKUP_LIST_DEADLINE_MS;
     const encoder = new TextEncoder();
     const checkDeadline = () => {
-      if (expired || Date.now() >= deadline)
-        throw new Error("backup_listing_timeout");
+      if (Date.now() >= deadline) throw new Error("backup_listing_timeout");
     };
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        expired = true;
-        reject(new Error("backup_listing_timeout"));
-      }, BACKUP_LIST_DEADLINE_MS);
-    });
+    // The walk ends with the page that is late: its result is dropped and no other page is requested.
+    const listPage = async (cursor: string | undefined) => {
+      checkDeadline();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("backup_listing_timeout")),
+          Math.min(BACKUP_LIST_PAGE_DEADLINE_MS, deadline - Date.now()),
+        );
+      });
+      try {
+        return await Promise.race([
+          selected.bucket.list({
+            prefix,
+            limit: BACKUP_LIST_OBJECT_LIMIT,
+            ...(cursor === undefined ? {} : { cursor }),
+          }),
+          late,
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     const walk = async () => {
       const seen = new Set<string>();
       const cursors = new Set<string>();
@@ -98,12 +125,7 @@ export async function measureBackupUsage(
       let total = 0,
         keyBytes = 0;
       for (let page = 0; page < BACKUP_LIST_PAGE_LIMIT; page++) {
-        checkDeadline();
-        const listing = await selected.bucket.list({
-          prefix,
-          limit: BACKUP_LIST_OBJECT_LIMIT,
-          ...(cursor === undefined ? {} : { cursor }),
-        });
+        const listing = await listPage(cursor);
         checkDeadline();
         if (
           typeof listing.truncated !== "boolean" ||
@@ -151,9 +173,7 @@ export async function measureBackupUsage(
       }
       throw new Error("backup_listing_incomplete");
     };
-    const measured = await Promise.race([walk(), timeout]).finally(() => {
-      if (timer !== undefined) clearTimeout(timer);
-    });
+    const measured = await walk();
     bytes = measured.bytes;
     objects = measured.objects;
   } catch {
