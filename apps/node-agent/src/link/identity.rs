@@ -254,7 +254,7 @@ async fn enrollment(
     request: &Value,
 ) -> Result<NodeIdentity, Error> {
     let response = transport
-        .enrollment
+        .client
         .post(url.clone())
         .json(request)
         .send()

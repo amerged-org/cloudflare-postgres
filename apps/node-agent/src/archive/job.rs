@@ -400,6 +400,8 @@ pub fn systemd_run_arguments(
         "NoNewPrivileges=yes".into(),
         "UMask=0077".into(),
         "IPAddressDeny=localhost".into(),
+        // R2 over IPv4 alone, as every connection of the node (`link::request::Transport`).
+        "RestrictAddressFamilies=AF_UNIX AF_INET".into(),
         // Bounded private tmpfs scratch space so a job cannot fill the node's root filesystem.
         "TemporaryFileSystem=/tmp:size=16M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev".into(),
         format!(
@@ -1276,6 +1278,8 @@ mod tests {
             "UMask=0077",
             "-p",
             "IPAddressDeny=localhost",
+            "-p",
+            "RestrictAddressFamilies=AF_UNIX AF_INET",
             "-p",
             "TemporaryFileSystem=/tmp:size=16M,nr_inodes=1024,mode=1777,noexec,nosuid,nodev",
             "-p",

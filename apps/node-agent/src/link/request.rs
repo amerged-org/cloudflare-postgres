@@ -7,7 +7,7 @@ use crate::{
     api::{Refusal, bounded},
     node_link::schema_valid,
 };
-use reqwest::{Client, Method, Url, header::CONTENT_TYPE};
+use reqwest::{Client, Method, Url, header::CONTENT_TYPE, redirect::Policy};
 use rustls::RootCertStore;
 use serde_json::Value;
 use std::{
@@ -40,15 +40,12 @@ impl std::fmt::Display for Fenced {
 }
 impl std::error::Error for Fenced {}
 
-/// How the node reaches Cloudflare: HTTPS and TLS WebSockets, trusting `roots` alone.
+/// How the node reaches Cloudflare: HTTPS and TLS WebSockets over IPv4, trusting `roots` alone. The
+/// Worker accepts the enrollment only from the instance's own public IPv4 (plan 8), and a
+/// provider's IPv6 path can fail many times a day while its IPv4 path holds (plan 11.1).
 #[derive(Clone)]
 pub struct Transport {
     pub(super) client: Client,
-    /// The client of the enrollment. The Worker accepts the enrollment only from the instance's
-    /// own public IPv4 (plan 8), so it connects over IPv4 alone: a node with an IPv6 route would
-    /// otherwise reach a dual-stack Cloudflare address over IPv6, be refused for good, and never
-    /// enroll.
-    pub(super) enrollment: Client,
     /// The client of the files a release pins: HTTPS only, with a few redirects and no credential.
     download: Client,
     pub(super) tls: Arc<rustls::ClientConfig>,
@@ -68,28 +65,20 @@ impl Transport {
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth()
         };
-        let client = |local_address: Option<IpAddr>| {
+        let client = |redirect, timeout| {
             Client::builder()
                 .use_preconfigured_tls(config())
                 .https_only(true)
                 .no_proxy()
                 .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(REQUEST_TIMEOUT)
-                .local_address(local_address)
+                .local_address(IpAddr::from(Ipv4Addr::UNSPECIFIED))
+                .redirect(redirect)
+                .timeout(timeout)
                 .build()
         };
         Ok(Self {
-            client: client(None)?,
-            enrollment: client(Some(Ipv4Addr::UNSPECIFIED.into()))?,
-            download: Client::builder()
-                .use_preconfigured_tls(config())
-                .https_only(true)
-                .no_proxy()
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::limited(DOWNLOAD_REDIRECTS))
-                .timeout(DOWNLOAD_TIMEOUT)
-                .build()?,
+            client: client(Policy::none(), REQUEST_TIMEOUT)?,
+            download: client(Policy::limited(DOWNLOAD_REDIRECTS), DOWNLOAD_TIMEOUT)?,
             tls: Arc::new(config()),
         })
     }
