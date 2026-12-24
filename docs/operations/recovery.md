@@ -673,15 +673,23 @@ keeps `--no-download` enabled for installation.
    new key: the new cycle takes over the closure the failed one left, so that its `done`
    reopens placement. `signature_not_read`, `lock_not_read` and `package_not_read` are a failed
    download: submit again. After `packages_not_installed` look at `dpkg --audit` and
-   `/var/log/dpkg.log` in the operator shell and finish with `dpkg --configure -a` first.
-6. Once apt has installed a kernel, only go forward. A cycle to the previous release finds the
-   previous kernel image still installed and does not install it again, so the node keeps booting the
-   newer kernel and never says `os_converged`.
+   `/var/log/dpkg.log` in the operator shell and finish with `dpkg --configure -a` first; if that
+   installed cloudflared, restart `pgcf-cloudflared.service` too, because the next cycle finds nothing
+   to install.
+6. Once apt has installed a kernel, only go forward. A cycle to the previous release reboots the node
+   and ends `done`, but the previous kernel image is still installed, so apt does not install it
+   again: the node boots the newer kernel and never says `os_converged`.
 
 A lost or fenced node is refused with 409. A node that loses its link in the middle of the cycle
 keeps the order open until its agent answers after the reboot; staleness alone never declares it
-lost (plan 9.4). Debian keeps the previous kernel; a bad kernel is recovered from the boot menu
-over VNC or with a one-shot GRUB entry (plan 9.3).
+lost (plan 9.4). An order that stays open although the node reports again waits for the node's
+credentials: the agent applies them before it takes the order, and that includes a Tunnel that has to
+come up. Such a node still answers [probes](#looking-at-a-node) and takes a release with its host
+files, both over the agent's own link and not through the Tunnel, each within a few minutes. Read the
+lines of `pgcf-cloudflared.service` in the journal and repair its unit with a release that has the
+same package lock; no apt is running in this state, so step 2 does not forbid the assignment (read
+in the code, not exercised). Debian keeps the previous kernel; a bad kernel is recovered from the
+boot menu over VNC or with a one-shot GRUB entry (plan 9.3).
 
 ## The agent does not come back after a release
 
