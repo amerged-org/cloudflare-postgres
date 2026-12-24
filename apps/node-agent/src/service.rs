@@ -1199,8 +1199,8 @@ impl<M: Machine> Service<M> {
 
     /// Installs the release's binaries. The switch facts let the caller order the host files and the
     /// agent's restart; a gateway whose binary changed is left to `gateway_switches`. The databases
-    /// keep running: they are units of their own. A release that the key did not sign is not touched: the node
-    /// keeps what it runs.
+    /// keep running: they are units of their own. A release that the key did not sign is not
+    /// touched: the node keeps what it runs.
     async fn install(
         &self,
         release: &update::Release,
@@ -1244,10 +1244,18 @@ impl<M: Machine> Service<M> {
         let mut waits = false;
         let mut silent = 0;
         loop {
-            if !self.gateway_is_old().await {
-                (waits, silent) = (false, 0);
-                self.gateway_switch.notified().await;
-                continue;
+            match self.gateway_is_old().await {
+                Some(true) => {}
+                Some(false) => {
+                    (waits, silent) = (false, 0);
+                    self.gateway_switch.notified().await;
+                    continue;
+                }
+                // No gateway runs yet, or systemd could not be asked: that is asked again.
+                None => {
+                    tokio::time::sleep(self.intervals.gateway).await;
+                    continue;
+                }
             }
             match self.gateway_sessions().await {
                 Some(0) => {
@@ -1277,13 +1285,12 @@ impl<M: Machine> Service<M> {
         }
     }
 
-    /// Whether the gateway that runs was started from another binary than the current one.
-    async fn gateway_is_old(&self) -> bool {
-        let Some(running) = self.machine.gateway_binary().await else {
-            return false;
-        };
-        update::current_gateway(&self.machine.layout().bin())
-            .is_some_and(|current| current != running)
+    /// Whether the gateway that runs was started from another binary than the current one; `None`
+    /// when none runs or it cannot be told.
+    async fn gateway_is_old(&self) -> Option<bool> {
+        let running = self.machine.gateway_binary().await?;
+        let current = update::current_gateway(&self.machine.layout().bin())?;
+        Some(current != running)
     }
 
     /// The client connections the gateway holds, or those of the first database that has any;
@@ -1573,7 +1580,7 @@ impl<M: Machine> Service<M> {
             for operation in self.core.take_slept() {
                 // Every database sleeps, so no session is lost: a gateway that never was without a
                 // client takes the release's binary here.
-                if self.gateway_is_old().await {
+                if self.gateway_is_old().await == Some(true) {
                     self.switch_gateway("maintenance").await;
                 }
                 let outcome = self.cycle().await;
@@ -4054,7 +4061,8 @@ mod tests {
     }
 
     /// A release with another gateway ends no session: the gateway goes on while a client is
-    /// connected, across the agent's own restart, and restarts once when the last one has left.
+    /// connected, across the agent's own restart, and restarts once when the last one has left. An
+    /// agent that cannot tell at first which gateway runs asks again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gateway_with_a_client_outlives_the_release_and_restarts_when_the_client_has_left() {
         let Some((machine, _fixture, _root)) =
@@ -4114,7 +4122,10 @@ mod tests {
         // The agent of the release takes the switch up again, and the client leaves.
         service.stop();
         drop((service, gateway));
+        machine.hide_gateway(true);
         let service = serve(&machine, &cloud, &base).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        machine.hide_gateway(false);
         let gateway = FakeGateway::connect(&machine.layout().gateway_socket()).await;
         gateway.sessions.lock().unwrap().connections = 1;
         service.core.gateway.set(entry.clone()).unwrap();
