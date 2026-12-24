@@ -1610,6 +1610,19 @@ impl Machine for Local {
         Ok(())
     }
 
+    /// `systemctl start`: a unit that runs stays as it is, and one that cannot start fails.
+    async fn start_service(&self, unit: &str) -> Result<(), units::Error> {
+        let mut state = self.state();
+        state.calls.push(format!("start {unit}"));
+        if state.restart_fails_for.contains(unit) {
+            return Err(units::Error::Job {
+                unit: unit.to_string(),
+                result: "failed".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// `systemctl restart`: the unit starts with the definition systemd has loaded, which is its
     /// file as of the last reload and not as it is now; a unit with no file, or a mask, cannot be
     /// started.

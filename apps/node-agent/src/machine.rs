@@ -456,6 +456,9 @@ pub trait Machine: Send + Sync + 'static {
     // ---- updates (plan 9.3)
     /// Restarts one of the image's own services and waits for the job.
     fn restart_service(&self, unit: &str) -> impl Future<Output = Result<(), units::Error>> + Send;
+    /// Starts one of the image's own services and waits for the job, which one that is up ends at
+    /// once.
+    fn start_service(&self, unit: &str) -> impl Future<Output = Result<(), units::Error>> + Send;
     /// Has systemd read its unit files again (`systemctl daemon-reload`), once a release has
     /// written host files (`hostfiles`). No unit restarts for it.
     fn daemon_reload(&self) -> impl Future<Output = Result<(), units::Error>> + Send;

@@ -740,7 +740,9 @@ it ends with `systemctl revert pgcfbackup.slice`; the next job in the slice then
 - **Updates** (`update.rs`). A release the page names changes the four binaries without a reboot:
   they are downloaded into the release's directory, checked against the pinned size and sha256, and
   only then does `current` move. A maintenance order installs the release's package lock through
-  apt, reboots when a kernel or core library changed, runs `pgcf-agent check` and answers. The exact steps are in the
+  apt, reboots when a kernel or core library changed (without a reboot it restarts cloudflared if
+  that package changed), and answers once the Tunnel is up and `pgcf-agent check` passed. The exact
+  steps are in the
   [node image README](../../infra/node-image/README.md#what-the-image-expects-from-the-agent).
 - **Host files** (`hostfiles.rs`). The image's systemd units and masks and its sshd, journald,
   sysctl, tmpfiles, sysusers and modprobe configuration ship with the release too, after its

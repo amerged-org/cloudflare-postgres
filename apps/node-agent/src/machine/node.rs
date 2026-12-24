@@ -690,6 +690,10 @@ impl Machine for Node {
         self.units.start_service(unit, true).await
     }
 
+    async fn start_service(&self, unit: &str) -> Result<(), units::Error> {
+        self.units.start_service(unit, false).await
+    }
+
     async fn daemon_reload(&self) -> Result<(), units::Error> {
         self.units.reload().await
     }
