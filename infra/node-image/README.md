@@ -889,9 +889,9 @@ and does not start the unit.
 - A release the page names (plan 9.3) changes the binaries without a reboot: the agent downloads
   the four into `/var/lib/pgcf/bin/<release>/`, checks their size and sha256, and only then moves
   `current`, and exits so that `Restart=always` starts the agent of the release; the databases keep
-  running. A gateway whose binary changed goes on serving its sessions. The agent compares the binary
-  of its process with `current`, also after its own restart, and restarts `pgcf-gateway` when no
-  client is connected, at a maintenance cycle, or when the old one no longer answers the agent. The previous release's directory stays, older ones go.
+  running. A gateway whose binary changed goes on serving its sessions until a maintenance cycle has put
+  every database to sleep: then the agent compares the binary of its process with `current` and
+  restarts `pgcf-gateway`. The previous release's directory stays, older ones go.
 - **The units and the agent's binary go together, in one order.** The units and the masks
   (`pgcf-pg@.service`, `pgcf-agent.service`, the `modprobe@` masks) reach a node as host files of a
   release (see above), after the binaries and by the agent that runs the release's own binary, so

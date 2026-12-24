@@ -116,8 +116,9 @@ key still does not protect is under "What is and is not protected".
   repository (not of a fork), has `id-token: write` and holds no secret and no environment, downloads
   the artifact of every release that `node-image` built, one for each package lock, and runs
   `scripts/operations/sign-release.ts sign-commit`. That fails before anything is signed when a lock has no
-  build, a build bears another name than its commit and lock, or two builds differ in a binary or a host
-  file. For each release it asks GitHub for an identity token for the signer's address (the repository variable
+  build, the lock in a build has another sha256 than the lock file of the checked-out commit (the one of
+  `main` too), a build bears another name than its commit and lock, or two builds differ in a binary or a
+  host file. For each release it asks GitHub for an identity token for the signer's address (the repository variable
   `RELEASE_SIGNER_URL`, an origin) as its audience, posts the manifest's facts to the signer and keeps
   the answer in the artifact `pgcf-node-signature-<commit sha>-<run attempt>`, as `release.sig` or, for a
   retained lock, `os-<lock>/release.sig`. It installs dependencies with `--ignore-scripts` and restores no cache that another job wrote. **That

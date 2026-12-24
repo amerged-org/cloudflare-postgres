@@ -44,9 +44,10 @@ carries it, and a region whose policy is not set serves no page.
 
 An agent restart never stops a database: PostgreSQL runs in slots (units of their own, below), and
 the agent reads them back from the kernel. A release makes the agent exit so that systemd starts the
-release's own. The gateway keeps running with its sessions when its binary changed: the agent compares
-the binary of its process with the current one and restarts it when no client is connected
-(`Service::gateway_switches`; events `gateway_switch_waits`, `gateway_switched`, `gateway_not_restarted`).
+release's own. The gateway keeps running with its sessions when its binary changed. No release restarts
+it: only a maintenance cycle does, once every database sleeps, if the binary of its process is not the
+current one (`Service::maintenance`; events `gateway_switch_waits`, `gateway_switched`,
+`gateway_not_restarted`).
 
 **The volumes' mount namespace outlives the agent** (`mount_holder.rs`). The agent mounts the
 volume of every database it knows in a mount namespace of its own, so that the mounts stay out of

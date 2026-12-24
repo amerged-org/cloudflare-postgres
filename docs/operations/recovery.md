@@ -646,27 +646,47 @@ address from `PGCF_API_URL`.
    `sha-<commit>`, and the nodes that were given exactly that release follow the region again. A node on
    a retained lock keeps its own release until its maintenance cycle.
 
-**What the API refuses with 409.** A release whose kernel or packages are not the ones the node runs (for
-a region: that one of the nodes that follow it runs), unless the request states `"os_change": true`; and
-any release for a node whose maintenance cycle is open, unless it states `"during_maintenance": true`.
-The tool never states either. So a release with another package lock cannot take the qualification for
-the 500 MB class from a healthy node by accident.
+**What the API refuses with 409.** Each condition is part of the write, so nothing slips in between a
+check and the assignment.
+
+- A release whose kernel or packages are not the ones the node runs, unless the request states
+  `"os_change": true`. For a region that is asked of every node that follows it, by what the node last
+  reported, whatever the region held before.
+- Any release for a node whose maintenance cycle is open, unless the request for that node states
+  `"during_maintenance": true`. A region with such a node takes no release at all until the cycle ends;
+  a node with a release of its own does not count.
+- A return to the region (`release_id` null) when the region's release is not the
+  `expected_region_release_id` that the request has to state.
+
+The tool never states a consent. So a release with another package lock cannot take the qualification
+for the 500 MB class from a healthy node by accident. While a node changes from one release to the next,
+the region stays open to that class if both are listed and both fit the kernel and packages it runs.
+
+**What the tool does about surprises.** It checks every node before the first write, and each node again
+right before its own. If the assignment, the release, the boot, the kernel or the packages differ from
+the first check, it stops without a write. When the answer to a write is lost, it sends the same request
+with the same idempotency key again, up to four times, and then reads the assignment: the next revision
+with the release asked for means that the write was done. If it cannot tell, it says so and stops, also
+without going back, because the request may still arrive. Read `GET
+/v1/nodes/{id}/release-assignment` after a minute and decide from its `revision` and `release_id`.
 
 **Client sessions.** The agent restarts for every release; sessions, databases and WAL archiving go on. A
-gateway whose binary changed goes on serving, and restarts when no client is connected: the node's journal
-has `gateway_switch_waits` and then `gateway_switched`. On a node that always has a client it waits for
-the next maintenance cycle. An old gateway that has not answered the agent for three looks in a row (about
-30 seconds) is restarted, because it admits nobody new. The agents of releases before this one restarted
+gateway whose binary changed goes on serving, for as long as it takes: the agent cannot know for certain
+that no client is connected at the moment of a restart, so it never restarts the gateway for a release.
+The node's journal has `gateway_switch_waits`. The next maintenance cycle restarts the gateway once every
+database sleeps (`gateway_switched`), and so does a boot. The agents of releases before this one restarted
 the gateway at once, which closes idle sessions with 1012 and gives busy ones ten seconds. The tool stops
-at a release with another gateway unless `--allow-gateway-change` is given, and at one with a changed
-host file that restarts a unit unless `--allow-unit-restarts` is: such a unit (the Tunnel, the gateway)
-restarts at once.
+at a release with another gateway unless `--allow-gateway-change` is given: give it only for a node whose
+agent already has this behaviour. It also stops at a changed host file that restarts a unit unless
+`--allow-unit-restarts` is given: such a unit (the Tunnel, the gateway) restarts at once.
 
-**Go back.** Run `plan` and `apply` with the commit the node ran before; its release is still registered
-and the node still has its binaries. By hand: `GET /v1/nodes/{id}/release-assignment`, then `PUT` it with
-`expected_node_uid`, the `revision` it answered as `expected_revision`, and the former `release_id`
-(`null` to follow the region). The limits of an older agent are in the
-[agent's README](../../apps/node-agent/README.md) ("Rolling back to an earlier release").
+**Go back.** A node that fails its trial is given the release it ran before by its name, also when it
+followed its region, because the region may have moved on; `follow` lets it follow the region again. Later,
+run `plan` and `apply` with the commit the node ran before; its release is still registered and the node
+still has its binaries. By hand: `GET /v1/nodes/{id}/release-assignment`, then `PUT` it with
+`expected_node_uid`, the `revision` it answered as `expected_revision`, and the former `release_id`. The
+limits of an older agent are in the [agent's README](../../apps/node-agent/README.md) ("Rolling back to an
+earlier release").
 
 **Before the API goes back.** An API Worker from before migration `0104` does not know the releases of
 single nodes and serves every node its region's release. Before such a rollback, `GET
