@@ -30,13 +30,14 @@ struct Pair {
     id: String,
     /// The entry of the primary, which each step changes and applies.
     primary: Value,
-    looks: Vec<tokio::task::JoinHandle<()>>,
+    _looks: Looks,
     /// The grant on the standby's page.
     grant: String,
 }
-impl Drop for Pair {
+struct Looks([tokio::task::JoinHandle<()>; 2]);
+impl Drop for Looks {
     fn drop(&mut self) {
-        for look in &self.looks {
+        for look in &self.0 {
             look.abort();
         }
     }
@@ -119,13 +120,13 @@ impl Pair {
             .batch("CREATE TABLE writes (id int PRIMARY KEY); INSERT INTO writes VALUES (0)")
             .await
             .unwrap();
-        let looks = vec![looks(&a), looks(&b)];
+        let looks = Looks([looks(&a), looks(&b)]);
         Some(Self {
             a,
             b,
             id: entry.id,
             primary,
-            looks,
+            _looks: looks,
             grant: "r1.a.b".into(),
         })
     }
@@ -579,4 +580,84 @@ async fn a_standby_streams_through_the_real_gateway_and_over_its_restart() {
     ready(&pair.b.core.db(&id), "the promotion").await;
     assert_eq!(count(&pair.b, &id).await, 20_003);
     edge.abort();
+}
+
+/// Each release restarts the agent. Both parts are taken up as they run, neither is served, slept
+/// or promoted for it, and a PostgreSQL that dies is started again in the part it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_parts_survive_a_restart_of_the_agent_and_of_postgres() {
+    let Some(mut pair) = Pair::new("ha-restart").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    let standby = pair.replicate(false, 2, 1).await;
+    let primary = pair.primary.clone();
+    let postmaster = |rig: &Rig| {
+        let path = rig.machine.layout().volume(&id);
+        let file = walk(&path).expect("a running postmaster");
+        let text = std::fs::read_to_string(file).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    let before = (postmaster(&pair.a), postmaster(&pair.b));
+    let socket = Pair::socket(&pair.a, &id);
+    let Pair { a, b, _looks, .. } = pair;
+    drop(_looks);
+    let (a, b) = (a.restart().await, b.restart().await);
+    b.sink.reach(Some(socket));
+    let source = primary["archive"]["path"].as_str().unwrap();
+    a.deliver(source, "read_write");
+    b.deliver(source, "read_only");
+    b.deliver(standby["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    // The page the standby had first, with the epoch the primary has: nothing new for either.
+    apply(&a, &primary, vec![]).await;
+    apply(&b, &standby, vec![]).await;
+    let synchronous = || {
+        part(&a, &id)["synchronous"] == true
+            && part(&b, &id)["streaming"] == true
+            && b.core.db(&id).phase() == Phase::Standby
+    };
+    eventually(60, "both parts after the agents' restart", synchronous).await;
+    assert_eq!(before, (postmaster(&a), postmaster(&b)), "a unit restarted");
+    client(&a, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (1)")
+        .await
+        .unwrap();
+
+    for (rig, other) in [(&b, "the standby"), (&a, "the primary")] {
+        let pid = postmaster(rig);
+        rig.machine.crash(&id);
+        rig.core.watch_pass().await;
+        eventually(90, &format!("both parts after {other} died"), || {
+            walk(&rig.machine.layout().volume(&id)).is_some()
+                && postmaster(rig) != pid
+                && synchronous()
+        })
+        .await;
+    }
+    client(&a, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (2)")
+        .await
+        .unwrap();
+    assert_eq!(count(&b, &id).await, 3);
+}
+/// The `postmaster.pid` below `directory`.
+fn walk(directory: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            if entry.file_name() == "postmaster.pid" {
+                Some(path)
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.file_name() != "base"
+            {
+                walk(&path)
+            } else {
+                None
+            }
+        })
 }
