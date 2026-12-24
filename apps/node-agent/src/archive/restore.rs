@@ -111,6 +111,8 @@ pub struct Order<'a> {
     pub upload_log: &'a UploadLog,
     /// The operation's id: it names the spool.
     pub operation: &'a str,
+    /// The database becomes a standby: it follows its primary and is not promoted by this build.
+    pub standby: bool,
     /// The build was begun before and cut off by a restart of the agent: what the earlier run
     /// left is not trusted (`Restorer::begin_again`).
     pub resumed: bool,
@@ -123,6 +125,17 @@ enum Resume {
     Afresh,
     /// The earlier run's database is promoted and its first base backup is DONE: both stay.
     Finish,
+}
+
+/// What `Restorer::base` left: the files of the backup, ready to recover.
+pub(crate) struct Base {
+    pub backup: Backup,
+    /// The settings the class runs with, and the ones the recovery needs.
+    class: Capacity,
+    capacity: Capacity,
+    fetch_status: std::sync::Arc<FetchStatus>,
+    pub spool: std::path::PathBuf,
+    finishing: bool,
 }
 
 /// The node's table, jobs and credentials, which the executor works with.
@@ -147,9 +160,16 @@ impl Restorer<'_> {
         result
     }
 
-    async fn build<H: Host>(&self, order: &Order<'_>, host: &H) -> Result<Backup, &'static str> {
+    /// Steps 1 to 3: the base backup in the data directory, its recovery written and the database
+    /// registered for its fetches. A standby (`Order::standby`) is started by the caller.
+    pub(crate) async fn base(&self, order: &Order<'_>) -> Result<Base, &'static str> {
         let database = order.database;
         let class = Capacity::of_class(order.memory_mib, order.max_connections);
+        let class = if order.standby {
+            class.replicated()
+        } else {
+            class
+        };
         // An order the settings cannot be made from fails before anything is fetched (they are
         // written below, with the settings the backup needs).
         recovery::settings(self.fetch_command, order.target_time, &class).ok_or("build_failed")?;
@@ -183,7 +203,19 @@ impl Restorer<'_> {
             recovery,
             upload_log: order.upload_log.clone(),
         };
-        let (capacity, fetch_status) = if finishing {
+        let recovery_of = |source: &Store| Recovery {
+            source: source.clone(),
+            spool: spool.clone(),
+            required_through: order.end.map(|end| end.last_segment.clone()),
+            segment_bytes,
+        };
+        let (capacity, fetch_status) = if finishing && order.standby {
+            // The earlier run's standby has its base backup: it goes on where it stopped.
+            let status = self
+                .table
+                .set(registration(Some(recovery_of(order.source))));
+            (class, status)
+        } else if finishing {
             // The database is the promoted one of the earlier run, with its first backup DONE.
             // It archives to its own store, and the host starts it on its class's own settings.
             recovery::finish(&database.data_directory(), &spool).map_err(|_| "build_failed")?;
@@ -215,18 +247,49 @@ impl Restorer<'_> {
                 }));
                 return Err("build_failed");
             }
-            let settings = recovery::settings(self.fetch_command, order.target_time, &capacity)
-                .ok_or("build_failed")?;
-            recovery::prepare(&database.data_directory(), &settings, order.uid, order.gid)
-                .map_err(|_| "build_failed")?;
-            let status = self.table.set(registration(Some(Recovery {
-                source: order.source.clone(),
-                spool: spool.clone(),
-                required_through: order.end.map(|end| end.last_segment.clone()),
-                segment_bytes,
-            })));
+            let data = database.data_directory();
+            if order.standby {
+                recovery::standby_settings(
+                    self.fetch_command,
+                    &capacity,
+                    &database.socket_directory,
+                )
+                .and_then(|settings| {
+                    recovery::prepare_standby(&data, &settings, order.uid, order.gid).ok()
+                })
+            } else {
+                recovery::settings(self.fetch_command, order.target_time, &capacity).and_then(
+                    |settings| recovery::prepare(&data, &settings, order.uid, order.gid).ok(),
+                )
+            }
+            .ok_or("build_failed")?;
+            let status = self
+                .table
+                .set(registration(Some(recovery_of(order.source))));
             (capacity, status)
         };
+        Ok(Base {
+            backup: backup.clone(),
+            class,
+            capacity,
+            fetch_status,
+            spool,
+            finishing,
+        })
+    }
+
+    async fn build<H: Host>(&self, order: &Order<'_>, host: &H) -> Result<Backup, &'static str> {
+        let Base {
+            backup,
+            class,
+            capacity,
+            fetch_status,
+            spool,
+            finishing,
+            ..
+        } = self.base(order).await?;
+        let database = order.database;
+        let mut lap = Instant::now();
 
         // 4. Recovery to the end of the archive or the target, and the check of who promoted.
         host.start()
@@ -241,13 +304,18 @@ impl Restorer<'_> {
         let end = order
             .end
             .map(|end| (end.system_identifier.as_str(), end.timeline));
-        recovery::verify_restored(backup, end, &restored)?;
+        recovery::verify_restored(&backup, end, &restored)?;
 
         // 5. Recovery is over. The settings and the spool go before the backup, which would
         // otherwise carry them; the database now archives to its own store. The first base
         // backup of a build that finishes is the earlier run's.
         if !finishing {
-            self.table.set(registration(None));
+            self.table.set(Registration {
+                database: database.clone(),
+                store: order.store.clone(),
+                recovery: None,
+                upload_log: order.upload_log.clone(),
+            });
             recovery::finish(&database.data_directory(), &spool).map_err(|_| "build_failed")?;
             // The database runs on the settings its recovery needed. It runs on its class's
             // before it counts as ready, and its first base backup records those.
@@ -548,6 +616,7 @@ mod tests {
             store: &new_store,
             upload_log: &log,
             operation: "op_dddddddddddddddddddd",
+            standby: false,
             resumed,
         };
         let restorer = Restorer {

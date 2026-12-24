@@ -462,6 +462,7 @@ mod tests {
             operation: format!("op_{}", "c".repeat(20)),
             mode,
             route_revision: 2,
+            replication: None,
             writer: matches!(mode, Mode::Running | Mode::Quiesce).then(|| Writer {
                 socket: format!("/run/pgcf/{database}/.s.PGSQL.5432"),
                 uid: 61_001,

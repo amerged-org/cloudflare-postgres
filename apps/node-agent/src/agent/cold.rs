@@ -893,6 +893,7 @@ impl<M: Machine> Scratch<'_, M> {
             max_connections: self.request.settings.max_connections,
             archive_timeout_seconds: self.request.settings.archive_timeout_seconds,
             archive_command: None,
+            replicated: false,
         };
         let mut conf = settings::postgresql_conf(&settings).ok_or(Failed)?;
         conf.push_str("\narchive_mode = off\nshared_preload_libraries = ''\nlocal_preload_libraries = ''\nsession_preload_libraries = ''\nlisten_addresses = ''\nautovacuum = off\n");

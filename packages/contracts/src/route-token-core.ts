@@ -61,6 +61,8 @@ export const REPLICATION_GRANT_PREFIX = REPLICATION_PREFIX;
 export const REPLICATION_GRANT_SIGNATURE_DOMAIN = REPLICATION_SIGNATURE_DOMAIN;
 /** The Edge path a standby dials, and the gateway path the Edge forwards it to. */
 export const REPLICATION_PATH = "/replication";
+/** The header that carries the grant, to the Edge and from it to the gateway. */
+export const REPLICATION_GRANT_HEADER = "x-pgcf-replication-grant";
 /** The PostgreSQL role of the stream. It exists only on a database that has a standby. */
 export const REPLICATION_ROLE = "pgcf_replica";
 /** The name the primary's `synchronous_standby_names` waits for. */

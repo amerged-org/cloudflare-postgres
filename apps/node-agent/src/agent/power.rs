@@ -745,7 +745,9 @@ impl<M: Machine> Core<M> {
                 // A sleep is being proven: the wake waits for it below, and starts the database
                 // again if it sleeps.
                 Phase::Ready | Phase::Quiesce => {}
-                Phase::Building | Phase::Starting => return refuse("wake_in_progress"),
+                Phase::Building | Phase::Starting | Phase::Standby => {
+                    return refuse("wake_in_progress");
+                }
                 Phase::Unproven => return refuse("unproven"),
                 Phase::Error => {
                     return refuse(match view.error {
@@ -1052,7 +1054,7 @@ impl<M: Machine> Core<M> {
         }
         let outbox = Some(match why {
             Why::Order => self.timing.outbox_wait,
-            Why::Idle | Why::Early { .. } => Duration::ZERO,
+            Why::Idle | Why::Early { .. } | Why::Restart => Duration::ZERO,
         });
         let proof = self.proof(&entry, outbox);
         let steps = Quiet {
@@ -1422,7 +1424,7 @@ impl<M: Machine> Core<M> {
 
     /// One database's turn of the idle pass.
     async fn idle_check(self: &Arc<Self>, db: Arc<Db>) {
-        let (entry, since, backup) = {
+        let (entry, since, backup, put_off) = {
             let view = db.view();
             if view.phase != Phase::Ready {
                 return;
@@ -1431,6 +1433,7 @@ impl<M: Machine> Core<M> {
                 view.entry.clone(),
                 view.awake_since_ms,
                 view.state.as_ref().and_then(|state| state.backup.clone()),
+                view.backup_put_off_ms.is_some(),
             )
         };
         let Some(entry) = entry else { return };
@@ -1464,7 +1467,8 @@ impl<M: Machine> Core<M> {
         // Every database that stays awake needs its daily backup, including auto-sleep
         // databases kept up by traffic, an outbox backlog or unavailable gateway activity.
         // backup_if_due retains the node's quiet window, bounded deferral and retry delay.
-        if super::build::backup_due(backup.as_ref(), None, now_ms()) {
+        // One that was put off is asked for again, whatever made it due.
+        if put_off || super::build::backup_due(backup.as_ref(), None, now_ms()) {
             self.spawn_served_backup(&db);
         }
     }
@@ -1515,6 +1519,8 @@ pub(crate) enum Why {
     Early { for_database: String },
     /// An order or the desired state: suspend, move or maintenance.
     Order,
+    /// The agent starts the database again on a configuration that needs it (`replica`).
+    Restart,
 }
 
 /// How a sleep ended.

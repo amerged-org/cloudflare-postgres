@@ -1359,6 +1359,9 @@ impl Machine for Local {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         script.display().to_string()
     }
+    fn gateway_user(&self) -> String {
+        self.user.clone()
+    }
     fn agent_user(&self) -> String {
         self.user.clone()
     }

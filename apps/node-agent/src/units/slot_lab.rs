@@ -264,6 +264,7 @@ impl Database {
             max_connections,
             archive_timeout_seconds: 60,
             archive_command: None,
+            replicated: false,
         })
         .unwrap();
         let path = self.data().join("postgresql.conf");

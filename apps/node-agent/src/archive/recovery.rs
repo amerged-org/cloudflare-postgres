@@ -19,6 +19,44 @@ pub const SETTINGS_FILE: &str = "pgcf-recovery.conf";
 /// PostgreSQL starts archive recovery when this file exists, and removes it when it promotes.
 pub const SIGNAL_FILE: &str = "recovery.signal";
 
+/// PostgreSQL stays in recovery while this file exists, until it is told to promote.
+pub const STANDBY_SIGNAL_FILE: &str = "standby.signal";
+/// The port in the name of the socket the agent serves a standby its primary on, in the database's
+/// own socket directory (`.s.PGSQL.<port>`); PostgreSQL itself listens on 5432 there.
+pub const STREAM_PORT: u16 = 6432;
+
+/// The settings of a standby: a recovery without an end that streams from the primary through the
+/// agent and fills what the stream misses from the primary's archive. It archives every segment it
+/// receives into its own path, so that its storage generation is restorable before it is promoted.
+pub fn standby_settings(
+    fetch_command: &str,
+    capacity: &Capacity,
+    socket_directory: &Path,
+) -> Option<String> {
+    // PostgreSQL ends a recovery whose command fails with a status above 125, as the client does
+    // for a fetch that failed. A standby asks again instead: it has the stream, and it must reach
+    // its promotion while R2 or the agent is away.
+    let text = settings(fetch_command, None, capacity)?;
+    let mut text = text.replacen(" %f %p'", " %f %p || exit 1'", 1);
+    let host = socket_directory.to_str().filter(|path| {
+        path.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    })?;
+    let wire = pgcf_native_protocol::wire;
+    text.push_str(&format!(
+        "primary_conninfo = 'host={host} port={STREAM_PORT} user={} application_name={} \
+         connect_timeout=10 sslmode=disable gssencmode=disable'\n\
+         archive_mode = always\n\
+         wal_receiver_timeout = {timeout}s\n\
+         wal_receiver_status_interval = 2s\n\
+         wal_retrieve_retry_interval = 1s\n",
+        wire("replicationRole"),
+        wire("replicationApplication"),
+        timeout = crate::settings::REPLICATION_TIMEOUT_SECONDS,
+    ));
+    Some(text)
+}
+
 /// The recovery settings: fetch through the archive socket, follow the latest timeline, run with
 /// `capacity`, and for a point in time (`target_time`, a contract timestamp) stop there and
 /// promote. Without a target the recovery ends where the archive does, and PostgreSQL promotes.
@@ -94,8 +132,30 @@ fn absent_is_done(result: io::Result<()>) -> io::Result<()> {
 /// does not wait on a pipe. The file is then created exclusively, which fails on a link that
 /// appears in between instead of following it, and is handed over by its descriptor.
 pub fn prepare(data_directory: &Path, settings: &str, uid: u32, gid: u32) -> io::Result<()> {
+    prepare_as(SIGNAL_FILE, data_directory, settings, uid, gid)
+}
+/// `prepare` for a standby.
+pub fn prepare_standby(
+    data_directory: &Path,
+    settings: &str,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    prepare_as(STANDBY_SIGNAL_FILE, data_directory, settings, uid, gid)
+}
+fn prepare_as(
+    signal: &str,
+    data_directory: &Path,
+    settings: &str,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
     let dir = safe_fs::open_dir_root_nofollow(data_directory)?;
-    for (file, content) in [(SETTINGS_FILE, settings), (SIGNAL_FILE, "")] {
+    // The backup of a standby may carry its signal, which PostgreSQL obeys before the other: a
+    // restore would follow a primary for ever.
+    safe_fs::unlink_at(&dir, SIGNAL_FILE)?;
+    safe_fs::unlink_at(&dir, STANDBY_SIGNAL_FILE)?;
+    for (file, content) in [(SETTINGS_FILE, settings), (signal, "")] {
         safe_fs::write_owned_at(&dir, file, content, uid, gid)?;
     }
     dir.sync_all()
@@ -105,6 +165,7 @@ pub fn finish(data_directory: &Path, spool: &Path) -> io::Result<()> {
     let dir = safe_fs::open_dir_root_nofollow(data_directory)?;
     safe_fs::unlink_at(&dir, SETTINGS_FILE)?;
     safe_fs::unlink_at(&dir, SIGNAL_FILE)?;
+    safe_fs::unlink_at(&dir, STANDBY_SIGNAL_FILE)?;
     match std::fs::symlink_metadata(spool) {
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
             io::ErrorKind::InvalidInput,

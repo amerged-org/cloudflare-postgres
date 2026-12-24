@@ -53,8 +53,33 @@ pub(crate) const OPERATION: &str = "op_cccccccccccccccccccc";
 pub(crate) struct Sink {
     pub posted: Mutex<Vec<Value>>,
     pub refuse: AtomicBool,
+    /// The PostgreSQL socket a standby of this node reaches its primary on, in place of the Edge
+    /// and the gateway; `None` is a node that is cut off.
+    pub primary: Mutex<Option<std::path::PathBuf>>,
+    cut: Arc<tokio::sync::Notify>,
 }
 impl Sink {
+    /// Points the streams of this node's standbys at `primary`, and ends the ones that run.
+    pub(crate) fn reach(&self, primary: Option<std::path::PathBuf>) {
+        *self.primary.lock().unwrap() = primary;
+        self.cut.notify_waiters();
+    }
+    pub(crate) fn replication(self: &Arc<Self>) -> super::Dial {
+        let sink = self.clone();
+        Arc::new(move |_url, _grant, mut local| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                let cut = sink.cut.notified();
+                let primary = sink.primary.lock().unwrap().clone().ok_or("cut off")?;
+                let mut remote = tokio::net::UnixStream::connect(primary).await?;
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut local, &mut remote) => {}
+                    () = cut => {}
+                }
+                Ok(())
+            })
+        })
+    }
     pub(crate) fn post(self: &Arc<Self>) -> Post {
         let sink = self.clone();
         Arc::new(
@@ -145,7 +170,8 @@ mv "$target/label" "$target/data/backup_label"
 rm -f "$target/data/postmaster.pid" "$target/data/postmaster.opts"
 timeline=$(sql 'SELECT timeline_id FROM pg_control_checkpoint()')
 system=$(sql 'SELECT system_identifier FROM pg_control_system()')
-endwal=$(sql 'SELECT pg_walfile_name(pg_current_wal_lsn())')
+endwal=000000010000000000000001
+[ "$(sql 'SELECT pg_is_in_recovery()')" = t ] || endwal=$(sql 'SELECT pg_walfile_name(pg_current_wal_lsn())')
 now=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
 printf '{{"backup_id":"%s","status":"DONE","timeline":%s,"systemid":"%s","end_wal":"%s","end_time_iso":"%s","xlog_segment_size":16777216}}' "$id" "$timeline" "$system" "$endwal" "$now" > "$target/backup.json"
 "#,
@@ -329,6 +355,7 @@ impl Rig {
                 timing,
                 prefetch,
                 data_events: sink.post(),
+                replication: sink.replication(),
             },
             running,
         );

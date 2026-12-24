@@ -356,6 +356,8 @@ pub trait Machine: Send + Sync + 'static {
     fn archive_command(&self, database: &str) -> String;
     /// The Linux user that reaches the databases as the agent role: the node's root.
     fn agent_user(&self) -> String;
+    /// The Linux user of the gateway, who streams to a standby as the replication role.
+    fn gateway_user(&self) -> String;
     /// `/run/pgcf/<id>`: owned by the database's user, readable by the gateway's group, mode 0750.
     /// It is gone after a boot, so the agent makes it for every database when it starts.
     fn prepare_socket_directory(&self, database: &str, account: &Account) -> io::Result<()>;

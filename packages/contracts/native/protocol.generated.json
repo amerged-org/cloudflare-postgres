@@ -55,6 +55,7 @@
     "nodeRouteKeyDomain": "pgcf-route-key/v2\n",
     "replicationGrantPrefix": "r1",
     "replicationGrantSignatureDomain": "pgcf-replication/r1\n",
+    "replicationGrantHeader": "x-pgcf-replication-grant",
     "replicationPath": "/replication",
     "replicationRole": "pgcf_replica",
     "replicationApplication": "pgcf_standby"

@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Replication over two agents with real PostgreSQL servers that share one archive: what D1 would
+//! decide is written into their pages by hand.
+use super::{
+    Db, Phase,
+    testing::{Rig, eventually, new_entry_json},
+};
+use crate::{
+    link::Order,
+    machine::Machine,
+    node_link::contract_valid,
+    postgres::{self, Session},
+};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const REPLICA: &str = "op_rrrrrrrrrrrrrrrrrrrr";
+const EXPIRES: &str = "2099-01-01T00:00:00.000Z";
+
+struct Pair {
+    a: Rig,
+    b: Rig,
+    id: String,
+    /// The entry of the primary, which each step changes and applies.
+    primary: Value,
+    looks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl Drop for Pair {
+    fn drop(&mut self) {
+        for look in &self.looks {
+            look.abort();
+        }
+    }
+}
+
+fn looks(rig: &Rig) -> tokio::task::JoinHandle<()> {
+    let core = rig.core.clone();
+    tokio::spawn(async move {
+        loop {
+            core.replication_pass().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+fn primary_part(epoch: u64, synchronous: bool) -> Value {
+    json!({"role": "primary", "operation": REPLICA, "epoch": epoch, "synchronous": synchronous})
+}
+/// The entry of a standby of `of`, in storage generation `storage`.
+fn standby_of(of: &Value, storage: u64, epoch: u64, backup_id: &Value) -> Value {
+    let id = of["id"].as_str().unwrap();
+    let mut db = of.clone();
+    db.as_object_mut().unwrap().remove("origin");
+    db["generation"] = json!(of["generation"].as_u64().unwrap() + 1);
+    db["storage_generation"] = json!(storage);
+    db["archive"]["path"] = json!(format!("s3://pgcf-eu/eu-dev/{id}/g{storage}-{REPLICA}"));
+    db["replication"] = json!({
+        "role": "standby", "operation": REPLICA, "epoch": epoch,
+        "source": {"database_id": id, "path": of["archive"]["path"], "backup_id": backup_id,
+            "credential": {"id": "crd_rrrrrrrrrrrrrrrrrrrr", "expires_at": EXPIRES}},
+        "stream": {"url": "https://edge.example.com/replication", "grant": "r1.a.b"},
+    });
+    db
+}
+async fn apply(rig: &Rig, db: &Value, orders: Vec<Order>) {
+    rig.core.apply(&Rig::page(vec![db.clone()], orders)).await;
+}
+fn part(rig: &Rig, id: &str) -> Value {
+    let observation = rig.core.pending_observation(id).unwrap_or_default();
+    if !observation.is_null() {
+        let report = json!({"observed_at": EXPIRES, "databases": [observation], "orders": []});
+        assert!(
+            contract_valid("NodeObservationReport", &report),
+            "{observation}"
+        );
+    }
+    observation["replication"].clone()
+}
+/// A client's session: its commits wait for the standby as every tenant's do.
+async fn client(rig: &Rig, id: &str) -> Session {
+    let session = postgres::connect(&rig.machine.layout().socket_directory(id), "postgres", id)
+        .await
+        .unwrap();
+    session.batch("SET synchronous_commit = on").await.unwrap();
+    session
+}
+async fn count(rig: &Rig, id: &str) -> i64 {
+    client(rig, id)
+        .await
+        .query("SELECT count(*) FROM writes", &[])
+        .await
+        .unwrap()[0]
+        .get(0)
+}
+
+impl Pair {
+    /// Two nodes that reach the same archive, and a database on the first.
+    async fn new(label: &str) -> Option<Self> {
+        let a = Rig::new(&format!("{label}-a")).await?;
+        let b = Rig::new(&format!("{label}-b")).await?;
+        let objects = a.fixture.store_directory().join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::os::unix::fs::symlink(&objects, b.fixture.store_directory().join("objects")).unwrap();
+        let mut primary = new_entry_json();
+        primary["sleep_after_seconds"] = Value::Null;
+        a.deliver(primary["archive"]["path"].as_str().unwrap(), "read_write");
+        let (entry, _) = a.create_from(&primary).await;
+        primary.as_object_mut().unwrap().remove("origin");
+        client(&a, &entry.id)
+            .await
+            .batch("CREATE TABLE writes (id int PRIMARY KEY); INSERT INTO writes VALUES (0)")
+            .await
+            .unwrap();
+        let looks = vec![looks(&a), looks(&b)];
+        Some(Self {
+            a,
+            b,
+            id: entry.id,
+            primary,
+            looks,
+        })
+    }
+    fn socket(rig: &Rig, id: &str) -> std::path::PathBuf {
+        rig.machine
+            .layout()
+            .socket_directory(id)
+            .join(".s.PGSQL.5432")
+    }
+    /// Makes `to` the synchronous standby of `from`, whose entry is `self.primary`, and gives the
+    /// standby's entry.
+    async fn replicate(&mut self, back: bool, storage: u64, epoch: u64) -> Value {
+        let id = self.id.clone();
+        let mut primary = self.primary.clone();
+        primary["replication"] = primary_part(epoch, false);
+        let (from, to) = self.nodes(back);
+        apply(from, &primary, vec![]).await;
+        let db = from.core.db(&id);
+        eventually(60, "the primary to be able to stream", || {
+            part(from, &id)["restart_pending"] == false && db.phase() == Phase::Ready
+        })
+        .await;
+        let backup = db.state().unwrap().backup.unwrap().backup_id;
+        let standby = standby_of(&self.primary, storage, epoch, &json!(backup));
+        let source = self.primary["archive"]["path"].as_str().unwrap();
+        to.deliver(source, "read_only");
+        to.deliver(standby["archive"]["path"].as_str().unwrap(), "read_write");
+        to.sink.reach(Some(Self::socket(from, &id)));
+        apply(to, &standby, vec![]).await;
+        let follower = to.core.db(&id);
+        eventually(90, "the standby to stream and to have its backup", || {
+            assert_ne!(
+                follower.phase(),
+                Phase::Error,
+                "{:?}",
+                follower.view().error
+            );
+            part(to, &id)["streaming"] == true
+                && follower.state().is_some_and(|s| s.backup.is_some())
+        })
+        .await;
+        primary["replication"] = primary_part(epoch + 1, true);
+        apply(from, &primary, vec![]).await;
+        eventually(60, "the primary to be synchronous", || {
+            part(from, &id)["synchronous"] == true
+        })
+        .await;
+        self.primary = primary;
+        standby
+    }
+    fn nodes(&self, back: bool) -> (&Rig, &Rig) {
+        if back {
+            (&self.b, &self.a)
+        } else {
+            (&self.a, &self.b)
+        }
+    }
+}
+
+/// The next entry of a standby that is told to promote.
+fn promoted(standby: &Value, epoch: u64, end: Option<Value>) -> Value {
+    let mut db = standby.clone();
+    db["generation"] = json!(db["generation"].as_u64().unwrap() + 1);
+    db["replication"]["epoch"] = json!(epoch);
+    db["replication"]["promote"] = json!({"operation": "op_pppppppppppppppppppp"});
+    if let Some(end) = end {
+        db["replication"]["promote"]["end"] = end;
+    }
+    db
+}
+fn serving(mut db: Value) -> Value {
+    db.as_object_mut().unwrap().remove("replication");
+    db
+}
+async fn ready(db: &Arc<Db>, what: &str) {
+    eventually(90, what, || {
+        assert_ne!(db.phase(), Phase::Error, "{:?}", db.view().error);
+        db.phase() == Phase::Ready
+    })
+    .await;
+}
+
+/// The whole life: a standby is built, every acknowledged write is on it, a primary that is cut
+/// off acknowledges nothing, the fenced primary's standby serves all of them, the old node
+/// rejoins from the promoted generation's own archive, and a planned switchover brings it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back() {
+    let Some(mut pair) = Pair::new("ha").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    let standby = pair.replicate(false, 2, 1).await;
+    let (on_a, on_b) = (pair.a.core.db(&id), pair.b.core.db(&id));
+    assert_eq!(on_b.phase(), Phase::Standby);
+
+    // A client writes one row after another and notes what was acknowledged.
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let session = client(&pair.a, &id).await;
+        let (acknowledged, stop) = (acknowledged.clone(), stop.clone());
+        tokio::spawn(async move {
+            for id in 1.. {
+                if stop.load(Ordering::SeqCst)
+                    || session
+                        .batch(&format!("INSERT INTO writes VALUES ({id})"))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                acknowledged.lock().unwrap().push(id);
+            }
+        })
+    };
+    let written = || acknowledged.lock().unwrap().len();
+    eventually(30, "some writes", || written() > 200).await;
+
+    // The nodes lose each other: the primary stops acknowledging, and says why.
+    pair.b.sink.reach(None);
+    eventually(30, "the primary to miss its standby", || {
+        part(&pair.a, &id)["stream"] == "absent"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = written();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        written(),
+        held,
+        "a write was acknowledged without its standby"
+    );
+
+    // The page alone never makes a second writer: without the order the standby stays one.
+    assert_eq!(on_b.phase(), Phase::Standby);
+
+    // D1 fences the old primary, has its answer, and then orders the promotion.
+    let fence = format!("op_{}", "f".repeat(20));
+    pair.a
+        .core
+        .apply(&Rig::page(
+            vec![],
+            vec![Order::Superseded {
+                operation: fence.clone(),
+                database: id.clone(),
+                storage_generation: 1,
+                remove_volume: false,
+            }],
+        ))
+        .await;
+    eventually(30, "the old primary to be fenced", || {
+        pair.a.core.pending_order(&fence).is_some()
+    })
+    .await;
+    assert_eq!(pair.a.core.pending_order(&fence).unwrap()["status"], "done");
+    assert_eq!(on_a.phase(), Phase::Retired);
+    assert!(!pair.a.machine.unit(&id).await.unwrap().active.awake());
+    stop.store(true, Ordering::SeqCst);
+    let _ = writer.await;
+    let order = promoted(&standby, 3, None);
+    apply(&pair.b, &order, vec![]).await;
+    ready(&on_b, "the promotion").await;
+    let session = client(&pair.b, &id).await;
+    let rows = session
+        .query("SELECT id FROM writes ORDER BY id", &[])
+        .await
+        .unwrap();
+    let rows: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+    let lost: Vec<i32> = acknowledged
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|id| rows.binary_search(id).is_err())
+        .collect();
+    assert!(lost.is_empty(), "lost acknowledged writes: {lost:?}");
+    session
+        .batch("INSERT INTO writes VALUES (1000000)")
+        .await
+        .unwrap();
+    let observation = pair.b.observed(&id, "ready").await;
+    assert_eq!(observation["storage_generation"], 2);
+    assert!(observation.get("replication").is_none());
+
+    // The old primary never comes back, whatever its page says.
+    let stale = pair.primary.clone();
+    apply(&pair.a, &stale, vec![]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(on_a.phase(), Phase::Retired);
+
+    // The old node rejoins as the standby of the new primary, built from the archive of the
+    // promoted generation.
+    pair.primary = serving(order);
+    let rows = count(&pair.b, &id).await;
+    let standby = pair.replicate(true, 3, 4).await;
+    client(&pair.b, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (1000001)")
+        .await
+        .unwrap();
+
+    // A planned switchover: the primary proves its sleep, and the standby takes over at its end.
+    let turn = format!("op_{}", "v".repeat(20));
+    let primary = pair.primary.clone();
+    apply(
+        &pair.b,
+        &primary,
+        vec![Order::Move {
+            operation: turn.clone(),
+            database: id.clone(),
+            storage_generation: 2,
+        }],
+    )
+    .await;
+    eventually(60, "the primary to sleep", || {
+        pair.b.core.pending_order(&turn).is_some()
+    })
+    .await;
+    assert_eq!(
+        pair.b.core.pending_order(&turn).unwrap()["status"],
+        "done",
+        "{:?}",
+        pair.b.core.pending_order(&turn)
+    );
+    let end = on_b.state().unwrap().record.expect("a proven sleep");
+    // It holds its wakes while the switchover is open.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(on_b.phase(), Phase::Asleep);
+    apply(
+        &pair.a,
+        &promoted(&standby, 6, Some(serde_json::to_value(end).unwrap())),
+        vec![],
+    )
+    .await;
+    ready(&on_a, "the switchover").await;
+    assert_eq!(count(&pair.a, &id).await, rows + 1);
+}
+
+/// A standby that does not hold the proven end of its primary refuses for good, and a primary
+/// whose standby is withdrawn goes on alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_refuses_an_end_it_does_not_hold_and_a_withdrawn_one_frees_the_primary() {
+    let Some(mut pair) = Pair::new("ha-refuse").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    let standby = pair.replicate(false, 2, 1).await;
+    let on_b = pair.b.core.db(&id);
+    let identity = part(&pair.b, &id);
+    let end = json!({
+        "system_identifier": "7431215993172011234", "timeline": 1,
+        "checkpoint_lsn": identity["received_lsn"],
+        "last_archived_segment": "000000010000000000000001",
+        "proven_at": "2026-10-17T22:53:45.664Z",
+    });
+    let order = promoted(&standby, 3, Some(end));
+    apply(&pair.b, &order, vec![]).await;
+    eventually(30, "the refusal", || {
+        part(&pair.b, &id)["refusal"] == "identity_mismatch"
+    })
+    .await;
+    assert_eq!(part(&pair.b, &id)["epoch"], 3);
+    // The refusal is on disk: a restarted agent that still reads the order does not promote.
+    assert!(
+        on_b.state()
+            .unwrap()
+            .replication
+            .is_some_and(|held| held.refused.as_deref() == Some("identity_mismatch"))
+    );
+    assert_eq!(on_b.phase(), Phase::Standby);
+
+    // A lower epoch changes nothing: the primary stays synchronous and blocks.
+    pair.b.sink.reach(None);
+    let session = client(&pair.a, &id).await;
+    let mut stale = pair.primary.clone();
+    stale["replication"] = primary_part(1, false);
+    apply(&pair.a, &stale, vec![]).await;
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.batch("INSERT INTO writes VALUES (1)"),
+    )
+    .await;
+    assert!(blocked.is_err(), "acknowledged without a standby");
+    drop(session);
+    // So does a page that says nothing of the replica.
+    apply(&pair.a, &serving(pair.primary.clone()), vec![]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        pair.a
+            .core
+            .db(&id)
+            .state()
+            .unwrap()
+            .replication
+            .is_some_and(|held| held.synchronous)
+    );
+    // D1 withdraws the standby: the writes go on.
+    let mut withdrawn = pair.primary.clone();
+    withdrawn["replication"] = primary_part(3, false);
+    apply(&pair.a, &withdrawn, vec![]).await;
+    eventually(30, "the primary to go on alone", || {
+        part(&pair.a, &id)["epoch"] == 3 && part(&pair.a, &id)["synchronous"] == false
+    })
+    .await;
+    client(&pair.a, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (2)")
+        .await
+        .unwrap();
+}

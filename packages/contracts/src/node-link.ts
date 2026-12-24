@@ -1519,10 +1519,11 @@ export const NodeReplicationObservation = z.discriminatedUnion("role", [
     timeline: ProvenSleepRecord.shape.timeline,
     received_lsn: Lsn.nullable(),
     replayed_lsn: Lsn.nullable(),
-    /** A promotion this node refused: it does not hold what the order names. */
-    refusal: z
-      .enum(["wal_incomplete", "identity_mismatch", "promotion_failed"])
-      .optional(),
+    /**
+     * The promotion of this epoch was refused: the standby does not hold what the order's record
+     * proves. It is final for the epoch, so D1 may open the primary again.
+     */
+    refusal: z.enum(["wal_incomplete", "identity_mismatch"]).optional(),
   }),
 ]);
 export type NodeReplicationObservation = z.infer<

@@ -2763,11 +2763,7 @@
                       },
                       "refusal": {
                         "type": "string",
-                        "enum": [
-                          "wal_incomplete",
-                          "identity_mismatch",
-                          "promotion_failed"
-                        ]
+                        "enum": ["wal_incomplete", "identity_mismatch"]
                       }
                     },
                     "required": [

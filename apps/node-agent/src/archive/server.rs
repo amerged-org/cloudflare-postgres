@@ -40,8 +40,8 @@ const READ_BOUND: Duration = Duration::from_secs(2);
 /// agent's unit allows, so a burst from the databases cannot starve the agent of descriptors.
 const MAX_CONNECTIONS: usize = 256;
 /// Connections one uid holds at once. A database makes one archive call at a time (its `serial`
-/// lock), and PostgreSQL's archiver and recovery never ask in parallel, so two connections are
-/// the most a legitimate uid needs; four leave room for a retry that starts before the last ends.
+/// lock), and a standby one fetch beside it, so two connections are the most a legitimate uid
+/// needs; four leave room for a retry that starts before the last ends.
 const MAX_CONNECTIONS_PER_UID: usize = 4;
 /// How much of a failed job's stderr goes to the log.
 const LOGGED_STDERR: usize = 400;
@@ -124,6 +124,9 @@ struct Entry {
     /// archiver and recovery ask one after the other, so a second call is a client that gave up
     /// on the first, or a process of the database that wants the node's slots.
     serial: tokio::sync::Mutex<()>,
+    /// The same for the fetches of a standby, which archives what it receives while its recovery
+    /// asks for more: each of the two has its own turn.
+    fetching: tokio::sync::Mutex<()>,
     /// When the current run of failed archive calls began (Unix milliseconds).
     failing_since_ms: Mutex<Option<i64>>,
     fetch_status: Arc<FetchStatus>,
@@ -133,13 +136,15 @@ struct Entry {
 impl Entry {
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
-        // serial permits one active handler, so notify_one's retained permit also closes the
-        // race between that handler checking the flag and registering its await.
-        self.cancelled.notify_one();
+        self.cancelled.notify_waiters();
     }
     async fn cancellation(&self) {
+        // Registered before the flag is read: a retirement in between wakes it.
+        let cancelled = self.cancelled.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
         if !self.retired.load(Ordering::SeqCst) {
-            self.cancelled.notified().await;
+            cancelled.await;
         }
     }
 }
@@ -172,6 +177,7 @@ impl Table {
         let entry = Arc::new(Entry {
             registration,
             serial: tokio::sync::Mutex::new(()),
+            fetching: tokio::sync::Mutex::new(()),
             failing_since_ms: Mutex::new(None),
             fetch_status: fetch_status.clone(),
             retired: AtomicBool::new(false),
@@ -207,6 +213,7 @@ impl Table {
         for entry in &entries {
             // A late clone that has not acquired serial yet sees retired before invoking a job.
             let _drained = entry.serial.lock().await;
+            let _fetched = entry.fetching.lock().await;
         }
         // Keep tracking until all waits finish: if this future is cancelled, a retry must still
         // find its active handlers. Remove only this snapshot, never a newer retirement.
@@ -394,7 +401,11 @@ impl Server {
         };
         // Not waited for: a waiting call would hold a connection for as long, and PostgreSQL asks
         // again.
-        let Ok(_call) = entry.serial.try_lock() else {
+        let turn = match request {
+            Request::Fetch { .. } => &entry.fetching,
+            Request::Archive { .. } => &entry.serial,
+        };
+        let Ok(_call) = turn.try_lock() else {
             return Reply::Failed(Some("agent_busy"));
         };
         if entry.retired.load(Ordering::SeqCst) {

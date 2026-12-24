@@ -178,6 +178,7 @@ impl Cluster {
             max_connections: 25,
             archive_timeout_seconds: 60,
             archive_command,
+            replicated: false,
         })
         .expect("settings");
         let data = self.layout.data(&self.id);

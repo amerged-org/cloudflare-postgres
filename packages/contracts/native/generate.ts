@@ -33,6 +33,7 @@ import {
 } from "../src/route-token.ts";
 import {
   REPLICATION_APPLICATION,
+  REPLICATION_GRANT_HEADER,
   REPLICATION_GRANT_LIFETIME_SECONDS,
   REPLICATION_GRANT_MAX_LENGTH,
   REPLICATION_GRANT_PREFIX,
@@ -152,6 +153,7 @@ const contract = {
     nodeRouteKeyDomain: ROUTE_TOKEN_NODE_KEY_DOMAIN,
     replicationGrantPrefix: REPLICATION_GRANT_PREFIX,
     replicationGrantSignatureDomain: REPLICATION_GRANT_SIGNATURE_DOMAIN,
+    replicationGrantHeader: REPLICATION_GRANT_HEADER,
     replicationPath: REPLICATION_PATH,
     replicationRole: REPLICATION_ROLE,
     replicationApplication: REPLICATION_APPLICATION,

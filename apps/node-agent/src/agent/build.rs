@@ -143,7 +143,7 @@ fn archive_is_free_or_own(backups: &[facts::Backup], local: Option<&str>) -> boo
 }
 
 /// What the entry sets a database's unit and volume to.
-fn resources(entry: &Entry) -> state::Resources {
+pub(super) fn resources(entry: &Entry) -> state::Resources {
     state::Resources {
         memory_mib: entry.memory_mib,
         cpu_millicores: entry.cpu_millicores,
@@ -241,6 +241,15 @@ impl<M: Machine> Core<M> {
     ) -> Result<(Configuration, String), Error> {
         let socket = self.layout().socket_directory(&entry.id);
         let archive_command = self.machine.archive_command(&entry.id);
+        // What the node holds of D1's decision counts, not only the page: a synchronous primary
+        // is synchronous from its first commit after any start.
+        let held = self
+            .db(&entry.id)
+            .view()
+            .state
+            .as_ref()
+            .and_then(|state| state.replication.clone());
+        let replicated = entry.replication.is_some() || held.is_some();
         let conf = settings::postgresql_conf(&Settings {
             socket_directory: &socket,
             memory_mib: entry.memory_mib,
@@ -248,15 +257,25 @@ impl<M: Machine> Core<M> {
             max_connections: entry.max_connections,
             archive_timeout_seconds: entry.archive_timeout_seconds,
             archive_command: Some(&archive_command),
+            replicated,
         })
         .ok_or("the settings cannot be written")?;
-        let ident = settings::pg_ident(&self.machine.agent_user(), &account.name)
+        let mut ident = settings::pg_ident(&self.machine.agent_user(), &account.name)
             .ok_or("the users cannot be written")?;
+        let mut hba = settings::PG_HBA.to_string();
+        if replicated {
+            ident.push_str(&settings::replication_ident(&self.machine.gateway_user()));
+            hba.insert_str(0, &settings::replication_hba());
+        }
+        let auto = match held {
+            Some(held) if held.synchronous => settings::synchronous_auto_conf(),
+            _ => settings::AUTO_CONF.to_string(),
+        };
         let files = [
             ("postgresql.conf", conf),
-            ("pg_hba.conf", settings::PG_HBA.to_string()),
+            ("pg_hba.conf", hba),
             ("pg_ident.conf", ident),
-            ("postgresql.auto.conf", settings::AUTO_CONF.to_string()),
+            ("postgresql.auto.conf", auto),
         ];
         let mut hash = Sha256::new();
         for (name, content) in &files {
@@ -461,12 +480,13 @@ impl<M: Machine> Core<M> {
     }
 
     /// A base backup of the running database into its archive, and its newest DONE backup of the
-    /// timeline it is on (plan 7.6). A backup counts only when `backup.info` says DONE.
+    /// timeline it is on (plan 7.6); a standby passes no timeline, since it follows its primary's
+    /// from its own last restartpoint on. A backup counts only when `backup.info` says DONE.
     pub(crate) async fn take_backup(
         &self,
         database: &crate::archive::job::Database,
         store: &Store,
-        timeline: u32,
+        timeline: Option<u32>,
     ) -> Result<state::Backup, &'static str> {
         let credential = self
             .credentials
@@ -499,11 +519,11 @@ impl<M: Machine> Core<M> {
             .flatten()
             .ok_or_else(|| build_failed!())?;
         facts::newest_done(&backups)
-            .filter(|backup| backup.timeline == timeline)
+            .filter(|backup| timeline.is_none_or(|timeline| backup.timeline == timeline))
             .and_then(|backup| {
                 Some(state::Backup {
                     backup_id: backup.backup_id.clone(),
-                    timeline,
+                    timeline: backup.timeline,
                     completed_at: facts::timestamp(backup.completed_at_ms?),
                 })
             })
@@ -575,7 +595,11 @@ impl<M: Machine> Core<M> {
                 .ok_or("archive_unusable")?;
             let volume = Self::volume_id(entry).ok_or("backup_failed")?;
             let backup = self
-                .take_backup(&self.job_database(&volume, &account.name), &store, timeline)
+                .take_backup(
+                    &self.job_database(&volume, &account.name),
+                    &store,
+                    Some(timeline),
+                )
                 .await?;
             self.save_state(db, |state| state.backup = Some(backup))
                 .map_err(|_| "backup_failed")
@@ -633,7 +657,14 @@ impl<M: Machine> Core<M> {
             });
             return Err(error);
         }
-        if self.waits_for_credential(db, entry, &origin) {
+        let source = match &origin {
+            Origin::Create | Origin::Rehydrate(_) => None,
+            Origin::Restore(source)
+            | Origin::Move(source, _)
+            | Origin::Replace(source, _, _)
+            | Origin::ReplaceRollback(source, _, _, _) => Some(source),
+        };
+        if self.waits_for_credential(db, entry, source) {
             return Err("credential_not_delivered");
         }
         self.set(db, |view| {
@@ -750,7 +781,12 @@ impl<M: Machine> Core<M> {
     /// Whether the build waits for an archive credential (its own, or its source's) that has not
     /// been delivered, and has not waited for it for `Timing::credential_wait` yet. Past that wait
     /// the build is begun, and fails with `archive_unusable` like any build without its archive.
-    fn waits_for_credential(&self, db: &Db, entry: &Entry, origin: &Origin) -> bool {
+    pub(super) fn waits_for_credential(
+        &self,
+        db: &Db,
+        entry: &Entry,
+        source: Option<&Source>,
+    ) -> bool {
         // An endpoint is shared by the scopes of its archive path. In particular, a retained
         // source writer credential does not supply the read-only credential of its replacement.
         let usable = |path: &str, access| {
@@ -758,15 +794,7 @@ impl<M: Machine> Core<M> {
                 .is_some_and(|store| self.credentials.get(&store.scope, unix_seconds()).is_ok())
         };
         let delivered = usable(&entry.archive_path, Access::ReadWrite)
-            && match origin {
-                Origin::Create | Origin::Rehydrate(_) => true,
-                Origin::Restore(source)
-                | Origin::Move(source, _)
-                | Origin::Replace(source, _, _)
-                | Origin::ReplaceRollback(source, _, _, _) => {
-                    usable(&source.path, Access::ReadOnly)
-                }
-            };
+            && source.is_none_or(|source| usable(&source.path, Access::ReadOnly));
         let now = super::now_ms();
         let wait = i64::try_from(self.timing.credential_wait.as_millis()).unwrap_or(i64::MAX);
         let mut view = db.view();
@@ -796,7 +824,7 @@ impl<M: Machine> Core<M> {
     /// (no credential for its archive had arrived, so `begin_state` never ran) finds the files of
     /// the generation the database is served from: a move target on the node of its source. They
     /// are the source's proof and stay. `true` when they were removed.
-    fn forget_state(&self, id: &str, storage_generation: u64) -> bool {
+    pub(super) fn forget_state(&self, id: &str, storage_generation: u64) -> bool {
         let files = self.files(id);
         match files.load() {
             Ok(Some(state)) if state.storage_generation == storage_generation => {
@@ -811,7 +839,7 @@ impl<M: Machine> Core<M> {
     /// files the user owns: the user, and its uid, go only with the database's last volume. The
     /// restore executor has abandoned its own build already (`Host::abandon`); doing it again
     /// finds nothing.
-    async fn abandon_build(&self, entry: &Entry) {
+    pub(super) async fn abandon_build(&self, entry: &Entry) {
         let _ = self.machine.stop(&entry.id).await;
         self.admission.stopped(&entry.id);
         self.table.remove(&entry.id);
@@ -841,7 +869,7 @@ impl<M: Machine> Core<M> {
     /// The state file of a build that begins: a new generation, or the one a crash or a restart of
     /// the agent left behind. `true` for the latter: the build was begun before, and what it left
     /// on the node is not trusted.
-    fn begin_state(&self, db: &Db, entry: &Entry) -> Result<bool, &'static str> {
+    pub(super) fn begin_state(&self, db: &Db, entry: &Entry) -> Result<bool, &'static str> {
         let held = self.files(&db.id).load().map_err(|_| build_failed!())?;
         let held = held.filter(|state| state.storage_generation == entry.storage_generation);
         let resumed = held.is_some();
@@ -856,7 +884,11 @@ impl<M: Machine> Core<M> {
     /// Creates the user, the volume and its directories: the same for every origin. The size of
     /// the new filesystem is read into the view (`read_filesystem`), so that the observation of
     /// the database that this build ends with tells it.
-    async fn provision(&self, db: &Db, entry: &Entry) -> Result<(Account, VolumeId), &'static str> {
+    pub(super) async fn provision(
+        &self,
+        db: &Db,
+        entry: &Entry,
+    ) -> Result<(Account, VolumeId), &'static str> {
         let id = &entry.id;
         let volume = Self::volume_id(entry).ok_or_else(|| build_failed!())?;
         let account = self
@@ -993,7 +1025,9 @@ impl<M: Machine> Core<M> {
         drop(session);
         let timeline = u32::try_from(identity.timeline).map_err(|_| build_failed!())?;
         // Ready only when the first base backup is DONE.
-        let backup = self.take_backup(&job_database, &store, timeline).await?;
+        let backup = self
+            .take_backup(&job_database, &store, Some(timeline))
+            .await?;
         self.save_state(db, |state| {
             state.built = true;
             state.roles = applied.revisions;
@@ -1288,7 +1322,7 @@ impl<M: Machine> Core<M> {
         .await
         .map_err(|_| "archive_unusable")??;
         let backup = self
-            .take_backup(&database, &store, restored.timeline)
+            .take_backup(&database, &store, Some(restored.timeline))
             .await?;
         let applied = host
             .applied
@@ -1377,6 +1411,7 @@ impl<M: Machine> Core<M> {
             store: &store,
             upload_log: &upload_log,
             operation: &entry.operation,
+            standby: false,
             resumed,
         };
         // A failure is the executor's abandoned build: stopped, volume and user gone (`build`).
