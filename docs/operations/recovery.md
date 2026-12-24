@@ -365,7 +365,7 @@ wait for the other node, except those of a session that sets `synchronous_commit
 
 - **Start:** `POST /v1/databases/{id}/replica` with `{"standby_node_id":"<node>"}`.
 - **Watch:** `GET /v1/databases/{id}/replica`. Only in the status `synchronous`
-  may the standby take over, and only when you start it: Cloudflare never does. `primary` and `standby` are what the nodes said last (the
+  may the standby take over. You start that, or Cloudflare does where you [consented](#automatic-switchovers). `primary` and `standby` are what the nodes said last (the
   lag, the timeline, since when the standby is missing).
 - **Remove:** `DELETE /v1/databases/{id}/replica`. The standby's volume goes; its archive goes after
   the recovery window.
@@ -373,12 +373,41 @@ wait for the other node, except those of a session that sets `synchronous_commit
 **Maintenance of a node.** The API refuses the cycle while the node has a part in a replica.
 
 1. For each database whose primary is on the node: `POST …/replica/switchover`, and wait for
-   `promoted`. Sessions end once and reconnect.
+   `promoted`, or let a [handover](#automatic-switchovers) do it. Sessions end once and reconnect.
 2. For each database whose standby is on the node: `DELETE …/replica`, and wait for `removed`.
 3. Run the [maintenance cycle](#node-maintenance-cycle), then start the replicas again. Until they are
    `synchronous` these databases have no failover.
 
-**The primary's node fails.** A silent node is not a proof: look at the provider's status first.
+### Automatic switchovers
+
+Off for every replica. `PUT /v1/databases/{id}/replica/automation` with
+`{"maintenance":true,"pressure":false}` sets both consents of the running replica; they end with it.
+Cloudflare then starts the switchover you could start, which loses no acknowledged write, and never a
+failover. `GET …/replica` shows the consents, what the automation waits for and why it halted.
+
+- **`maintenance`: a handover window.** `POST /v1/nodes/{id}/handover` with
+  `{"expected_node_uid":"<uid>","not_before":"<time>","not_after":"<time>"}` hands over the databases that
+  the node leads and that consented, one at a time. The window lasts 20 minutes to 24 hours. `GET` shows
+  each database and what it waits for; `DELETE` cancels, and a switchover that already runs ends by itself.
+  `done` means that no consenting database is left on the node. Under `remaining` it counts what you still
+  do before the maintenance cycle: databases without the consent, standbys to remove, and databases
+  without a replica, which the cycle takes down.
+- **`pressure`: the region's action thresholds.** It needs a `capacity_alert_policy` with action
+  thresholds. When the primary's node stays above one of them and the standby's node is below all, one
+  database is handed over; the next only after the pressure has lasted its whole persistence again.
+
+Neither ends a session for a busy database: one with an open transaction is asked again every 5
+minutes, and one that is never idle is not handed over. Switch it over by hand in a quiet moment.
+After a handover the database has no standby. Start a new replica and consent again.
+
+**`control_cron_step_failing` with `replica_automation_halted`**: a switchover was given up, and
+Cloudflare starts no further one for this replica. The primary serves, unless the replica is in
+`promoting` or `withdrawing` (table below). `automation.halted` in `GET …/replica` is the reason. Correct the cause
+and set the consents again. A handover that stopped is not resumed: schedule a new one.
+
+### When something fails
+
+**The primary's node fails.** Cloudflare decides nothing here, whatever the consents say. A silent node is not a proof: look at the provider's status first.
 Declare the node lost as [above](#lost-node). That alone promotes nothing. For each of its databases with
 a `synchronous` replica, choose:
 

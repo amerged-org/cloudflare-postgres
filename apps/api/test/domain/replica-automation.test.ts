@@ -679,6 +679,17 @@ it("runs one statement a minute while nobody consented", async () => {
   expect(statements).toBe(1);
 });
 
+it("is looked at by the cron while a handover is open, also when no replica is left", async () => {
+  expect(await runReplicas(env, Date.now())).toBe(false);
+  const f = await consenting();
+  await f.window();
+  await run("DELETE FROM database_replicas WHERE database_id=?", f.id);
+  expect(await runReplicas(env, Date.now())).toBe(true);
+  await f.automate();
+  expect((await f.handover()).status).toBe("done");
+  expect(await runReplicas(env, Date.now())).toBe(false);
+});
+
 it("keeps a node with a replica from its maintenance until the handover is through", async () => {
   const f = await consenting();
   const maintain = () =>

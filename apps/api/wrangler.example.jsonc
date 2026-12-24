@@ -62,7 +62,7 @@
     // verification and same-ID rehydration; keep compatible current/next releases during rollout.
     // NATIVE_REPLICATION_RELEASE_IDS: JSON array of signed releases whose agent and gateway know
     // replication (ULTRA plan 9.11). Unset, no database can get a replica. While one exists, its
-    // region takes only releases on this list.
+    // region takes only releases on this list. List only releases whose agent reports durable_hold.
     // NODE_SHELL_HOSTNAME: "true" also gives each node a shell hostname (pgcf-shell-<id>.<domain>) on
     // its Tunnel; any other value, or none (the default), gives none and removes the one a node has.
     // Keep it off until Cloudflare Access guards the shell (scripts/operations/setup-access.ts

@@ -1277,17 +1277,20 @@ async function removeSources(env: Env, now: number): Promise<void> {
  * The runner of the minute cron: proofs that arrive without a report of either node, and bounds. It
  * fails after its work while a replica does not become synchronous, a turn does not end, or the
  * primary's node is lost and nobody has decided on the failover, so that `control_cron_step_failing` tells the operator.
+ *
+ * False: nothing is replicated and no handover is open, so the automation has nothing to look at
+ * either. The two steps share this one statement, because the cron has none to spare.
  */
-export async function runReplicas(env: Env, now: number): Promise<void> {
-  // One statement while no database is replicated.
+export async function runReplicas(env: Env, now: number): Promise<boolean> {
   const open = (
     await env.DB.prepare(
-      "SELECT operation,completed_at FROM database_replicas WHERE completed_at IS NULL OR (status='promoted' AND source_removed_at IS NULL) ORDER BY operation",
-    ).all<{ operation: string; completed_at: string | null }>()
+      "SELECT operation,completed_at FROM database_replicas WHERE completed_at IS NULL OR (status='promoted' AND source_removed_at IS NULL) UNION ALL SELECT NULL,NULL FROM node_handovers WHERE completed_at IS NULL ORDER BY operation",
+    ).all<{ operation: string | null; completed_at: string | null }>()
   ).results;
-  if (open.length === 0) return;
+  if (open.length === 0) return false;
   for (const row of open)
-    if (row.completed_at === null) await advanceAll(env, row.operation, now);
+    if (row.operation !== null && row.completed_at === null)
+      await advanceAll(env, row.operation, now);
   await removeSources(env, now);
   const stuck = await env.DB.prepare(
     `SELECT status FROM database_replicas WHERE completed_at IS NULL AND status_since<?
@@ -1298,4 +1301,5 @@ export async function runReplicas(env: Env, now: number): Promise<void> {
     .bind(iso(now - STUCK_MS))
     .first<ReplicaStatus>("status");
   if (stuck) throw new Error(`replica_${stuck}_stuck`);
+  return true;
 }

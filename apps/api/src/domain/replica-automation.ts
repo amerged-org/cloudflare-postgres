@@ -469,7 +469,7 @@ export async function runReplicaAutomation(
   env: Env,
   now: number,
 ): Promise<void> {
-  // One statement while nobody consented to anything.
+  // One statement while nobody consented to anything, and none while nothing is replicated (`runCron`).
   const work = (await env.DB.prepare(
     `SELECT EXISTS(SELECT 1 FROM node_handovers WHERE completed_at IS NULL) handovers,
       EXISTS(SELECT 1 FROM database_replicas WHERE completed_at IS NULL AND automatic_pressure=1) pressure,
