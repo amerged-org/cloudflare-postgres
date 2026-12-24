@@ -164,7 +164,7 @@ fn observation_rules(report: &Value) -> bool {
 /// `NodeDatabaseObservation`: a ready database names its unit's instance and has a DONE base
 /// backup; a database is asleep exactly with its proven-sleep record and in error exactly with its
 /// error; a refused sleep and the fate of roles belong to a ready database, which names each role
-/// once; and the record's system identifier fits 64 bits.
+/// once; exactly a standby reports a standby's part; and the record's system identifier fits 64 bits.
 fn database_observation_rules(db: &Value) -> bool {
     let ready = db["state"] == "ready";
     let has = |field: &str| db.get(field).is_some();
@@ -173,6 +173,7 @@ fn database_observation_rules(db: &Value) -> bool {
         && (!ready || !db["backup"].is_null())
         && (db["state"] == "asleep") == !db["proven_sleep"].is_null()
         && (db["state"] == "error") == has("error")
+        && (db["state"] == "standby") == (db["replication"]["role"] == "standby")
         && (!has("refusal") || ready)
         && (!has("roles")
             || (ready && {
@@ -421,6 +422,7 @@ fn page_rules(page: &Value) -> bool {
             || !origin_valid(&db["origin"], id, storage)
             || (db["origin"]["kind"] == "rehydrate" && db["cold_snapshot_pending"] != true)
             || !roles_valid(db)
+            || !replication_valid(db, id, storage)
         {
             return false;
         }
@@ -455,6 +457,21 @@ fn page_rules(page: &Value) -> bool {
         }
     }
     true
+}
+
+/// A standby is built from this database's earlier generation and has no other origin.
+fn replication_valid(db: &Value, id: &str, storage: u64) -> bool {
+    let replication = &db["replication"];
+    if replication["role"] != "standby" {
+        return true;
+    }
+    let source = &replication["source"];
+    db["origin"].is_null()
+        && source["database_id"] == id
+        && source["path"]
+            .as_str()
+            .and_then(archive_path)
+            .is_some_and(|path| path.database == id && path.generation < storage)
 }
 
 /// A restore reads another database; a move reads this database's earlier generation to its end

@@ -1739,7 +1739,7 @@ This is why option C was chosen: Kubernetes, CNPG and the pool caused most of th
 
 - **Budget enforcement, compute autoscaling and branching.** Integrators call suspend and resume themselves (AGENTS.md line 12).
 - **VM-level isolation.** Contabo VPS have no KVM.
-- **Automatic high availability.** A region has one node until EU2 is approved. A lost node is replaced by restores from R2.
+- **High availability by default.** A region has one node until EU2 is approved, and a lost node is replaced by restores from R2. Replication of a chosen database exists in the code (9.11) and needs a second node in the region.
 - **Automatic rebalancing between nodes.** It comes after go-live. Moves themselves exist from the start.
 
 ---
@@ -3101,6 +3101,43 @@ The daily encrypted D1 export stays:
 Deleted: the etcd part, and the hold that waited while a fleet patch was unfinished.
 
 The nightly export blocks D1 for about 4 s (*measured (EU1)*). A wake whose admission snapshot is cached in its `DatabaseActor` is answered without D1, but the Actor reads D1 inside `blockConcurrencyWhile` gates that hold its other events (publishing the snapshot, `claimWake`), and a wake without a snapshot reads D1 first, so a stalled D1 can hold the wakes of a database; G6 measures it.
+
+### 9.11 Replication inside a region
+
+An administrator can give one database a **standby** on another node of its region, so that the node's maintenance or loss does not take the database down for the length of a restore. It is off for every database until `POST /v1/databases/{id}/replica` names a node. Built and tested locally; no replica runs in production, because each region has one node.
+
+**What it is for.** Only a database that never sleeps can have one. A database that sleeps has its proven sleep in R2 and is moved (9.5). The standby has the database's memory, CPU and storage on its node, which placement counts, and it is never metered as the customer's usage; its WAL and daily base backups in R2 are the platform's cost.
+
+**How it runs.**
+- The standby is built from the newest base backup in R2 as a new storage generation with an archive path of its own (7.2). It then streams.
+- PostgreSQL has no network. Its WAL receiver connects to a Unix socket of the agent, which carries the bytes over one WebSocket to the Edge (`/replication`); the Edge attaches the gateway of the primary's node through that node's Tunnel. The API signs a **grant** for the stream with the key of the primary's node: one replica operation, one storage generation, 24 h. The Edge and the gateway both verify it, the gateway also against its agent's table, and it admits nothing but the replication protocol of one role.
+- The standby archives what it receives into its own path and takes its own base backups, so that a promoted database is recoverable from its own archive.
+
+**D1 is the only right to promote.** One row (`database_replicas`) per replica holds a status and an epoch. Every step is a compare-and-set on both, and triggers refuse any other order of the steps. A node never acts on a lower epoch than it applied, and neither side ever promotes by itself.
+
+| Status | The primary's commits | A failover |
+| --- | --- | --- |
+| `building`, `degraded`, `removing` | wait for nobody | is refused |
+| `arming` | wait for the standby, not yet confirmed | is refused |
+| `synchronous` | wait for the standby's flush | may be started by an administrator |
+| `switching`, `fencing`, `promoting`, `withdrawing` | the primary is being stopped, or is stopped | is running |
+
+- **`synchronous`** is reached only when the primary reports, at the row's epoch, that its commits wait and that the standby has flushed everything written before that began. It is left by withdrawing the right to promote first, in the write that raises the epoch. The next page frees the primary.
+- **A primary that misses its standby** holds its commits. After 10 s it says so, D1 withdraws the standby (`degraded`), and the commits go on. A primary that also cannot reach Cloudflare holds them until it can.
+- **Fencing before promotion.** A standby is promoted only with one of three proofs: the primary's proven sleep, held by the open order of this very switchover; its node's report that it retired the storage generation, which it wrote to disk before it stopped the database; or the provider's confirmation that the node is powered off. Silence proves nothing. Without a proof the database stays down and the operator is alerted.
+- **Switchover** (`/replica/switchover`) loses no acknowledged write, whatever a session set: the primary stops cleanly, proves its last record, and the standby is promoted once it holds that record. The sleeping primary names the order that holds its sleep (`held_by`), and the step to the promotion looks at the order, the proof, the generation and the standby again in its own write. If the primary does not prove its sleep within 10 minutes, or the standby refuses, the primary serves on at a new epoch, so that a late proof counts for no later switchover.
+- **Failover** (`/replica/failover`): the primary is retired first, by its node or, after `mark-lost`, by the confirmed power-off. It cannot be taken back. It keeps every commit that waited for the standby, and **may lose a commit that did not wait**: PostgreSQL lets each session, role and database set `synchronous_commit` below `on`, and acknowledges a commit whose wait is cancelled, with a warning. Nothing outside PostgreSQL sees either, so no status claims that a database is protected, and the request has to state `accept_unconfirmed_commits`.
+- **Cloudflare starts no turn itself**, neither for a silent node nor for one that reports an error, and a declared loss alone promotes nothing. An automatic failover needs a commit boundary that no session can leave; stock PostgreSQL 18 has none, so it would need an extension of ours in the image. That is not built.
+- **An order to promote that was overtaken** promotes nothing. The standby keeps its replica operation, its epoch and a refusal on disk, ignores a page of another operation or a lower epoch, and looks at the newest page again right before it tells PostgreSQL. A standby that serves without an order is removed.
+- **After a promotion** the database keeps its ID and endpoint and takes the next generation. The old primary's volume goes once the new one has a base backup it took after the promotion; its archive goes after the recovery window. **Rejoining** is a new standby from the archive on the old node, never a rewind of the old volume.
+
+**What clients see.** Sessions end with the primary and reconnect. A statement whose answer was lost is uncertain and is never replayed (3.3). A deployment of the Edge or the gateway cuts the stream; commits wait until the standby has reconnected.
+
+**What it excludes.** While a replica runs, the API refuses with 409 a change of the database's resources, sleep time or size class, a move, an in-place restore, cold storage, and a maintenance cycle of either node. Between a promotion and the first base backup after it, the restore catalog offers no recovery point of the new timeline (7.7); the old primary's volume is kept until then.
+
+**Rollout.** The API sends a node its part only while its release is listed in `NATIVE_REPLICATION_RELEASE_IDS`, and a region with a replica takes no other release. An agent from before replication does not start with the state of a replicated database: remove the replicas before a node goes back below the first listed release. A gateway serves on over a release (9.3), and one from before replication would end its channel over a table that names a part, so that no database of the node had a writer. The agent therefore takes on a primary's first part only when the running gateway is the release's own, and says `gateway_pending` until then; the database serves on without a standby. So each node has one maintenance cycle after its first listed release and before its first replica.
+
+**Tested** with real PostgreSQL 18 servers under two agents: a failover under write load loses no commit that waited; the old primary is fenced before the promotion and never comes back; a partition holds the commits; a primary that went on alone is not synchronous again before the standby holds what it acknowledged meanwhile; rejoin and switchover back; a refused and a withdrawn promotion; an order to promote that is late, repeated after a restart, of another replica or taken back while the standby works on it; the stream through the agent's dialer, TLS and the real gateway, over the gateway's restart; a restart of both agents and a crash of either PostgreSQL; a node whose gateway is of an earlier release. With barman 3.21.0 and PostgreSQL 18.7 on Linux: a base backup of an idle standby, and a restore from the standby's archive over its promotion. Not tested: two real nodes through the live Edge, and the length of the interruption there.
 
 ---
 

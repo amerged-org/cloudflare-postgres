@@ -131,6 +131,7 @@ impl Unit {
             operation: format!("op_{}", "a".repeat(20)),
             mode: Mode::Running,
             route_revision: ROUTE_REVISION,
+            replication: None,
             writer: Some(Writer {
                 socket: cluster.socket().display().to_string(),
                 uid: std::fs::metadata(&cluster.data).unwrap().uid(),

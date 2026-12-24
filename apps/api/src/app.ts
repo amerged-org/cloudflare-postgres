@@ -71,6 +71,9 @@ export const DIAGNOSTIC_ROUTES = new Set([
   "/v1/infrastructure-backups/config",
   "/v1/databases/:id/move",
   "/v1/databases/:id/moves",
+  "/v1/databases/:id/replica",
+  "/v1/databases/:id/replica/switchover",
+  "/v1/databases/:id/replica/failover",
   "/v1/databases/:id/restore-in-place",
   "/v1/databases/:id/restores/in-place",
   "/v1/costs/node-facts",
@@ -330,6 +333,13 @@ export function createApp(): ApiApp {
       const mapped = httpError(error);
       return apiError(c, mapped.code, mapped.message);
     }
+    // The trigger of a write that a replicated database refuses (migration 0105), whichever it was.
+    if (error instanceof Error && error.message.includes("database_replicated"))
+      return apiError(
+        c,
+        "conflict",
+        "A database with a replica keeps its resources, its idle time and its node; remove the replica first",
+      );
     const cause = failureCause(error);
     if (cause) c.set("failureCause", cause);
     return apiError(c, "internal", "Internal server error");

@@ -293,10 +293,22 @@ function pendingColdSql(
        OR (c.target_node_id=${node}.id AND (${resource === "memory_mib" ? "c.phase='restoring'" : "c.phase IN('restoring','activating')"} OR (c.phase='failed' AND NOT EXISTS(SELECT 1 FROM lifecycle_orders l WHERE l.node_id=c.target_node_id AND l.database_id=c.database_id AND l.storage_generation=c.target_storage_generation AND l.type='superseded' AND l.remove_volume=1 AND l.result_status='done'))))
        ${resource === "storage_mib" ? `OR (c.target_node_id=${node}.id AND c.phase='succeeded' AND c.completed_at>${sampleAt})` : ""}),0)`;
 }
+/**
+ * The standbys a node builds: no sample shows them yet, and no database row names their node. It is
+ * added before the cold storage, whose expression is the deepest of the sum: D1 refuses a
+ * statement whose expressions nest more than 100 deep, and these guards are close to that.
+ */
+function pendingStandbySql(
+  node: string,
+  resource: "memory_mib" | "storage_mib",
+): string {
+  return `COALESCE((SELECT SUM(r.${resource}) FROM database_replicas s JOIN database_resources r ON r.database_id=s.database_id
+    WHERE s.standby_node_id=${node}.id AND s.status='building'),0)`;
+}
 function pendingMemorySql(node: string, sampleAt: string): string {
   return `(COALESCE((SELECT SUM(r.memory_mib) FROM databases d JOIN database_resources r ON r.database_id=d.id
    WHERE d.node_id=${node}.id AND d.deleted_at IS NULL AND d.placed_at>COALESCE(${sampleAt},'')),0)
-   +${pendingColdSql(node, "memory_mib", sampleAt)})`;
+   +${pendingStandbySql(node, "memory_mib")}+${pendingColdSql(node, "memory_mib", sampleAt)})`;
 }
 
 /**
@@ -309,7 +321,7 @@ function pendingStorageSql(node: string, sampleAt: string): string {
   return `COALESCE((SELECT SUM(r.storage_mib) FROM databases d JOIN database_resources r ON r.database_id=d.id
     WHERE d.node_id=${node}.id AND d.deleted_at IS NULL AND EXISTS(SELECT 1 FROM operations o WHERE o.database_id=d.id
       AND o.kind IN('database.create','database.restore','database.resize')
-      AND (o.status IN('pending','running') OR o.completed_at>${sampleAt}))),0)+${pendingColdSql(node, "storage_mib", sampleAt)}`;
+      AND (o.status IN('pending','running') OR o.completed_at>${sampleAt}))),0)+${pendingStandbySql(node, "storage_mib")}+${pendingColdSql(node, "storage_mib", sampleAt)}`;
 }
 
 /**

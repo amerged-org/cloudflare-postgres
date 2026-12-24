@@ -6,6 +6,7 @@ import {
   progressColdStorage,
   acknowledgeColdStorageCleanup,
 } from "./cold-storage.ts";
+import { progressReplicas } from "./database-replicas.ts";
 import { progressReplacements } from "./database-replacements.ts";
 import { isNodeFenced, recordOrderResults } from "./lifecycle-orders.ts";
 import { hintNode } from "./node-hints.ts";
@@ -43,6 +44,7 @@ export async function applyLifecycleObservations(
   await progressColdStorage(env, nodeId, report, now);
   await progressReplacements(env, nodeId, report, now);
   await progressMoves(env, nodeId, report, now);
+  await progressReplicas(env, nodeId, report, now);
   await recordRecoveryPoints(env.DB, nodeId, report, now);
   await recordReportedBackups(env, nodeId, report, now);
   return taken;
@@ -85,7 +87,9 @@ async function recordReportedBackups(
       env.DB.prepare(
         `SELECT d.id,d.region_id,d.archive_path,d.storage_generation,? AS backup_id,
           EXISTS(SELECT 1 FROM archive_backup_digests g WHERE g.archive_path=d.archive_path AND g.backup_id=?) AS recorded
-        FROM databases d WHERE d.id=? AND d.node_id=? AND d.storage_generation=?`,
+        FROM (SELECT id,region_id,archive_path,storage_generation,node_id FROM databases
+          UNION ALL SELECT database_id,region_id,archive_path,storage_generation,standby_node_id FROM database_replicas WHERE completed_at IS NULL) d
+        WHERE d.id=? AND d.node_id=? AND d.storage_generation=?`,
       ).bind(
         entry.backup_id,
         entry.backup_id,

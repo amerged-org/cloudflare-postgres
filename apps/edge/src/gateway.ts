@@ -87,9 +87,19 @@ export function accessHeaders(
 }
 
 /** The transport seam, selected by the live edge-to-region transport spike. */
-export async function connectGateway(
+export function connectGateway(
   region: GatewayRegion,
   token: string,
+  env: Env,
+  signal: AbortSignal,
+): Promise<WebSocket> {
+  return openGateway(region, { [ROUTE_TOKEN_HEADER]: token }, env, signal);
+}
+
+/** Opens a WebSocket to a gateway with the Edge's Access token and the `credential` header. */
+export async function openGateway(
+  region: GatewayRegion,
+  credential: Record<string, string>,
   env: Env,
   signal: AbortSignal,
 ): Promise<WebSocket> {
@@ -104,7 +114,7 @@ export async function connectGateway(
   const request = new Request(url, {
     headers: {
       Upgrade: "websocket",
-      [ROUTE_TOKEN_HEADER]: token,
+      ...credential,
       ...accessHeaders(region, env),
     },
     redirect: "manual",

@@ -168,5 +168,6 @@ erDiagram
 - [apps/api/migrations/0102_managed_extensions.sql:1](../../../apps/api/migrations/0102_managed_extensions.sql#L1)
 - [apps/api/migrations/0103_role_delete_reassign.sql:1](../../../apps/api/migrations/0103_role_delete_reassign.sql#L1)
 - [apps/api/migrations/0104_node_releases.sql:1](../../../apps/api/migrations/0104_node_releases.sql#L1)
+- [apps/api/migrations/0105_database_replicas.sql:1](../../../apps/api/migrations/0105_database_replicas.sql#L1)
 
 Freshness checks confirm the recorded source evidence and generated output. They do not establish live deployment or prove every semantic interpretation.

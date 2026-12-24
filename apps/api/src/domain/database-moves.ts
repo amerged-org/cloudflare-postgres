@@ -139,7 +139,7 @@ const liveNodeSql = `n.lost_at IS NULL AND NOT EXISTS(SELECT 1 FROM node_losses 
  * storage as a database of its own resources. The guard holds only while nothing else was
  * placed on the node meanwhile.
  */
-async function targetOpen(
+export async function targetOpen(
   env: Pick<Env, "NATIVE_EXTENDED_RESOURCES_RELEASE_IDS"> &
     ManagedExtensionsEnv,
   databaseId: string,
@@ -582,7 +582,7 @@ async function beginRestore(
 ): Promise<boolean> {
   const at = iso(now),
     staged = await env.DB.prepare(
-      "SELECT COALESCE(MAX(target_storage_generation),0) highest FROM database_moves WHERE database_id=?",
+      "SELECT COALESCE(MAX(g),0) highest FROM (SELECT target_storage_generation g FROM database_moves WHERE database_id=?1 UNION ALL SELECT storage_generation FROM database_replicas WHERE database_id=?1)",
     )
       .bind(database.id)
       .first<{ highest: number }>(),

@@ -224,6 +224,7 @@ impl<M: Machine> Core<M> {
             Phase::Asleep | Phase::Unproven => ("unproven", None),
             Phase::Error => ("error", Some(view.error.unwrap_or("build_failed"))),
             Phase::Deleted => ("deleted", None),
+            Phase::Standby => ("standby", None),
             // A wake under way and a retired generation have nothing to report.
             Phase::Starting | Phase::Retired => return None,
         };
@@ -243,6 +244,7 @@ impl<M: Machine> Core<M> {
         // API cannot accept it and initiate the forward rollback.
         let storage_generation = if state == "error"
             && (entry.replaces_storage()
+                || entry.standby().is_some()
                 || matches!(entry.origin, Some(super::Origin::Rehydrate(_))))
         {
             entry.storage_generation
@@ -302,6 +304,39 @@ impl<M: Machine> Core<M> {
             if let Some(refusal) = view.refusal {
                 observation["refusal"] = refusal.into();
             }
+        }
+        // A standby that has not been looked at has nothing to report, and a promoted one no part.
+        match (&view.replica.observation, state) {
+            (Some(part), "ready") if part["role"] == "primary" => {
+                observation["replication"] = part.clone();
+            }
+            (Some(part), "standby") if part["role"] == "standby" => {
+                observation["replication"] = part.clone();
+            }
+            (_, "standby") => return None,
+            // The sleep a switchover waits for names its order: a proof counts for no other.
+            (_, "asleep") => {
+                if let (Some(order), Some(held)) = (
+                    &view.moving,
+                    stored
+                        .and_then(|state| state.replication.as_ref())
+                        .filter(|held| !held.standby),
+                ) {
+                    observation["replication"] = json!({
+                        "role": "primary",
+                        "operation": held.operation,
+                        "epoch": held.epoch,
+                        "synchronous": false,
+                        "restart_pending": false,
+                        "gateway_pending": false,
+                        "held_by": order,
+                        "stream": "absent",
+                        "absent_since": null,
+                        "lag_bytes": null,
+                    });
+                }
+            }
+            _ => {}
         }
         if matches!(state, "ready" | "asleep") && Self::volume_id(entry).is_some() {
             // The size of the filesystem goes with every ready and asleep: Cloudflare ends a resize
@@ -363,7 +398,7 @@ impl<M: Machine> Core<M> {
                 || view
                     .entry
                     .as_ref()
-                    .is_some_and(|entry| entry.origin.is_some());
+                    .is_some_and(|entry| entry.origin.is_some() || entry.replication.is_some());
             (self.observe(db, &view), awaited)
         };
         if let Some(observation) = observation {

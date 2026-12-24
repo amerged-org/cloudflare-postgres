@@ -15,6 +15,13 @@ import {
   listDatabaseMoves,
   startDatabaseMove,
 } from "../domain/database-moves.ts";
+import {
+  readReplica,
+  removeReplica,
+  REPLICA_STATUSES,
+  startReplica,
+  turnReplica,
+} from "../domain/database-replicas.ts";
 import { nodeLossStatus } from "../domain/node-loss.ts";
 import { acknowledgeReinstallOverride } from "../domain/reinstall-guard.ts";
 import type { ApiContext } from "../env.ts";
@@ -76,6 +83,70 @@ const DatabaseMove = z
     completed_at: Timestamp.nullable(),
   })
   .meta({ id: "DatabaseMove" });
+const ReplicaRequest = z.strictObject({
+  standby_node_id: NodeId.describe(
+    "A different node in the database's region that holds the standby.",
+  ),
+});
+const FailoverRequest = z.strictObject({
+  accept_unconfirmed_commits: z
+    .literal(true)
+    .describe(
+      "States that commits which did not wait for the standby may be lost: those of a session, role or database with `synchronous_commit` below `on`, and those whose wait was cancelled.",
+    ),
+});
+const DatabaseReplica = z
+  .strictObject({
+    operation: OperationId,
+    database_id: DatabaseId,
+    primary_node_id: NodeId,
+    standby_node_id: NodeId,
+    storage_generation: z
+      .number()
+      .int()
+      .min(2)
+      .describe("The storage generation of the standby."),
+    status: z
+      .enum(REPLICA_STATUSES)
+      .describe(
+        "building: the standby is made. arming: the primary is told to wait for it. synchronous: the primary's commits wait until it has them on disk, and it may take over; a commit does not wait if its session sets `synchronous_commit` below `on`, or if its wait is cancelled. degraded: the primary goes on alone. switching: the primary proves its sleep. fencing: proof is awaited that the primary is stopped. promoting: the standby takes over. withdrawing: a promotion is taken back. removing: the primary is told to wait for nobody. promoted: the standby serves the database. removed, failed: over.",
+      ),
+    epoch: z.number().int().min(1),
+    failure: z.string().nullable(),
+    primary: z
+      .strictObject({
+        state: z.string(),
+        stream: z.string().nullable(),
+        absent_since: Timestamp.nullable(),
+        lag_bytes: z.number().int().min(0).nullable(),
+        restart_pending: z.boolean().nullable(),
+        gateway_pending: z
+          .boolean()
+          .nullable()
+          .describe(
+            "The primary's node still runs the gateway of an earlier release, and the standby cannot stream: remove the replica, run a maintenance cycle of the node and start it again.",
+          ),
+        received_at: Timestamp,
+      })
+      .nullable()
+      .describe("What the primary's node said last."),
+    standby: z
+      .strictObject({
+        state: z.string(),
+        streaming: z.boolean().nullable(),
+        timeline: z.number().int().min(1).nullable(),
+        received_lsn: z.string().nullable(),
+        replayed_lsn: z.string().nullable(),
+        last_backup_at: Timestamp.nullable(),
+        received_at: Timestamp,
+      })
+      .nullable()
+      .describe("What the standby's node said last."),
+    status_since: Timestamp,
+    created_at: Timestamp,
+    completed_at: Timestamp.nullable(),
+  })
+  .meta({ id: "DatabaseReplica" });
 const NodeLossStatus = z
   .strictObject({
     node_id: NodeId,
@@ -193,6 +264,113 @@ export function registerLifecycle(app: ApiApp): void {
       return c.json({ data: await listDatabaseMoves(c.env.DB, id) });
     },
   );
+  const replica = z.object({ id: DatabaseId });
+  register(
+    app,
+    {
+      method: "post",
+      path: "/v1/databases/{id}/replica",
+      security,
+      tags: ["Nodes"],
+      summary: "Start a standby of a database on another node of its region",
+      description:
+        "Builds a standby from the newest base backup, streams the WAL to it and, once it has caught up, makes every commit of the primary wait for it. The primary restarts once. The standby is not billed. The same request again answers with the running replica; another node is refused. 409: the database may sleep, is not awake and settled, has no base backup, or a node is lost, has no qualified release or no room (`node_capacity`).",
+      request: { params: replica, body: body(ReplicaRequest) },
+      responses: responses(DatabaseReplica, 202, "Replica started or running"),
+    },
+    async (c) => {
+      await requireScope(c, "admin");
+      const request = ReplicaRequest.parse(await c.req.json());
+      return c.json(
+        await startReplica(c.env, {
+          databaseId: DatabaseId.parse(c.req.param("id")),
+          standbyNodeId: request.standby_node_id,
+        }),
+        202,
+      );
+    },
+  );
+  register(
+    app,
+    {
+      method: "get",
+      path: "/v1/databases/{id}/replica",
+      security,
+      tags: ["Nodes"],
+      summary: "Read the replica of a database",
+      description:
+        "The newest replica of the database, running or over, with what both nodes said last. 404: it never had one.",
+      request: { params: replica },
+      responses: responses(DatabaseReplica),
+    },
+    async (c) => {
+      await requireAdminRead(c);
+      const found = await readReplica(
+        c.env.DB,
+        DatabaseId.parse(c.req.param("id")),
+      );
+      if (!found)
+        throw new ApiError("not_found", "The database has no replica");
+      return c.json(found);
+    },
+  );
+  register(
+    app,
+    {
+      method: "delete",
+      path: "/v1/databases/{id}/replica",
+      security,
+      tags: ["Nodes"],
+      summary: "Remove the replica of a database",
+      description:
+        "Withdraws the standby's right to take over, frees the primary from waiting for it and removes the standby's volume. A switchover that is promoting is taken back once the standby is proven stopped. 409: a failover is running.",
+      request: { params: replica },
+      responses: responses(DatabaseReplica, 202, "Removal started or running"),
+    },
+    async (c) => {
+      await requireScope(c, "admin");
+      return c.json(
+        await removeReplica(c.env, DatabaseId.parse(c.req.param("id"))),
+        202,
+      );
+    },
+  );
+  for (const [kind, summary, description] of [
+    [
+      "switchover",
+      "Hand a database over to its standby",
+      "The primary stops cleanly and proves its last write; the standby is promoted once it holds that write. Sessions end and the new ones reach the standby's node. It loses no acknowledged write. If the primary cannot prove its sleep it serves on. 409: the replica is not `synchronous`, or a node is not ready.",
+    ],
+    [
+      "failover",
+      "Fail a database over to its standby",
+      "The primary is retired first: its node confirms that, or is declared lost and powered off. Only then is the standby promoted. Until that proof the database stays down. It cannot be taken back. Commits that waited for the standby are kept; one that did not wait may be lost, which the request has to accept. Prefer a switchover while the primary serves. 409: the replica is not `synchronous`, or its standby is not ready.",
+    ],
+  ] as const)
+    register(
+      app,
+      {
+        method: "post",
+        path: `/v1/databases/{id}/replica/${kind}`,
+        security,
+        tags: ["Nodes"],
+        summary,
+        description,
+        request: {
+          params: replica,
+          ...(kind === "failover" ? { body: body(FailoverRequest) } : {}),
+        },
+        responses: responses(DatabaseReplica, 202, "Started or running"),
+      },
+      async (c) => {
+        await requireScope(c, "admin");
+        if (kind === "failover") FailoverRequest.parse(await c.req.json());
+        return c.json(
+          await turnReplica(c.env, DatabaseId.parse(c.req.param("id")), kind),
+          202,
+        );
+      },
+    );
   register(
     app,
     {

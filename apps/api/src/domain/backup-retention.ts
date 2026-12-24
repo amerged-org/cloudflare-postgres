@@ -266,6 +266,8 @@ interface DueRow {
   storage_generation: number;
   backup_retention_days: number;
   fenced_at: string | null;
+  /** The replica whose standby writes this archive; null for the archive a database is on. */
+  replica: string | null;
 }
 export interface RetentionRun {
   checked: number;
@@ -280,7 +282,8 @@ export interface RetentionRun {
  * last checked more than six hours ago. A database that is deleted is left to the expiry of its retained archive,
  * and one that a restore is still reading is left alone: a newer backup could become the anchor and
  * delete the one the restore downloads. A run that stopped at the delete limit is not recorded as a
- * check, so the next minute finishes it.
+ * check, so the next minute finishes it. A standby keeps an archive of its own, to which the same
+ * window applies.
  */
 export async function enforceBackupRetention(
   env: Env,
@@ -293,32 +296,45 @@ export async function enforceBackupRetention(
   const named = `s3://${archiveBucket(env).bucketName}/`;
   const due = (
     await env.DB.prepare(
-      `SELECT d.id,d.region_id,d.archive_path,d.storage_generation,s.backup_retention_days,${fencedAtSql("d.node_id")} AS fenced_at
+      `SELECT d.id AS id,d.region_id,d.archive_path,d.storage_generation,s.backup_retention_days,${fencedAtSql("d.node_id")} AS fenced_at,
+        NULL AS replica,c.checked_at
       FROM databases d JOIN size_classes s ON s.id=d.size_class_id
       LEFT JOIN backup_retention_runs c ON c.database_id=d.id AND c.archive_path=d.archive_path
       LEFT JOIN database_recovery_points p ON p.database_id=d.id AND p.storage_generation=d.storage_generation
       WHERE d.node_id IS NOT NULL AND d.deleted_at IS NULL AND d.desired_state<>'deleted'
       AND NOT EXISTS(SELECT 1 FROM archive_pins pin WHERE pin.archive_path=d.archive_path AND pin.released_at IS NULL)
       AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=d.node_id AND l.powered_off_at IS NULL)
-      AND substr(d.archive_path,1,length(?))=?
+      AND substr(d.archive_path,1,length(?1))=?1
       AND NOT EXISTS(SELECT 1 FROM database_replacements rp WHERE rp.database_id=d.id AND rp.phase IN('proving','restoring','rolling_back'))
       AND NOT EXISTS(SELECT 1 FROM database_restores x JOIN operations o ON o.id=x.operation_id
         WHERE x.source_database_id=d.id AND x.verified_at IS NULL AND o.status IN('pending','running'))
-      AND (c.checked_at IS NULL OR c.checked_at<? OR d.backup_last_completed_at>c.checked_at
+      AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.primary_archive_path=d.archive_path AND r.status='building')
+      AND (c.checked_at IS NULL OR c.checked_at<?2 OR d.backup_last_completed_at>c.checked_at
         OR json_extract(p.backup_json,'$.completed_at')>c.checked_at)
-      ORDER BY c.checked_at IS NOT NULL,c.checked_at,d.id LIMIT ?`,
+      UNION ALL SELECT r.database_id,r.region_id,r.archive_path,r.storage_generation,s.backup_retention_days,NULL,r.operation,r.retention_checked_at
+      FROM database_replicas r JOIN databases d ON d.id=r.database_id JOIN size_classes s ON s.id=d.size_class_id
+      WHERE r.completed_at IS NULL AND substr(r.archive_path,1,length(?1))=?1
+      AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=r.standby_node_id)
+      AND (r.retention_checked_at IS NULL OR r.retention_checked_at<?2)
+      ORDER BY checked_at,id LIMIT ?3`,
     )
-      .bind(named, named, new Date(now - RECHECK_MS).toISOString(), limit)
+      .bind(named, new Date(now - RECHECK_MS).toISOString(), limit)
       .all<DueRow>()
   ).results;
   const run: RetentionRun = { checked: 0, backups: 0, objects: 0, failed: 0 };
   const recordCheck = (row: DueRow, backups: number, objects: number) =>
-    env.DB.prepare(
-      `INSERT INTO backup_retention_runs(database_id,archive_path,checked_at,backups_deleted,objects_deleted) VALUES(?,?,?,?,?)
+    row.replica !== null
+      ? env.DB.prepare(
+          "UPDATE database_replicas SET retention_checked_at=? WHERE operation=?",
+        )
+          .bind(at, row.replica)
+          .run()
+      : env.DB.prepare(
+          `INSERT INTO backup_retention_runs(database_id,archive_path,checked_at,backups_deleted,objects_deleted) VALUES(?,?,?,?,?)
       ON CONFLICT(database_id) DO UPDATE SET archive_path=excluded.archive_path,checked_at=excluded.checked_at,backups_deleted=excluded.backups_deleted,objects_deleted=excluded.objects_deleted`,
-    )
-      .bind(row.id, row.archive_path, at, backups, objects)
-      .run();
+        )
+          .bind(row.id, row.archive_path, at, backups, objects)
+          .run();
   for (const row of due) {
     run.checked++;
     try {
@@ -379,8 +395,9 @@ export async function enforceBackupRetention(
 }
 
 /**
- * Deletes, a bounded pass at a time, the archive of each storage generation a move left behind:
- * the source's once the move is done, and the one a failed move's target staged. Each goes once the
+ * Deletes, a bounded pass at a time, the archive of each storage generation a move or replica left behind:
+ * the source's once the move is done, and the one a failed move's target staged. A replica leaves
+ * the old primary's behind when its standby was promoted, and else the standby's. Each goes once the
  * recovery window of the database's size class has passed since the move ended. The archive the
  * database is on now is never deleted, whatever a move row says.
  */
@@ -412,15 +429,25 @@ export async function expireSupersededArchives(
         AND ((p.source_archive_deleted_at IS NULL AND p.source_archive_path<>d.archive_path)
           OR (p.phase='failed' AND p.target_archive_deleted_at IS NULL AND p.target_archive_path<>d.archive_path)
           OR (p.rollback_archive_deleted_at IS NULL AND p.rollback_archive_path<>d.archive_path))
+      UNION ALL SELECT x.operation,x.region_id,x.archive_path,x.current_path,x.completed_at,'replica' side
+      FROM (SELECT r.operation,r.region_id,CASE r.status WHEN 'promoted' THEN r.primary_archive_path ELSE r.archive_path END archive_path,
+          d.archive_path current_path,r.completed_at
+        FROM database_replicas r JOIN databases d ON d.id=r.database_id JOIN size_classes s ON s.id=d.size_class_id
+        WHERE r.completed_at IS NOT NULL AND r.archive_deleted_at IS NULL
+        AND strftime('%Y-%m-%dT%H:%M:%fZ',r.completed_at,'+'||s.backup_retention_days||' days')<=?) x
+      WHERE substr(x.archive_path,1,length(?))=? AND x.archive_path<>x.current_path
+        AND NOT EXISTS(SELECT 1 FROM archive_pins pin WHERE pin.archive_path=x.archive_path AND pin.released_at IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM database_restores reader JOIN operations op ON op.id=reader.operation_id
+          WHERE reader.source_archive_path=x.archive_path AND reader.verified_at IS NULL AND op.status IN('pending','running'))
       ORDER BY completed_at,operation LIMIT 2`,
     )
-      .bind(at, named, named, at, named, named, at)
+      .bind(at, named, named, at, named, named, at, at, named, named)
       .all<{
         operation: string;
         region_id: string;
         archive_path: string;
         current_path: string;
-        side: "source" | "target" | "replacement";
+        side: "source" | "target" | "replacement" | "replica";
       }>()
   ).results;
   const result = { archives: 0, objects: 0 };
@@ -463,9 +490,12 @@ export async function expireSupersededArchives(
       result.objects += deletion.keys.length;
       continue;
     }
-    const deleted = `${row.side}_archive_deleted_at`;
+    const [table, deleted] =
+      row.side === "replica"
+        ? ["database_replicas", "archive_deleted_at"]
+        : ["database_moves", `${row.side}_archive_deleted_at`];
     await env.DB.prepare(
-      `UPDATE database_moves SET ${deleted}=? WHERE operation=? AND ${deleted} IS NULL`,
+      `UPDATE ${table} SET ${deleted}=? WHERE operation=? AND ${deleted} IS NULL`,
     )
       .bind(at, row.operation)
       .run();

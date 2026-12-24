@@ -38,6 +38,7 @@ import {
   extendedReleaseAssignmentGuard,
   managedExtensionsAssignmentGuard,
   nodeRunsOsSql,
+  replicationAssignmentGuard,
   sameOsSql,
   type NativeGuard,
 } from "./native-capabilities.ts";
@@ -259,7 +260,10 @@ async function requireAssignableFormats(
             bindings: [regionId],
           },
     ),
-    managedExtensionsAssignmentGuard(c.env, regionId, releaseId),
+    combineNativeGuard(
+      managedExtensionsAssignmentGuard(c.env, regionId, releaseId),
+      replicationAssignmentGuard(c.env, regionId, releaseId),
+    ),
   );
   if (!(await holds(c.env.DB, native)))
     throw new ApiError(

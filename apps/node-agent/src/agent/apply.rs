@@ -56,6 +56,10 @@ pub(crate) enum Step {
     Fail(&'static str),
     /// Never started or archived again.
     Retire,
+    /// Build the standby the entry names.
+    BuildStandby,
+    /// A standby that was built: go on with it.
+    AdoptStandby,
 }
 
 /// The decision, from the facts alone.
@@ -109,6 +113,23 @@ pub(crate) fn plan(f: &Facts) -> Step {
     let built = f
         .state
         .is_some_and(|state| state.built && state.storage_generation == entry.storage_generation);
+    // The volume of a standby is one until its promotion is on disk, whatever the page says: a page
+    // that no longer names the standby's part never makes a second writer of it.
+    let standby = f.state.is_some_and(|state| {
+        state.storage_generation == entry.storage_generation && state.is_standby()
+    });
+    if standby || (entry.standby().is_some() && !built) {
+        return match f.phase {
+            Some(Phase::Building | Phase::Starting | Phase::Quiesce | Phase::Standby) => {
+                Step::Nothing
+            }
+            _ if built && !f.volume => Step::Fail("volume_missing"),
+            None if built => Step::AdoptStandby,
+            Some(_) if built || f.abandoned => Step::Nothing,
+            _ if entry.standby().is_some() => Step::BuildStandby,
+            _ => Step::Fail("build_failed"),
+        };
+    }
     let unconfirmed_cold = matches!(entry.origin, Some(Origin::Rehydrate(_)))
         && f.state.is_none_or(|state| {
             state.storage_generation != entry.storage_generation || !state.cold_snapshot_serving
@@ -579,6 +600,14 @@ impl<M: Machine> Core<M> {
             }),
             Step::Retire => {
                 self.retire(db).await;
+            }
+            Step::BuildStandby => self.begin_standby(db, &entry).await,
+            Step::AdoptStandby => {
+                if !self.attach(db, &entry).await {
+                    return;
+                }
+                self.end_resumed(&db.id, unit_awake);
+                self.adopt_standby(db, &entry);
             }
         }
         self.set(db, |view| view.adopted = true);
@@ -1196,6 +1225,12 @@ impl<M: Machine> Core<M> {
         self.maintenance.store(true, Ordering::Relaxed);
         let mut failed = None;
         for db in self.all() {
+            // A standby has nothing to prove: it goes on from where it stops.
+            if db.phase() == Phase::Standby {
+                let _flow = db.lock.lock().await;
+                let _ = self.machine.stop(&db.id).await;
+                self.admission.stopped(&db.id);
+            }
             if db.phase() == Phase::Ready
                 && let Slept::Refused(refusal) = self.sleep(&db, Why::Order).await
             {

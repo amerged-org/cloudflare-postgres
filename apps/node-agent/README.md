@@ -734,6 +734,26 @@ the size; deleting the two lines leaves a running node capped until it reboots. 
 node) leaves a drop-in that overrides every later release of the slice until the node reboots, so
 it ends with `systemctl revert pgcfbackup.slice`; the next job in the slice then applies the file.
 
+## Replication
+
+A page can give the agent a part in the replication of a database (`agent/replica.rs`,
+[plan 9.11](../../docs/architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
+Without one nothing here runs. The part and its epoch are in `state.json` before PostgreSQL has them, and
+a lower epoch, or a page that says nothing of the part, changes nothing.
+
+- **Primary.** The agent sets `synchronous_standby_names` as the page says. It reports `synchronous`
+  only when the standby has flushed a position taken after the setting was in force, anew at each epoch. A
+  session may still opt out of waiting (`synchronous_commit`), which the agent cannot see. A sleep that a
+  switchover asked for is reported with the order that holds it. Its own sessions commit locally, so that it can act while the standby is away. It
+  wakes a replicated database that a restart or a recovery left asleep.
+- **Standby.** Built from the primary's base backup, in recovery without an end, with an archive of its
+  own. It is reported as `standby`, is never served, metered or slept, and `agent/relay.rs` serves its WAL
+  receiver a socket that leads to the Edge.
+- **Promotion** happens only for the page's `promote`: the stream ends first, and in a switchover the
+  standby must have replayed the primary's proven end. A refusal is kept for the epoch. The
+  order is looked at again right before PostgreSQL is told: one of a lower epoch or another replica, or
+  one that the newest page no longer has, promotes nothing. A standby found promoted without that order is stopped.
+
 ## Fencing, updates and diagnostics
 
 - **Fencing** (`fence.rs`). A `fence` order and the `superseded` orders of a lost node are written

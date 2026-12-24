@@ -480,6 +480,7 @@ mod tests {
             operation: format!("op_{}", "b".repeat(20)),
             mode,
             route_revision: 7,
+            replication: None,
             writer: matches!(mode, Mode::Running | Mode::Quiesce).then(|| writer(pid)),
         }
     }
@@ -560,6 +561,7 @@ mod tests {
         // it, says only that the database runs: it admits new work on the same unit as before.
         let claimed = Database {
             route_revision: 8,
+            replication: None,
             ..record(&a, Mode::Running, 3, 100)
         };
         assert_eq!(table.update(claimed), Some((a.clone(), Action::Running)));

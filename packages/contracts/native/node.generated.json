@@ -2256,6 +2256,126 @@
                     ]
                   }
                 ]
+              },
+              "replication": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": { "type": "string", "const": "primary" },
+                      "operation": { "$ref": "#/$defs/OperationId" },
+                      "epoch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "synchronous": { "type": "boolean" }
+                    },
+                    "required": ["role", "operation", "epoch", "synchronous"]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": { "type": "string", "const": "standby" },
+                      "operation": { "$ref": "#/$defs/OperationId" },
+                      "epoch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "source": {
+                        "type": "object",
+                        "properties": {
+                          "database_id": { "$ref": "#/$defs/DatabaseId" },
+                          "path": {
+                            "type": "string",
+                            "pattern": "^s3:\\/\\/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\\/([a-z][a-z0-9-]{1,30}[a-z0-9])\\/([a-z][a-z0-9]{19})\\/g([1-9][0-9]{0,15})-(op_[a-z0-9]{20})$"
+                          },
+                          "backup_id": {
+                            "type": "string",
+                            "pattern": "^[0-9]{8}T[0-9]{6}$"
+                          },
+                          "credential": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "pattern": "^crd_[a-z0-9]{20}$"
+                              },
+                              "expires_at": { "$ref": "#/$defs/Timestamp" }
+                            },
+                            "required": ["id", "expires_at"]
+                          }
+                        },
+                        "required": [
+                          "database_id",
+                          "path",
+                          "backup_id",
+                          "credential"
+                        ]
+                      },
+                      "stream": {
+                        "type": "object",
+                        "properties": {
+                          "url": {
+                            "type": "string",
+                            "pattern": "^https:\\/\\/[a-z0-9][a-z0-9.-]{0,252}\\/[a-z0-9/-]{1,64}$"
+                          },
+                          "grant": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2048
+                          }
+                        },
+                        "required": ["url", "grant"]
+                      },
+                      "promote": {
+                        "type": "object",
+                        "properties": {
+                          "operation": { "$ref": "#/$defs/OperationId" },
+                          "end": {
+                            "type": "object",
+                            "properties": {
+                              "system_identifier": {
+                                "type": "string",
+                                "pattern": "^[1-9][0-9]{0,19}$"
+                              },
+                              "timeline": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 4294967295
+                              },
+                              "checkpoint_lsn": {
+                                "type": "string",
+                                "pattern": "^[0-9A-F]{1,8}\\/[0-9A-F]{1,8}$"
+                              },
+                              "last_archived_segment": {
+                                "type": "string",
+                                "pattern": "^[0-9A-F]{24}$"
+                              },
+                              "proven_at": { "$ref": "#/$defs/Timestamp" }
+                            },
+                            "required": [
+                              "system_identifier",
+                              "timeline",
+                              "checkpoint_lsn",
+                              "last_archived_segment",
+                              "proven_at"
+                            ]
+                          }
+                        },
+                        "required": ["operation"]
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "operation",
+                      "epoch",
+                      "source",
+                      "stream"
+                    ]
+                  }
+                ]
               }
             },
             "required": [
@@ -2385,7 +2505,8 @@
                   "asleep",
                   "unproven",
                   "error",
-                  "deleted"
+                  "deleted",
+                  "standby"
                 ]
               },
               "instance": {
@@ -2554,6 +2675,119 @@
                 },
                 "required": ["removed", "blocked"],
                 "additionalProperties": false
+              },
+              "replication": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": { "type": "string", "const": "primary" },
+                      "operation": { "$ref": "#/$defs/OperationId" },
+                      "epoch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "synchronous": { "type": "boolean" },
+                      "restart_pending": { "type": "boolean" },
+                      "gateway_pending": { "type": "boolean" },
+                      "held_by": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/OperationId" },
+                          { "type": "null" }
+                        ]
+                      },
+                      "stream": {
+                        "type": "string",
+                        "enum": ["streaming", "catching_up", "absent"]
+                      },
+                      "absent_since": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/Timestamp" },
+                          { "type": "null" }
+                        ]
+                      },
+                      "lag_bytes": {
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          { "type": "null" }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "operation",
+                      "epoch",
+                      "synchronous",
+                      "restart_pending",
+                      "gateway_pending",
+                      "held_by",
+                      "stream",
+                      "absent_since",
+                      "lag_bytes"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": { "type": "string", "const": "standby" },
+                      "operation": { "$ref": "#/$defs/OperationId" },
+                      "epoch": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "streaming": { "type": "boolean" },
+                      "system_identifier": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]{0,19}$"
+                      },
+                      "timeline": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4294967295
+                      },
+                      "received_lsn": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[0-9A-F]{1,8}\\/[0-9A-F]{1,8}$"
+                          },
+                          { "type": "null" }
+                        ]
+                      },
+                      "replayed_lsn": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[0-9A-F]{1,8}\\/[0-9A-F]{1,8}$"
+                          },
+                          { "type": "null" }
+                        ]
+                      },
+                      "refusal": {
+                        "type": "string",
+                        "enum": ["wal_incomplete", "identity_mismatch"]
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "operation",
+                      "epoch",
+                      "streaming",
+                      "system_identifier",
+                      "timeline",
+                      "received_lsn",
+                      "replayed_lsn"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
               },
               "message": { "type": "string", "maxLength": 4096 }
             },
@@ -4161,7 +4395,8 @@
       "asleep",
       "unproven",
       "error",
-      "deleted"
+      "deleted",
+      "standby"
     ],
     "NODE_DATABASE_ERRORS": [
       "storage_full",

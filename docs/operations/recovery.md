@@ -3,8 +3,9 @@
 The operator deployment uses local PostgreSQL volumes and R2 archives. Loss of a VPS is recovered
 from R2. A database whose sleep was proven loses nothing. For an awake database on a lost disk,
 only committed WAL that actually reached R2 is recoverable. Healthy timeout plus upload time is
-an expectation, not a bound during archive backlog or an R2 outage. There is no synchronous
-replica or zero-loss promise. Record both
+an expectation, not a bound during archive backlog or an R2 outage. A
+[replica](#replicas-inside-a-region) also keeps the commits that waited for it, but not those of a
+session that opted out of waiting. Record both
 recovery duration and the last restored commit in the ULTRA plan after each real drill.
 
 The operator topology has EU1 in `eu-dev` and US1 in `us-dev`, one node per region, as recorded
@@ -344,6 +345,66 @@ request) and that the report-based operation timeout above holds, which has not 
 batch longer than 20 minutes. A batch of that length, on a release that has the timeout, measures
 the total, and a run of a whole population measures whether the batch bound above holds (the
 plan's 11.2).
+
+## Replicas inside a region
+
+A database that never sleeps can have a standby on another node of its region
+([plan 9.11](../architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
+Everything here needs an `admin` API key; `admin_read` reads.
+
+**Before the first one:** the region has two nodes with room for the database, both run a release
+listed in `NATIVE_REPLICATION_RELEASE_IDS`, and the database is awake and has a base backup. Each node
+has had a [maintenance cycle](#node-maintenance-cycle) since it took its first such release: a gateway
+serves on over a release, and one from before replication carries no stream. If the primary's node still
+runs one, `primary.gateway_pending` is true and the replica stays `building`, without harm to the
+database: remove the replica, run the cycle and start it again.
+
+Starting one restarts the database once, so sessions end and reconnect. From `arming` on, commits
+wait for the other node, except those of a session that sets `synchronous_commit` below `on`.
+
+- **Start:** `POST /v1/databases/{id}/replica` with `{"standby_node_id":"<node>"}`.
+- **Watch:** `GET /v1/databases/{id}/replica`. Only in the status `synchronous`
+  may the standby take over, and only when you start it: Cloudflare never does. `primary` and `standby` are what the nodes said last (the
+  lag, the timeline, since when the standby is missing).
+- **Remove:** `DELETE /v1/databases/{id}/replica`. The standby's volume goes; its archive goes after
+  the recovery window.
+
+**Maintenance of a node.** The API refuses the cycle while the node has a part in a replica.
+
+1. For each database whose primary is on the node: `POST …/replica/switchover`, and wait for
+   `promoted`. Sessions end once and reconnect.
+2. For each database whose standby is on the node: `DELETE …/replica`, and wait for `removed`.
+3. Run the [maintenance cycle](#node-maintenance-cycle), then start the replicas again. Until they are
+   `synchronous` these databases have no failover.
+
+**The primary's node fails.** A silent node is not a proof: look at the provider's status first.
+Declare the node lost as [above](#lost-node). That alone promotes nothing. For each of its databases with
+a `synchronous` replica, choose:
+
+- `POST …/replica/failover` with `{"accept_unconfirmed_commits":true}`. The standby takes over once the
+  provider confirms the power-off. It has every commit that waited for it. It may lack one that did not
+  wait: of a session, role or database with `synchronous_commit` below `on`, or one whose wait was
+  cancelled.
+- A [restore from the archive](#lost-node), which ends at the last WAL that reached R2.
+
+A replica in any other status cannot fail over, because its standby may lack more: restore the database
+from its archive. A failover is also for a primary whose node still answers but cannot serve the database.
+While the primary serves, use the switchover, which loses nothing.
+
+**`control_cron_step_failing` with `replica_<status>_stuck`** means that a replica has been in that
+status for more than 10 minutes:
+
+| Status | What it waits for |
+| --- | --- |
+| `arming`, `degraded` | the standby's stream or its base backup; the database runs without a failover |
+| `switching` | the primary's proven sleep; it is given up by itself |
+| `synchronous` | your decision: the primary's node is declared lost, and the database is down until a failover or a restore |
+| `fencing` | proof that the primary is stopped: its node's report, or the power-off of a lost node. The database is down. If the node does not answer, declare it lost |
+| `promoting` | the standby. The database is down. After a switchover `DELETE` takes it back; after a failover look at the standby's node |
+| `withdrawing` | proof that the standby is stopped; then the primary serves again |
+
+Never start either PostgreSQL by hand, and never change the row in D1: it is what keeps two nodes from
+writing. Before a node goes back to a release from before replication, remove its replicas.
 
 ## Looking at a node
 

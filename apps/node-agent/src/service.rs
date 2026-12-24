@@ -383,6 +383,7 @@ impl<M: Machine> Service<M> {
                 timing: config.timing.clone(),
                 prefetch: crate::agent::PREFETCH,
                 data_events: data_event_post(link.clone()),
+                replication: link.replication_dial(),
             },
             running,
         );
@@ -495,6 +496,8 @@ impl<M: Machine> Service<M> {
         service.spawn(async move { s.watches().await });
         let s = service.clone();
         service.spawn(async move { s.drains().await });
+        let s = service.clone();
+        service.spawn(async move { s.replication().await });
         let s = service.clone();
         service.spawn(async move { s.idle().await });
         let s = service.clone();
@@ -1885,6 +1888,15 @@ impl<M: Machine> Service<M> {
         loop {
             tick.tick().await;
             self.core.drain_pass().await;
+        }
+    }
+
+    /// The databases that have a standby, and the standbys, once per watch.
+    async fn replication(&self) {
+        let mut tick = tokio::time::interval(self.core.timing.watch);
+        loop {
+            tick.tick().await;
+            self.core.replication_pass().await;
         }
     }
 

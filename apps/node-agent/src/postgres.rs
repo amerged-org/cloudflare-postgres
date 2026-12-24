@@ -62,7 +62,10 @@ pub async fn connect(
         .user(role)
         .dbname(database)
         .application_name("pgcf-agent")
-        .options("-c statement_timeout=60000")
+        // The agent's own writes never wait for a standby: a primary whose standby is gone blocks
+        // its commits until D1 has withdrawn the standby, and the agent has to act meanwhile. What
+        // it writes is applied again to a promoted standby.
+        .options("-c statement_timeout=60000 -c synchronous_commit=local")
         .connect_timeout(Duration::from_secs(5));
     let (client, connection) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -82,7 +85,7 @@ pub const EVENTS_APPLICATION: &str = "pgcf-agent-events";
 /// The idle and transaction timeouts are disabled and `local_preload_libraries` is cleared: a
 /// tenant's `ALTER DATABASE ... SET` would otherwise end the idle LISTEN session, fail its drain
 /// statements, or stop the session from starting at all.
-const EVENTS_OPTIONS: &str = "-c search_path=pg_catalog -c default_transaction_read_only=off -c statement_timeout=60000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=60000 -c synchronous_commit=on -c role=none -c transaction_timeout=0 -c idle_session_timeout=0 -c local_preload_libraries=";
+const EVENTS_OPTIONS: &str = "-c search_path=pg_catalog -c default_transaction_read_only=off -c statement_timeout=60000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=60000 -c synchronous_commit=local -c role=none -c transaction_timeout=0 -c idle_session_timeout=0 -c local_preload_libraries=";
 
 /// A session as the agent's superuser on `database` for the events drain. It owns its connection
 /// and reads every message from it, so each notification on the session calls `notify` (when
@@ -197,7 +200,7 @@ mod tests {
             ("default_transaction_read_only", "off"),
             ("statement_timeout", "60000"),
             ("lock_timeout", "2000"),
-            ("synchronous_commit", "on"),
+            ("synchronous_commit", "local"),
             ("idle_in_transaction_session_timeout", "60000"),
             ("transaction_timeout", "0"),
             ("idle_session_timeout", "0"),

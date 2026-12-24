@@ -83,6 +83,17 @@ pub struct Database {
     /// The unit while PostgreSQL runs: present exactly when running or quiescing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<Writer>,
+    /// The standby that may stream from the unit. Absent for a database without one, so that a
+    /// gateway built before it reads every other entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<Replication>,
+}
+/// What a grant of a standby (`replication::Grant`) must name to stream from the database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replication {
+    pub operation: String,
+    pub storage_generation: u64,
 }
 impl Database {
     pub fn valid(&self) -> bool {
@@ -90,6 +101,10 @@ impl Database {
             && valid_pattern("operation", &self.operation)
             && (1..=MAX_SAFE).contains(&self.generation)
             && (1..=MAX_SAFE).contains(&self.route_revision)
+            && self.replication.as_ref().is_none_or(|replication| {
+                valid_pattern("operation", &replication.operation)
+                    && (1..=MAX_SAFE).contains(&replication.storage_generation)
+            })
             && match (&self.mode, &self.writer) {
                 (Mode::Running | Mode::Quiesce, Some(writer)) => writer.valid(),
                 (Mode::Sleeping | Mode::Retired, None) => true,
@@ -482,6 +497,7 @@ mod tests {
             operation: format!("op_{}", "b".repeat(20)),
             mode,
             route_revision: 7,
+            replication: None,
             writer,
         }
     }

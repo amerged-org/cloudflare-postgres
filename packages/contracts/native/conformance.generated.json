@@ -2120,6 +2120,88 @@
     },
     "token": "v6.eyJ2Ijo2LCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwidXNlciI6ImFwcCIsImNpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsInJnIjoiZXUtdGVzdCIsImtpZCI6InRlc3QiLCJpYXQiOjEwMDAsImV4cCI6MTAzMCwicmV2Ijo3LCJyb3V0ZV9yZXZpc2lvbiI6MTksIm5vZGUiOiJub2Rfbm5ubm5ubm5ubm5ubm5ubm5ubm4iLCJpbnN0IjoiMGY2YzJkOGUtNWI3YS00YzFlLTlhM2ItMmQ0ZTZmOGEwYjFjIn0.X-YEstP_uA9iSYicvCoi1JAQ1K6YAJToou76FSRmqmQ"
   },
+  "replicationGrants": {
+    "key": [
+      66, 134, 22, 10, 88, 156, 152, 218, 184, 255, 188, 19, 196, 129, 148, 212,
+      70, 149, 33, 222, 174, 172, 205, 223, 163, 24, 72, 93, 202, 17, 238, 27
+    ],
+    "region": "eu-test",
+    "node": "nod_nnnnnnnnnnnnnnnnnnnn",
+    "cases": [
+      {
+        "name": "valid",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.BFWCrQ_fHeouufAc7nh3j3xrdfiuHVGA4sgRITUGaew",
+        "now": 1000000,
+        "claims": {
+          "v": 1,
+          "db": "aaaaaaaaaaaaaaaaaaaa",
+          "rg": "eu-test",
+          "kid": "test",
+          "iat": 1000,
+          "exp": 87400,
+          "node": "nod_nnnnnnnnnnnnnnnnnnnn",
+          "gw": "https://gateway.example.com",
+          "standby": "nod_oooooooooooooooooooo",
+          "op": "op_aaaaaaaaaaaaaaaaaaaa",
+          "sg": 3
+        }
+      },
+      {
+        "name": "last-second",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.BFWCrQ_fHeouufAc7nh3j3xrdfiuHVGA4sgRITUGaew",
+        "now": 87399999,
+        "claims": {
+          "v": 1,
+          "db": "aaaaaaaaaaaaaaaaaaaa",
+          "rg": "eu-test",
+          "kid": "test",
+          "iat": 1000,
+          "exp": 87400,
+          "node": "nod_nnnnnnnnnnnnnnnnnnnn",
+          "gw": "https://gateway.example.com",
+          "standby": "nod_oooooooooooooooooooo",
+          "op": "op_aaaaaaaaaaaaaaaaaaaa",
+          "sg": 3
+        }
+      },
+      {
+        "name": "expired",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.BFWCrQ_fHeouufAc7nh3j3xrdfiuHVGA4sgRITUGaew",
+        "now": 87400000,
+        "claims": null
+      },
+      {
+        "name": "not-yet-valid",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.BFWCrQ_fHeouufAc7nh3j3xrdfiuHVGA4sgRITUGaew",
+        "now": 994999,
+        "claims": null
+      },
+      {
+        "name": "bad-signature",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.BFWCrQ_fHeouufAc7nh3j3xrdfiuHVGA4sgRITUGAAA",
+        "now": 1000000,
+        "claims": null
+      },
+      {
+        "name": "other-node",
+        "token": "r1.eyJ2IjoxLCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwicmciOiJldS10ZXN0Iiwia2lkIjoidGVzdCIsImlhdCI6MTAwMCwiZXhwIjo4NzQwMCwibm9kZSI6Im5vZF9vb29vb29vb29vb29vb29vb29vbyIsImd3IjoiaHR0cHM6Ly9nYXRld2F5LmV4YW1wbGUuY29tIiwic3RhbmRieSI6Im5vZF9ubm5ubm5ubm5ubm5ubm5ubm5ubiIsIm9wIjoib3BfYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzZyI6M30.Is6ChpS95YAtCcPSavK4CxUmxukyRJKm0FwULaKLZlE",
+        "now": 1000000,
+        "claims": null
+      },
+      {
+        "name": "malformed",
+        "token": "r1.a.b",
+        "now": 1000000,
+        "claims": null
+      },
+      {
+        "name": "route-token",
+        "token": "v6.eyJ2Ijo2LCJkYiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhIiwidXNlciI6ImFwcCIsImNpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsInJnIjoiZXUtdGVzdCIsImtpZCI6InRlc3QiLCJpYXQiOjEwMDAsImV4cCI6MTAzMCwicmV2Ijo3LCJyb3V0ZV9yZXZpc2lvbiI6MTksIm5vZGUiOiJub2Rfbm5ubm5ubm5ubm5ubm5ubm5ubm4iLCJpbnN0IjoiMGY2YzJkOGUtNWI3YS00YzFlLTlhM2ItMmQ0ZTZmOGEwYjFjIn0.X-YEstP_uA9iSYicvCoi1JAQ1K6YAJToou76FSRmqmQ",
+        "now": 1000000,
+        "claims": null
+      }
+    ]
+  },
   "roleRevisionHashes": [
     {
       "roles": [],

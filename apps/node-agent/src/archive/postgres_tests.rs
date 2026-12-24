@@ -403,6 +403,7 @@ async fn restore(
         store: &own,
         upload_log: &log,
         operation: OPERATION,
+        standby: false,
         resumed: false,
     };
     let host = ClusterHost {

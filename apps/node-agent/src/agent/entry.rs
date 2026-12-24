@@ -52,6 +52,31 @@ pub enum Origin {
     ReplaceRollback(Source, u64, crate::state::ProvenSleepRecord, u64),
 }
 
+/// The node's part in the replication of the database (`DatabaseReplication`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replication {
+    pub operation: String,
+    pub epoch: u64,
+    pub role: Role,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The database serves here; `synchronous`: every commit waits for the standby.
+    Primary {
+        synchronous: bool,
+    },
+    Standby(Box<Standby>),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standby {
+    /// The primary's archive, and the base backup the standby is built from.
+    pub source: Source,
+    pub url: String,
+    pub grant: String,
+    /// The primary is proven stopped: promote, with the WAL through `end` if there is a record.
+    pub promote: Option<Option<crate::state::ProvenSleepRecord>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: String,
@@ -74,6 +99,7 @@ pub struct Entry {
     pub origin: Option<Origin>,
     /// Cloudflare still owns a staged/activating cold target; ordinary idle sleep is held.
     pub cold_snapshot_pending: bool,
+    pub replication: Option<Replication>,
 }
 
 fn string(value: &Value, key: &str) -> Option<String> {
@@ -93,6 +119,31 @@ fn source(value: &Value) -> Option<Source> {
             .and_then(Value::as_str)
             .map(String::from),
         credential_id: string(&value["credential"], "id")?,
+    })
+}
+
+fn replication(value: &Value) -> Option<Replication> {
+    Some(Replication {
+        operation: string(value, "operation")?,
+        epoch: number(value, "epoch")?,
+        role: match value["role"].as_str()? {
+            "primary" => Role::Primary {
+                synchronous: value["synchronous"].as_bool()?,
+            },
+            "standby" => Role::Standby(Box::new(Standby {
+                source: source(&value["source"])?,
+                url: string(&value["stream"], "url")?,
+                grant: string(&value["stream"], "grant")?,
+                promote: match value.get("promote") {
+                    None => None,
+                    Some(promote) => Some(match promote.get("end") {
+                        None => None,
+                        Some(end) => Some(serde_json::from_value(end.clone()).ok()?),
+                    }),
+                },
+            })),
+            _ => return None,
+        },
     })
 }
 
@@ -183,7 +234,21 @@ impl Entry {
                 .get("cold_snapshot_pending")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            replication: match db.get("replication") {
+                None => None,
+                Some(value) => Some(replication(value)?),
+            },
         })
+    }
+    /// The standby's part, when this node holds the standby of the database.
+    pub fn standby(&self) -> Option<&Standby> {
+        match &self.replication {
+            Some(Replication {
+                role: Role::Standby(standby),
+                ..
+            }) => Some(standby),
+            _ => None,
+        }
     }
     /// The nominal size of the volume.
     pub fn volume_bytes(&self) -> u64 {

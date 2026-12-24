@@ -120,6 +120,15 @@ archive socket.
   on the process's memory.
 - There is no PostgreSQL write retry, credential replay or query replay after transport handoff.
 
+## The stream of a standby
+
+`/replication` carries the replication connection of a standby on another node
+(`src/replication.rs`). It takes a grant signed for this node instead of a route, and only while the
+agent's table names the same replica operation and storage generation. The first message must be the
+StartupMessage of the replication role. The stream is no client session: it is not counted, wakes
+nothing, and a quiesce leaves it, because the standby needs the record of the shutdown. It ends with the
+PostgreSQL behind it, with the operation in the table, or with this gateway.
+
 ## Restart and drain
 
 A release that changes the gateway's binary, a change of its credentials and a reboot stop the

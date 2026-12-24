@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pgcf_native_protocol::{
+    replication,
     route::{self, Connection, Keyring, NodeTarget, ReplayCache},
     startup::{Event, StartupReader},
     wake::{self, Ticket},
@@ -67,6 +68,24 @@ fn authoritative_typescript_route_vectors() {
     )
     .unwrap();
     assert_eq!(token, signed["token"].as_str().unwrap());
+}
+#[test]
+fn authoritative_typescript_replication_grants() {
+    let vectors = vectors()["replicationGrants"].clone();
+    let key = serde_json::from_value(vectors["key"].clone()).unwrap();
+    let keys = HashMap::from([("test".into(), key)]);
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases[0]["claims"].is_object());
+    for case in cases {
+        let got = replication::verify(
+            case["token"].as_str(),
+            &keys,
+            vectors["region"].as_str().unwrap(),
+            vectors["node"].as_str().unwrap(),
+            case["now"].as_u64().unwrap(),
+        );
+        assert_eq!(json!(got.ok()), case["claims"], "{}", case["name"]);
+    }
 }
 #[test]
 fn authoritative_typescript_startup_vectors() {

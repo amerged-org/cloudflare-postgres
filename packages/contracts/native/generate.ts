@@ -32,6 +32,19 @@ import {
   verifyRouteToken,
 } from "../src/route-token.ts";
 import {
+  REPLICATION_APPLICATION,
+  REPLICATION_GRANT_HEADER,
+  REPLICATION_GRANT_LIFETIME_SECONDS,
+  REPLICATION_GRANT_MAX_LENGTH,
+  REPLICATION_GRANT_PREFIX,
+  REPLICATION_GRANT_SIGNATURE_DOMAIN,
+  REPLICATION_PATH,
+  REPLICATION_ROLE,
+  deriveNodeKey,
+  signReplicationGrant,
+  verifyReplicationGrant,
+} from "../src/route-token-core.ts";
+import {
   SSL_REQUEST_CODE,
   GSSENC_REQUEST_CODE,
   CANCEL_REQUEST_CODE,
@@ -128,6 +141,8 @@ const contract = {
     DEFAULT_DATABASE_CONNECTION_LIMIT,
     DEFAULT_TOTAL_CONNECTION_LIMIT,
     MAX_ACTIVITY_RECORDS,
+    REPLICATION_GRANT_LIFETIME_SECONDS,
+    REPLICATION_GRANT_MAX_LENGTH,
   },
   wire: {
     ...edge.wire,
@@ -136,6 +151,12 @@ const contract = {
     nodeRouteTokenPrefix: ROUTE_TOKEN_NODE_PREFIX,
     nodeRouteSignatureDomain: ROUTE_TOKEN_NODE_SIGNATURE_DOMAIN,
     nodeRouteKeyDomain: ROUTE_TOKEN_NODE_KEY_DOMAIN,
+    replicationGrantPrefix: REPLICATION_GRANT_PREFIX,
+    replicationGrantSignatureDomain: REPLICATION_GRANT_SIGNATURE_DOMAIN,
+    replicationGrantHeader: REPLICATION_GRANT_HEADER,
+    replicationPath: REPLICATION_PATH,
+    replicationRole: REPLICATION_ROLE,
+    replicationApplication: REPLICATION_APPLICATION,
   },
   patterns: {
     database: DATABASE_ID_PATTERN.source,
@@ -492,6 +513,56 @@ const nodeSigned = {
     keyring: { active: "test", keys: new Map([["test", key]]) },
   }),
 };
+// A grant is sealed with the derived key of the primary's node, which is all its gateway holds.
+const grantKeyring = { active: "test", keys: new Map([["test", key]]) };
+const grantInput = {
+  keyring: grantKeyring,
+  region,
+  db: database,
+  node: nodeId,
+  gateway: "https://gateway.example.com",
+  standby: otherNode,
+  operation: "op_" + "a".repeat(20),
+  storageGeneration: 3,
+  now: 1000000,
+};
+const grant = await signReplicationGrant(grantInput);
+const replicationGrants = {
+  key: [...(await deriveNodeKey(key, nodeId))],
+  region,
+  node: nodeId,
+  cases: await Promise.all(
+    [
+      { name: "valid", token: grant, now: 1000000 },
+      { name: "last-second", token: grant, now: 87399999 },
+      { name: "expired", token: grant, now: 87400000 },
+      { name: "not-yet-valid", token: grant, now: 994999 },
+      {
+        name: "bad-signature",
+        token: grant.slice(0, -3) + "AAA",
+        now: 1000000,
+      },
+      {
+        name: "other-node",
+        token: await signReplicationGrant({
+          ...grantInput,
+          node: otherNode,
+          standby: nodeId,
+        }),
+        now: 1000000,
+      },
+      { name: "malformed", token: "r1.a.b", now: 1000000 },
+      { name: "route-token", token: nodeSigned.token, now: 1000000 },
+    ].map(async (input) => ({
+      ...input,
+      // The master keyring knows every node; one gateway only its own.
+      claims:
+        input.name === "other-node"
+          ? null
+          : await verifyReplicationGrant(input.token, grantKeyring, input.now),
+    })),
+  ),
+};
 const roleRevisionHashes = await Promise.all(
   [
     [],
@@ -599,6 +670,7 @@ for (const [name, value] of [
       wakeSigned,
       nodeRoutes,
       nodeSigned,
+      replicationGrants,
       roleRevisionHashes,
       startups,
       postgresActivity: activityVectors(),

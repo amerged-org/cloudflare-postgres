@@ -157,6 +157,13 @@ impl Capacity {
             max_locks_per_transaction: 64,
         }
     }
+    /// The settings of a replicated database of this capacity.
+    pub fn replicated(self) -> Self {
+        Self {
+            max_wal_senders: REPLICATED_WAL_SENDERS,
+            ..self
+        }
+    }
     /// The larger of each setting of the two.
     pub fn at_least(self, other: Self) -> Self {
         Self {
@@ -220,7 +227,14 @@ pub struct Settings<'a> {
     /// The client of `archive_command`; `None` archives nothing (the scratch database of the health
     /// check, which has no archive of its own).
     pub archive_command: Option<&'a str>,
+    /// The database has a standby, or is one: it may send WAL whatever its size.
+    pub replicated: bool,
 }
+
+/// What a replicated database runs besides its class's settings. The class of a small database has
+/// no WAL sender at all. Both ends give up a silent stream after `REPLICATION_TIMEOUT_SECONDS`.
+const REPLICATED_WAL_SENDERS: u32 = 4;
+pub(crate) const REPLICATION_TIMEOUT_SECONDS: u32 = 15;
 
 /// A value that can sit between single quotes in `postgresql.conf` as it is.
 fn plain(text: &str) -> bool {
@@ -310,6 +324,12 @@ pub fn postgresql_conf(settings: &Settings) -> Option<String> {
     if tuning.small {
         conf.push_str(SMALL_DATABASE_SETTINGS);
     }
+    if settings.replicated {
+        conf.push_str(&format!(
+            "max_wal_senders = {REPLICATED_WAL_SENDERS}\n\
+             wal_sender_timeout = {REPLICATION_TIMEOUT_SECONDS}s\n"
+        ));
+    }
     conf.push_str(&format!(
         "include_if_exists = '{}'\n",
         crate::archive::recovery::SETTINGS_FILE
@@ -325,6 +345,36 @@ pub const PG_HBA: &str = "\
 local all postgres peer map=pgcf_agent\n\
 local all pgcf_backup peer map=pgcf_backup\n\
 local all all scram-sha-256\n";
+
+/// What `pg_hba.conf` of a replicated database begins with: the gateway's own user, who has
+/// verified the standby's grant, streams as the replication role, and nobody else does.
+pub fn replication_hba() -> String {
+    format!(
+        "local replication {role} peer map={role}\n",
+        role = pgcf_native_protocol::wire("replicationRole")
+    )
+}
+/// The user map of `replication_hba`.
+pub fn replication_ident(gateway_user: &str) -> String {
+    format!(
+        "{role} {gateway_user} {role}\n",
+        role = pgcf_native_protocol::wire("replicationRole")
+    )
+}
+/// The standby every commit of a synchronous primary waits for.
+pub fn synchronous_standby_names() -> String {
+    format!(
+        "FIRST 1 ({})",
+        pgcf_native_protocol::wire("replicationApplication")
+    )
+}
+/// `postgresql.auto.conf` of a primary whose commits wait for its standby from its first one on.
+pub fn synchronous_auto_conf() -> String {
+    format!(
+        "{AUTO_CONF}synchronous_standby_names = '{}'\n",
+        synchronous_standby_names()
+    )
+}
 
 /// `postgresql.auto.conf` as initdb writes it, with no setting in it. PostgreSQL reads this file
 /// after `postgresql.conf`, so a restored archive's copy would override the agent's settings;
@@ -365,6 +415,7 @@ mod tests {
             max_connections: 25,
             archive_timeout_seconds: 60,
             archive_command: Some("/usr/libexec/pgcf/pgcf-archive"),
+            replicated: false,
         })
         .unwrap()
     }
@@ -1026,6 +1077,7 @@ mod tests {
             max_connections: 10,
             archive_timeout_seconds: 60,
             archive_command: None,
+            replicated: false,
         })
         .unwrap();
         assert!(text.contains("archive_mode = off\n"));
@@ -1049,6 +1101,7 @@ mod tests {
                     max_connections: 10,
                     archive_timeout_seconds: 60,
                     archive_command: Some("/usr/libexec/pgcf/pgcf-archive"),
+                    replicated: false,
                 })
                 .is_none(),
                 "{socket:?}"
@@ -1062,6 +1115,7 @@ mod tests {
                 max_connections: 10,
                 archive_timeout_seconds: 60,
                 archive_command: Some("/x'; touch /y; '"),
+                replicated: false,
             })
             .is_none()
         );

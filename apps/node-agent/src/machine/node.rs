@@ -494,6 +494,9 @@ impl Machine for Node {
         self.layout.archive_command.clone()
     }
 
+    fn gateway_user(&self) -> String {
+        "pgcf-gateway".into()
+    }
     fn agent_user(&self) -> String {
         "root".into()
     }
@@ -1142,6 +1145,7 @@ mod lab {
             max_connections: 20,
             archive_timeout_seconds: 60,
             archive_command: None,
+            replicated: false,
         })
         .unwrap();
         let ident = settings::pg_ident(&node.agent_user(), &account.name).unwrap();
@@ -1384,6 +1388,7 @@ mod lab {
             max_connections: 20,
             archive_timeout_seconds: 60,
             archive_command: None,
+            replicated: false,
         })
         .unwrap();
         let ident = settings::pg_ident(&node.agent_user(), &account.name).unwrap();

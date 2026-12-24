@@ -54,6 +54,13 @@ pub struct Transport {
     pub(super) tls: Arc<rustls::ClientConfig>,
 }
 impl Transport {
+    /// How a standby of the node reaches its primary (`agent::Dial`).
+    pub fn replication_dial(&self) -> crate::agent::Dial {
+        let tls = self.tls.clone();
+        Arc::new(move |url, grant, local| {
+            Box::pin(super::stream::carry(tls.clone(), url, grant, local))
+        })
+    }
     pub fn new(roots: RootCertStore) -> Result<Self, Error> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = || {

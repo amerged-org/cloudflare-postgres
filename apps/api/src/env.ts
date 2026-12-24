@@ -30,6 +30,8 @@ export type Env = Cloudflare.Env & {
   COLD_STORAGE_ARCHIVAL_DATABASE_IDS?: string;
   /** Qualified signed native releases supporting isolated archive verification and rehydration. */
   NATIVE_COLD_STORAGE_RELEASE_IDS?: string;
+  /** Qualified signed native releases whose agent and gateway know replication (`database-replicas.ts`). */
+  NATIVE_REPLICATION_RELEASE_IDS?: string;
   /** "on" quiesces the control plane for a schema cutover; existing native SQL sessions continue. */
   CONTROL_PLANE_MAINTENANCE?: string;
   /**

@@ -11,6 +11,7 @@ import { hintNode } from "./domain/node-hints.ts";
 import { runBackupRetention } from "./domain/backup-retention.ts";
 import { runColdStorageCron } from "./domain/cold-storage.ts";
 import { runWebhookEvents } from "./domain/webhook-events.ts";
+import { runReplicas } from "./domain/database-replicas.ts";
 import { runNodeFencingCron } from "./domain/node-loss.ts";
 import { purgeIdempotency } from "./middleware/idempotency.ts";
 import { runInfrastructureBackupCron } from "./domain/infrastructure-backups.ts";
@@ -160,6 +161,8 @@ export async function runCron(
     recoverAdmissionMutations(env, now),
   );
   await attempt("node_fencing", undefined, () => runNodeFencingCron(env, now));
+  // After the fence, whose last step is the proof a failover waits for.
+  await attempt("database_replicas", undefined, () => runReplicas(env, now));
   await attempt("resource_profile_rollouts", undefined, () =>
     runResourceProfileRollouts(env, now),
   );

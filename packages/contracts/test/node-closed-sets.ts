@@ -50,6 +50,9 @@ export const NODE_CLOSED_SETS: Record<string, (string | number | boolean)[]> = {
   ],
   "NodeDesiredPage.databases[].roles[]|0.bypass_rls": [true],
   "NodeDesiredPage.databases[].roles[]|1.state": ["absent"],
+  // The Worker sends a role only to a node of its qualified replication releases.
+  "NodeDesiredPage.databases[].replication|role=primary.role": ["primary"],
+  "NodeDesiredPage.databases[].replication|role=standby.role": ["standby"],
   "NodeDesiredPage.databases[].origin|kind=create.kind": ["create"],
   "NodeDesiredPage.databases[].origin|kind=restore.kind": ["restore"],
   "NodeDesiredPage.databases[].origin|kind=move.kind": ["move"],

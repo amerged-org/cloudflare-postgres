@@ -134,6 +134,7 @@ fn entry(generation: u64, operation: &str, mode: Mode, writer: Option<Writer>) -
         operation: operation.into(),
         mode,
         route_revision: ROUTE_REVISION,
+        replication: None,
         writer,
     }
 }
@@ -1477,4 +1478,154 @@ async fn twenty_http_requests_on_a_role_with_a_connection_limit_of_three_all_suc
         assert_eq!(status, 200, "{answer}");
     }
     node.finish().await;
+}
+
+/// The grant the API signs for the standby on another node.
+fn replication_grant(node: &str, operation: &str, storage_generation: u64) -> String {
+    let now = http::now() / 1000;
+    token(
+        wire("replicationGrantPrefix"),
+        wire("replicationGrantSignatureDomain"),
+        json!({"v":1,"db":DATABASE,"rg":REGION,"kid":"test","iat":now,"exp":now+600,"node":node,"gw":"https://gateway.example/pg","standby":"nod_bbbbbbbbbbbbbbbbbbbb","op":operation,"sg":storage_generation}),
+    )
+}
+type Stream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// Opens the stream of a standby; the refusal's status when the gateway does not take it.
+async fn replicate(port: u16, grant: &str) -> Result<Stream, u16> {
+    let mut request = format!("ws://127.0.0.1:{port}{}", wire("replicationPath"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(wire("replicationGrantHeader"), grant.parse().unwrap());
+    match connect_async(request).await {
+        Ok((stream, _)) => Ok(stream),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+async fn say(stream: &mut Stream, kind: &[u8], body: &[u8]) {
+    let length = (body.len() + 4) as u32;
+    let message = [kind, &length.to_be_bytes(), body].concat();
+    stream.send(Message::Binary(message.into())).await.unwrap();
+}
+async fn log_in(stream: &mut Stream, user: &str) {
+    let fields = format!(
+        "user\0{user}\0database\0replication\0replication\0true\0application_name\0{}\0\0",
+        wire("replicationApplication")
+    );
+    say(
+        stream,
+        &[],
+        &[&196_608u32.to_be_bytes(), fields.as_bytes()].concat(),
+    )
+    .await;
+}
+/// Reads until the stream ends or what it carried holds `wanted`; whether it did.
+async fn carries(stream: &mut Stream, wanted: &[u8]) -> bool {
+    let mut read = Vec::new();
+    timeout(Duration::from_secs(20), async {
+        while let Some(Ok(message)) = stream.next().await {
+            if let Message::Binary(bytes) = message {
+                read.extend(bytes);
+            }
+            if read.windows(wanted.len()).any(|part| part == wanted) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("the stream carries what was waited for, or ends")
+}
+
+/// Only the grant of the replica operation the agent's table names opens a stream, only for the
+/// standby's role. A quiesce leaves the stream, which ends with the shutdown of PostgreSQL, and
+/// an operation that is over ends it while PostgreSQL runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_streams_from_the_primary_until_its_operation_or_postgres_ends() {
+    let Some(bin) = binaries() else { return };
+    let mut cluster = Cluster::init(
+        &bin,
+        "",
+        "local replication pgcf_replica trust\nlocal all all trust\n",
+    );
+    cluster.start(&[]);
+    cluster.psql("postgres", "create role pgcf_replica login replication");
+    let node = Node::start().await;
+    let replica = operation('r');
+    let served = |mode, operation: &str| Database {
+        replication: Some(agent::Replication {
+            operation: operation.into(),
+            storage_generation: 3,
+        }),
+        ..entry(1, &self::operation('a'), mode, Some(unit(&cluster)))
+    };
+    node.table(vec![entry(
+        1,
+        &operation('a'),
+        Mode::Running,
+        Some(unit(&cluster)),
+    )])
+    .await;
+    let grant = replication_grant(NODE, &replica, 3);
+    assert_eq!(replicate(node.port, &grant).await.err(), Some(503));
+    node.table(vec![served(Mode::Running, &replica)]).await;
+    node.until(|table| {
+        table
+            .record(DATABASE)
+            .is_some_and(|record| record.replication.is_some())
+    })
+    .await;
+    for (refused, status) in [
+        (
+            replication_grant("nod_cccccccccccccccccccc", &replica, 3),
+            401,
+        ),
+        (replication_grant(NODE, &operation('s'), 3), 503),
+        (replication_grant(NODE, &replica, 2), 503),
+        (route(1, 1, INSTANCE), 401),
+    ] {
+        assert_eq!(replicate(node.port, &refused).await.err(), Some(status));
+    }
+    // The administrator's role would pass this cluster's rules, so the gateway refuses it.
+    let mut other = replicate(node.port, &grant).await.unwrap();
+    log_in(&mut other, "postgres").await;
+    assert!(!carries(&mut other, b"Z\0\0\0\x05I").await);
+
+    let mut stream = replicate(node.port, &grant).await.unwrap();
+    log_in(&mut stream, wire("replicationRole")).await;
+    assert!(carries(&mut stream, b"Z\0\0\0\x05I").await);
+    say(&mut stream, b"Q", b"IDENTIFY_SYSTEM\0").await;
+    assert!(carries(&mut stream, b"Z\0\0\0\x05I").await);
+    // The next operation ends the stream of the last one, and PostgreSQL goes on.
+    node.send(ToGateway::Database {
+        database: served(Mode::Running, &operation('s')),
+    });
+    assert!(!carries(&mut stream, b"never").await);
+
+    let grant = replication_grant(NODE, &operation('s'), 3);
+    node.until(|table| {
+        table
+            .record(DATABASE)
+            .is_some_and(|record| record.replication.as_ref().unwrap().operation == operation('s'))
+    })
+    .await;
+    let mut stream = replicate(node.port, &grant).await.unwrap();
+    log_in(&mut stream, wire("replicationRole")).await;
+    assert!(carries(&mut stream, b"Z\0\0\0\x05I").await);
+    node.send(ToGateway::Database {
+        database: served(Mode::Quiesce, &operation('s')),
+    });
+    node.send(ToGateway::Database {
+        database: entry(1, &operation('a'), Mode::Sleeping, None),
+    });
+    node.until(|table| table.mode(DATABASE) == Some(Mode::Sleeping))
+        .await;
+    say(&mut stream, b"Q", b"IDENTIFY_SYSTEM\0").await;
+    assert!(carries(&mut stream, b"Z\0\0\0\x05I").await);
+    cluster.stop();
+    assert!(!carries(&mut stream, b"never").await);
 }

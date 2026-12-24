@@ -47,6 +47,8 @@ const WAKE_SIGNATURE_DOMAIN = "pgcf-route/v5\n";
 const NODE_TOKEN_PREFIX = "v6";
 const NODE_SIGNATURE_DOMAIN = "pgcf-route/v6\n";
 const NODE_KEY_DOMAIN = "pgcf-route-key/v2\n";
+const REPLICATION_PREFIX = "r1";
+const REPLICATION_SIGNATURE_DOMAIN = "pgcf-replication/r1\n";
 const SIGNATURE_BYTES = 32;
 /** Authoritative wire constants for generated native consumers. */
 export const ROUTE_TOKEN_WAKE_PREFIX = WAKE_TOKEN_PREFIX;
@@ -55,6 +57,19 @@ export const ROUTE_TOKEN_NODE_PREFIX = NODE_TOKEN_PREFIX;
 export const ROUTE_TOKEN_NODE_SIGNATURE_DOMAIN = NODE_SIGNATURE_DOMAIN;
 export const ROUTE_TOKEN_NODE_KEY_DOMAIN = NODE_KEY_DOMAIN;
 export const ROUTE_TOKEN_SIGNATURE_BYTES = SIGNATURE_BYTES;
+export const REPLICATION_GRANT_PREFIX = REPLICATION_PREFIX;
+export const REPLICATION_GRANT_SIGNATURE_DOMAIN = REPLICATION_SIGNATURE_DOMAIN;
+/** The Edge path a standby dials, and the gateway path the Edge forwards it to. */
+export const REPLICATION_PATH = "/replication";
+/** The header that carries the grant, to the Edge and from it to the gateway. */
+export const REPLICATION_GRANT_HEADER = "x-pgcf-replication-grant";
+/** The PostgreSQL role of the stream. It exists only on a database that has a standby. */
+export const REPLICATION_ROLE = "pgcf_replica";
+/** The name the primary's `synchronous_standby_names` waits for. */
+export const REPLICATION_APPLICATION = "pgcf_standby";
+/** A stream reconnects for as long as its page is current, so the grant outlives a route token. */
+export const REPLICATION_GRANT_LIFETIME_SECONDS = 86_400;
+export const REPLICATION_GRANT_MAX_LENGTH = 2048;
 
 export const KID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 export const CID_PATTERN =
@@ -147,6 +162,57 @@ export function isWakeRouteTokenClaims(
     gen: isRevision,
     route_revision: isRevision,
     rh: (claim) => matches(claim, ROLE_REVISION_HASH_PATTERN),
+  });
+}
+
+/**
+ * The grant of one standby to stream one storage generation from its primary. The API signs it with
+ * the primary's node key. The Edge verifies it before it presents its Access token to `gw`, and the
+ * primary's gateway verifies it again and compares `op` and `sg` with the agent's table, so a grant
+ * ends with the replica it was made for and not only at `exp`.
+ */
+export interface ReplicationGrantClaims {
+  v: 1;
+  db: string;
+  rg: string;
+  kid: string;
+  iat: number;
+  exp: number;
+  /** The primary, whose gateway serves the stream, and that gateway's origin. */
+  node: string;
+  gw: string;
+  /** The node of the standby. */
+  standby: string;
+  op: string;
+  /** The primary's storage generation. */
+  sg: number;
+}
+const isGatewayOrigin = (value: unknown) => {
+  if (typeof value !== "string" || value.length > 512) return false;
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" && url.username === "" && url.password === ""
+    );
+  } catch {
+    return false;
+  }
+};
+export function isReplicationGrantClaims(
+  value: unknown,
+): value is ReplicationGrantClaims {
+  return hasClaims(value, {
+    v: (claim) => claim === 1,
+    db: connectionChecks.db,
+    rg: connectionChecks.rg,
+    kid: connectionChecks.kid,
+    iat: isTime,
+    exp: isTime,
+    node: isNodeId,
+    gw: isGatewayOrigin,
+    standby: isNodeId,
+    op: (claim) => matches(claim, OPERATION_ID_PATTERN),
+    sg: isRevision,
   });
 }
 
@@ -356,4 +422,86 @@ export async function hmac(
   return new Uint8Array(
     await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(message)),
   );
+}
+
+/** Signs the grant of a standby with the key of its primary's node. */
+export async function signReplicationGrant(input: {
+  readonly keyring: RouteKeyring;
+  readonly region: string;
+  readonly db: string;
+  readonly node: string;
+  readonly gateway: string;
+  readonly standby: string;
+  readonly operation: string;
+  readonly storageGeneration: number;
+  readonly now?: number;
+}): Promise<string> {
+  const master = input.keyring.keys.get(input.keyring.active);
+  if (master === undefined) throw new RangeError("active key missing");
+  const iat = Math.floor((input.now ?? Date.now()) / 1000);
+  const claims: ReplicationGrantClaims = {
+    v: 1,
+    db: input.db,
+    rg: input.region,
+    kid: input.keyring.active,
+    iat,
+    exp: iat + REPLICATION_GRANT_LIFETIME_SECONDS,
+    node: input.node,
+    gw: input.gateway,
+    standby: input.standby,
+    op: input.operation,
+    sg: input.storageGeneration,
+  };
+  if (!isReplicationGrantClaims(claims) || input.standby === input.node)
+    throw new RangeError("invalid replication grant claims");
+  const payload = bytesToBase64url(encoder.encode(JSON.stringify(claims)));
+  const signature = await hmac(
+    await deriveNodeKey(master, input.node),
+    REPLICATION_SIGNATURE_DOMAIN + payload,
+  );
+  return `${REPLICATION_PREFIX}.${payload}.${bytesToBase64url(signature)}`;
+}
+
+/**
+ * The claims of a grant the master keyring signed and that is in force, or null. Nothing of a grant
+ * may be used before this: `gw` is where the Edge sends its Access token.
+ */
+export async function verifyReplicationGrant(
+  token: string | null,
+  keyring: RouteKeyring,
+  now = Date.now(),
+): Promise<ReplicationGrantClaims | null> {
+  if (token === null || token.length > REPLICATION_GRANT_MAX_LENGTH)
+    return null;
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== REPLICATION_PREFIX) return null;
+  const bytes = base64urlToBytes(parts[1]!),
+    given = base64urlToBytes(parts[2]!);
+  if (bytes === null || given === null || given.length !== SIGNATURE_BYTES)
+    return null;
+  let claims: unknown;
+  try {
+    claims = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
+    );
+  } catch {
+    return null;
+  }
+  if (!isReplicationGrantClaims(claims)) return null;
+  const master = keyring.keys.get(claims.kid);
+  if (master === undefined) return null;
+  const expected = await hmac(
+    await deriveNodeKey(master, claims.node),
+    REPLICATION_SIGNATURE_DOMAIN + parts[1],
+  );
+  let difference = 0;
+  for (let i = 0; i < SIGNATURE_BYTES; i++)
+    difference |= expected[i]! ^ given[i]!;
+  const seconds = Math.floor(now / 1000);
+  return difference === 0 &&
+    claims.exp > seconds &&
+    claims.iat <= seconds + ROUTE_TOKEN_SKEW_SECONDS &&
+    claims.exp - claims.iat <= REPLICATION_GRANT_LIFETIME_SECONDS
+    ? claims
+    : null;
 }

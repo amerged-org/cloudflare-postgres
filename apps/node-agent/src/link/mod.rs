@@ -16,6 +16,7 @@ mod identity;
 mod outbox;
 mod request;
 mod socket;
+mod stream;
 #[cfg(test)]
 pub(crate) mod test_server;
 
@@ -332,6 +333,11 @@ impl Link {
     /// Queues events (`NodeEvent`): admissions, early sleeps and wake timings.
     pub fn queue_events(&self, events: &[Value]) -> Result<(), Error> {
         self.inner.outbox.queue_events(events)
+    }
+
+    /// How a standby of the node reaches its primary (`agent::Dial`).
+    pub fn replication_dial(&self) -> crate::agent::Dial {
+        self.inner.api.transport().replication_dial()
     }
 
     /// Posts a batch of data events (`NodeDataEventReport`) of one database. Any success means the

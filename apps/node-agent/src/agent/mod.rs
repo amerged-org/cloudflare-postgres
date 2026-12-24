@@ -20,11 +20,15 @@ mod power;
 mod readahead;
 #[cfg(test)]
 mod real_gateway;
+mod relay;
 pub(crate) mod remove;
 mod repair;
 mod replacement;
 #[cfg(test)]
 mod replacement_tests;
+mod replica;
+#[cfg(test)]
+mod replica_tests;
 pub(crate) mod report;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -33,6 +37,7 @@ pub use cold::ColdSnapshotSource;
 pub(crate) use cold::VerificationCancellation;
 pub use entry::{Desired, Entry, Origin, Policy, Source};
 pub use readahead::{PREFETCH, Prefetch, Start};
+pub use relay::Dial;
 
 use crate::{
     admission::{Admission, Admitter, Facts, Permit, Running},
@@ -49,6 +54,7 @@ use crate::{
     storage::VolumeId,
     usage::Meter,
 };
+use entry::{Replication, Role};
 use pgcf_native_protocol::agent as protocol;
 use std::{
     collections::{HashMap, HashSet},
@@ -196,6 +202,8 @@ pub struct Parts<M: Machine> {
     pub prefetch: Prefetch,
     /// How a drain posts a batch of data events to Cloudflare (`drain::Post`).
     pub data_events: crate::drain::Post,
+    /// How a standby's stream reaches its primary.
+    pub replication: Dial,
 }
 
 /// Where a database stands on the node.
@@ -219,6 +227,8 @@ pub(crate) enum Phase {
     Deleted,
     /// A superseded generation or a fenced node: never started again.
     Retired,
+    /// PostgreSQL replays another node's writes and serves nobody (`replica`).
+    Standby,
 }
 
 /// A wake the node released before the page names it (`observationVerdict`): the actor's claim.
@@ -284,6 +294,8 @@ pub(crate) struct View {
     pub delete_failing_since_ms: Option<i64>,
     /// When the repair of the sleeping database's volume last failed (`Core::repair_asleep`).
     pub repair_failed_ms: Option<i64>,
+    /// What the node knows of the database's replication (`replica`).
+    pub replica: replica::Replica,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +306,14 @@ pub(crate) enum Reconcile {
     Again,
 }
 impl View {
+    /// The node has taken on the part of a primary (`Core::lead`). Only then is the gateway told
+    /// of it: one of a release before replication would end its channel over it.
+    fn leads(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.replication.as_ref())
+            .is_some_and(|part| !part.standby)
+    }
     /// Physical readiness is not a serving grant for a staged cold target. Keep the gateway,
     /// event drains and serving-usage accounting on this same durable boundary.
     pub(super) fn ungranted_cold(&self) -> bool {
@@ -332,6 +352,7 @@ impl View {
             reconcile: Reconcile::Idle,
             delete_failing_since_ms: None,
             repair_failed_ms: None,
+            replica: replica::Replica::default(),
         }
     }
 }
@@ -342,6 +363,10 @@ pub(crate) struct Db {
     pub lock: tokio::sync::Mutex<()>,
     view: Mutex<View>,
     boost: Mutex<Boost>,
+    /// The socket a standby reaches its primary on.
+    relay: Mutex<Option<relay::Relay>>,
+    /// A look at the database's replication runs (`Core::replication_pass`).
+    replicating: AtomicBool,
 }
 
 /// The CPU burst of a database's last wake (`Core::after_wake`), which ends when its quota is
@@ -480,6 +505,8 @@ pub struct Core<M: Machine> {
     drains: drains::Drains,
     /// How the drains post their batches (`Parts::data_events`).
     data_events: crate::drain::Post,
+    /// How a standby's stream reaches its primary (`Parts::replication`).
+    replication: Dial,
 }
 
 impl<M: Machine> Core<M> {
@@ -551,6 +578,7 @@ impl<M: Machine> Core<M> {
             slept_signal: Notify::new(),
             drains: drains::Drains::default(),
             data_events: parts.data_events,
+            replication: parts.replication,
         });
         (core, early)
     }
@@ -609,6 +637,8 @@ impl<M: Machine> Core<M> {
                     lock: tokio::sync::Mutex::new(()),
                     view: Mutex::new(View::new()),
                     boost: Mutex::new(Boost::default()),
+                    relay: Mutex::new(None),
+                    replicating: AtomicBool::new(false),
                 })
             })
             .clone()
@@ -800,6 +830,17 @@ fn table_entry(id: &str, view: &View) -> Option<protocol::Database> {
         operation,
         mode,
         route_revision: entry.route_revision,
+        replication: match &entry.replication {
+            Some(Replication {
+                operation,
+                role: Role::Primary { .. },
+                ..
+            }) if writer.is_some() && view.leads() => Some(protocol::Replication {
+                operation: operation.clone(),
+                storage_generation: entry.storage_generation,
+            }),
+            _ => None,
+        },
         writer,
     })
 }
@@ -822,6 +863,10 @@ impl<M: Machine> Core<M> {
             if !served {
                 db.end_boost();
             }
+        }
+        // Whatever ends a standby (a retired generation, a fence, a delete) ends its stream.
+        if db.phase() != Phase::Standby {
+            self.end_relay(db);
         }
         match entry {
             Some(entry) => {

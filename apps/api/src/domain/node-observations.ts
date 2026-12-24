@@ -15,6 +15,7 @@ import { eachBounded } from "./bounded.ts";
 import { databaseActor } from "./database-actor-sync.ts";
 import { recoverFailedResume, recoverQuiescence } from "./lifecycle.ts";
 import { powerTransitionStatements } from "./power-transition.ts";
+import { standbyObserved } from "./database-replicas.ts";
 import { hintDatabases } from "./node-hints.ts";
 import { applyLifecycleObservations } from "./lifecycle-observations.ts";
 import { coldStorageObservationAllowed } from "./cold-storage.ts";
@@ -564,6 +565,9 @@ async function applyObservation(
       if (!states.deleted) return false;
       set = { state: "deleted", power: "awake", applied: true, runtime: null };
       break;
+    // A standby of a storage generation D1 serves from this node cannot be: it is not taken.
+    case "standby":
+      return false;
   }
   const restoring = row.restore_operation !== null;
   if (
@@ -902,8 +906,13 @@ async function takeObservation(
   observation: NodeDatabaseObservation,
 ): Promise<ObservationVerdict> {
   let row = await readRow(env, observation.id, node.id);
-  // A database this node does not serve is not this node's to report.
-  if (row === null) return "stale";
+  // A database this node does not serve is not this node's to report, except the standby it holds
+  // of one, which the replica takes (`progressReplicas`) and the database row never.
+  if (row === null)
+    return (await standbyObserved(env.DB, node.id, observation))
+      ? "accept"
+      : "stale";
+
   if (
     row.storage_residency === "restoring" &&
     !(await coldStorageObservationAllowed(env, node.id, observation))

@@ -475,6 +475,27 @@ pub async fn ensure_backup_role(session: &Session) -> Result<(), Error> {
     session.batch(BACKUP_ROLE_SQL).await
 }
 
+/// Makes the role of the replication stream. It holds no right in any database: `pg_hba.conf` lets
+/// only the gateway's user in, and only to stream. A promotion makes it NOLOGIN, like every role
+/// the page does not name.
+pub async fn ensure_replication_role(session: &Session) -> Result<(), Error> {
+    let role = pgcf_native_protocol::wire("replicationRole");
+    session
+        .batch(&format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                   WHERE rolname = '{role}') THEN
+                 CREATE ROLE {role} NOLOGIN REPLICATION;
+               END IF;
+               IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                   WHERE rolname = '{role}' AND rolcanlogin AND rolreplication) THEN
+                 ALTER ROLE {role} LOGIN REPLICATION NOSUPERUSER NOBYPASSRLS;
+               END IF;
+             END $$"
+        ))
+        .await
+}
+
 /// Makes the database `<id>` owned by `owner`, which the tenant's roles use; the cluster's own
 /// `postgres` and `template1` stay for the agent.
 pub async fn ensure_database(session: &Session, database: &str, owner: &str) -> Result<(), Error> {

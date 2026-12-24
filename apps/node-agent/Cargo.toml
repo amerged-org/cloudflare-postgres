@@ -33,6 +33,7 @@ time = { version = "=0.3.55", features = ["formatting", "parsing"] }
 libc = "=0.2.190"
 
 [dev-dependencies]
+hmac = "=0.13.0"
 pgcf-native-gateway = { path = "../native-gateway" }
 tokio = { version = "=1.53.3", features = ["test-util"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }

@@ -112,6 +112,7 @@ pub async fn run<M: Machine>(machine: &M, account: &Account) -> Result<Checked, 
         max_connections: MAX_CONNECTIONS,
         archive_timeout_seconds: ARCHIVE_TIMEOUT_SECONDS,
         archive_command: None,
+        replicated: false,
     })
     .ok_or_else(|| report::invariant(Stage::SettingsBuild))?;
     let ident = settings::pg_ident(&machine.agent_user(), &account.name)

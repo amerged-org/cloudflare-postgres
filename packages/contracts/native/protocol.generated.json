@@ -35,7 +35,9 @@
     "MAX_STARTUP_BUFFER_BYTES": 65536,
     "DEFAULT_DATABASE_CONNECTION_LIMIT": 200,
     "DEFAULT_TOTAL_CONNECTION_LIMIT": 2000,
-    "MAX_ACTIVITY_RECORDS": 2000
+    "MAX_ACTIVITY_RECORDS": 2000,
+    "REPLICATION_GRANT_LIFETIME_SECONDS": 86400,
+    "REPLICATION_GRANT_MAX_LENGTH": 2048
   },
   "wire": {
     "routeKeyDomain": "pgcf-route-key/v2\n",
@@ -50,7 +52,13 @@
     "wakeRouteSignatureDomain": "pgcf-route/v5\n",
     "nodeRouteTokenPrefix": "v6",
     "nodeRouteSignatureDomain": "pgcf-route/v6\n",
-    "nodeRouteKeyDomain": "pgcf-route-key/v2\n"
+    "nodeRouteKeyDomain": "pgcf-route-key/v2\n",
+    "replicationGrantPrefix": "r1",
+    "replicationGrantSignatureDomain": "pgcf-replication/r1\n",
+    "replicationGrantHeader": "x-pgcf-replication-grant",
+    "replicationPath": "/replication",
+    "replicationRole": "pgcf_replica",
+    "replicationApplication": "pgcf_standby"
   },
   "patterns": {
     "database": "^[a-z][a-z0-9]{19}$",

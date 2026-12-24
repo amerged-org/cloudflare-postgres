@@ -206,6 +206,23 @@ impl ColdSnapshotRestore {
     }
 }
 
+/// The last decision of D1 on the database's replication that the node took, on disk before it is
+/// acted on or reported: a restarted agent starts a synchronous primary as one, and a standby is
+/// never taken for a database that serves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replication {
+    /// The storage generation is a standby's: it is not promoted yet.
+    pub standby: bool,
+    pub operation: String,
+    pub epoch: u64,
+    pub synchronous: bool,
+    /// Why the standby refused to promote at this epoch. It is final for the epoch, across a
+    /// restart: D1 opens the primary again on it, and nothing may promote after that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseState {
@@ -242,6 +259,10 @@ pub struct DatabaseState {
     /// Cloudflare has completed the cutover; a stale pending page can never revoke this fact.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cold_snapshot_committed: bool,
+    /// Absent for a database without a standby. An agent that does not know it refuses the file,
+    /// so that no older release starts a synchronous primary or a standby as a plain database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<Replication>,
 }
 impl DatabaseState {
     pub fn new(storage_generation: u64) -> Self {
@@ -260,7 +281,12 @@ impl DatabaseState {
             cold_snapshot_start_intent: false,
             cold_snapshot_serving: false,
             cold_snapshot_committed: false,
+            replication: None,
         }
+    }
+    /// Whether the volume holds a standby that was not promoted.
+    pub fn is_standby(&self) -> bool {
+        self.replication.as_ref().is_some_and(|held| held.standby)
     }
     fn valid(&self) -> bool {
         self.v == VERSION
@@ -315,6 +341,14 @@ impl DatabaseState {
                     && self.cold_snapshot_restore.is_some()))
             && (!self.cold_snapshot_start_intent || self.cold_snapshot_restore.is_some())
             && (!self.cold_snapshot_committed || self.cold_snapshot_serving)
+            && self.replication.as_ref().is_none_or(|held| {
+                operation_valid(&held.operation)
+                    && (1..=9_007_199_254_740_991).contains(&held.epoch)
+                    && !(held.standby && held.synchronous)
+                    && held.refused.as_deref().is_none_or(|refused| {
+                        held.standby && matches!(refused, "wal_incomplete" | "identity_mismatch")
+                    })
+            })
             && self.config.as_ref().is_none_or(|sha| {
                 sha.len() == 64
                     && sha

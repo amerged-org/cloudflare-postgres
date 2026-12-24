@@ -124,6 +124,20 @@ pub fn parse_capacity(bytes: &[u8]) -> Result<Capacity, &'static str> {
     read().ok_or("control_unreadable")
 }
 
+/// The offset of `xlog_seg_size` in PostgreSQL 18's `ControlFileData`.
+const SEGMENT_OFFSET: usize = 228;
+/// The size of a WAL segment of the cluster.
+pub fn parse_segment_bytes(bytes: &[u8]) -> Result<u64, &'static str> {
+    parse_control(bytes)?;
+    let word = bytes
+        .get(SEGMENT_OFFSET..SEGMENT_OFFSET + 4)
+        .ok_or("control_unreadable")?;
+    let size = u64::from(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+    (size.is_power_of_two() && (1 << 20..=1 << 30).contains(&size))
+        .then_some(size)
+        .ok_or("control_unreadable")
+}
+
 /// Parses the first bytes of a PostgreSQL 18 `pg_control`.
 pub fn parse_control(bytes: &[u8]) -> Result<Control, &'static str> {
     if bytes.len() < 52 {

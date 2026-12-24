@@ -2101,6 +2101,7 @@ impl TenantPg {
             max_connections: 20,
             archive_timeout_seconds: 60,
             archive_command: None,
+            replicated: false,
         })
         .unwrap();
         fs::write(data.join("postgresql.conf"), conf).unwrap();

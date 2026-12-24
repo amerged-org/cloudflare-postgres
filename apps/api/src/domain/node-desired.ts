@@ -7,6 +7,7 @@ import {
   FleetReleaseSpec,
   bytesToHex,
   NODE_ORDER_LIMIT,
+  type DatabaseReplication,
   type DesiredRole,
   type DesiredRoleRemoval,
   type NodeDesiredQuery,
@@ -22,7 +23,10 @@ import {
   type RoleRow,
 } from "./rows.ts";
 import type { NodeCaller } from "./node-auth.ts";
-import { ensureArchiveCredentials } from "./archive-credentials.ts";
+import {
+  ensureArchiveCredentials,
+  STANDBY_ON_NODE,
+} from "./archive-credentials.ts";
 import { moveTargets, type MoveTarget } from "./database-moves.ts";
 import {
   coldStorageTargets,
@@ -32,6 +36,7 @@ import {
   coldStorageVerificationCancellations,
 } from "./cold-storage.ts";
 import { replacementTargets } from "./database-replacements.ts";
+import { nodeReplicates, replicaParts } from "./database-replicas.ts";
 import { openNodeOrders } from "./lifecycle-orders.ts";
 import { openDiagnosticRequests } from "./node-diagnostics.ts";
 import {
@@ -39,6 +44,7 @@ import {
   requireExtendedNative,
   requireManagedExtensionsNative,
   coldStorageNativeGuard,
+  replicationNativeGuard,
 } from "./native-capabilities.ts";
 import {
   credentialsRevision,
@@ -306,7 +312,21 @@ export async function nodeDesiredPage(
         { reason: "not_ready" },
       );
   }
-  // The databases of the node, and those a move restores onto it from another.
+  const replicates = await nodeReplicates(env.DB, node.id);
+  if (replicates) {
+    const guard = replicationNativeGuard(env, { nodeId: node.id }, now, true);
+    if (
+      !(await env.DB.prepare(`SELECT 1 WHERE ${guard.sql}`)
+        .bind(...guard.bindings)
+        .first())
+    )
+      throw new ApiError(
+        "conflict",
+        "Replication requires a qualified native release",
+        { reason: "not_ready" },
+      );
+  }
+  // The databases of the node, and those a move restores onto it or a replica holds on it.
   const result = await env.DB.prepare(
     `SELECT d.id,d.generation,d.desired_state,d.suspension_reason,d.storage_generation,d.archive_path,d.pg_major,d.managed_extensions_json,
        COALESCE(ae.route_revision,1) route_revision,dr.memory_mib,dr.cpu_millicores,dr.storage_mib,s.max_connections,
@@ -332,12 +352,14 @@ export async function nodeDesiredPage(
            AND NOT(d.desired_state='deleted' AND d.observed_state='deleted' AND d.observed_generation=d.generation
              AND NOT EXISTS(SELECT 1 FROM node_volumes v WHERE v.node_id=d.node_id AND v.database_id=d.id)))
          OR d.id IN(SELECT database_id FROM database_moves WHERE target_node_id=? AND status='restoring')
+         OR d.id IN(SELECT database_id FROM database_replicas WHERE standby_node_id=? AND ${STANDBY_ON_NODE})
          OR d.id IN(SELECT database_id FROM database_replacements WHERE node_id=? AND phase IN('proving','restoring','rolling_back'))
          OR d.id IN(SELECT database_id FROM database_cold_storage WHERE target_node_id=? AND phase IN('restoring','activating')))
        ${query.after ? "AND d.id>?" : ""} ${query.ids ? "AND d.id IN(SELECT value FROM json_each(?))" : ""} ORDER BY d.id LIMIT ?`,
   )
     .bind(
       node.region_id,
+      node.id,
       node.id,
       node.id,
       node.id,
@@ -365,6 +387,9 @@ export async function nodeDesiredPage(
     now,
     true,
   );
+  const replicas = replicates
+    ? await replicaParts(env, node.id, now)
+    : undefined;
   // The credentials the page names are issued here, a batch for the whole page. A database the
   // node may not hold one for is not on the page.
   const staged = new Map<
@@ -372,11 +397,13 @@ export async function nodeDesiredPage(
       Omit<MoveTarget, "origin"> & {
         origin?: MoveTarget["origin"];
         cold_snapshot_pending?: boolean;
+        replication?: DatabaseReplication;
       }
     >([
       ...(await moveTargets(env.DB, node.id, now)),
       ...(await replacementTargets(env, node.id, now)),
       ...(await coldStorageTargets(env, node.id, now)),
+      ...(replicas?.standbys ?? []),
     ]),
     issued = await ensureArchiveCredentials(
       env.DB,
@@ -441,15 +468,18 @@ export async function nodeDesiredPage(
               row.create_failed === 0
             ? { kind: "create" as const }
             : undefined;
-    const managedExtensions = managedExtensionsOf(row);
+    const managedExtensions = managedExtensionsOf(row),
+      replication = move?.replication ?? replicas?.primaries.get(row.id);
     databases.push({
       id: row.id,
       // A move target serves the generation the move staged; the database row still says the source's.
       generation: move?.generation ?? row.generation,
       operation: move?.operation ?? row.operation,
       // An idle sleeper wakes on connect like any running database; only a manual suspend does not.
+      // A standby follows whatever its primary does.
       desired_state:
-        row.desired_state === "suspended" && row.suspension_reason === "idle"
+        move?.replication !== undefined ||
+        (row.desired_state === "suspended" && row.suspension_reason === "idle")
           ? "running"
           : row.desired_state,
       route_revision: row.route_revision,
@@ -475,6 +505,7 @@ export async function nodeDesiredPage(
         credential: credential!,
       },
       ...(origin ? { origin } : {}),
+      ...(replication ? { replication } : {}),
       ...(move && "cold_snapshot_pending" in move
         ? { cold_snapshot_pending: true }
         : {}),
