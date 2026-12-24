@@ -15,7 +15,14 @@ import {
   runInfrastructureHealthAlerts,
 } from "../../src/domain/infrastructure-alerts.ts";
 import { evaluateAlerts } from "../../src/cron-watchdog.ts";
-import { cleanupFixtures, fixture, nodeRequest } from "./fixtures.ts";
+import {
+  cleanupFixtures,
+  fixture,
+  nodeRequest,
+  report,
+  request,
+  verdicts,
+} from "./fixtures.ts";
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -485,6 +492,267 @@ it("alarms a base backup older than 36 h of awake time and excludes hibernated, 
   await runInfrastructureHealthAlerts(hook.env, now + 1000, hook.fetcher);
   expect(await status(f, "database_base_backup_stale")).toMatchObject({
     active: false,
+  });
+});
+
+const setBackup = (id: string, columns: Record<string, string | null>) =>
+  env.DB.prepare(
+    `UPDATE databases SET ${Object.keys(columns)
+      .map((key) => `${key}=?`)
+      .join(",")} WHERE id=?`,
+  )
+    .bind(...Object.values(columns), id)
+    .run();
+const lifecycle = (id: string, kind: string, at: string) =>
+  env.DB.prepare(
+    "INSERT INTO lifecycle_events(database_id,kind,node_id,size_class_id,generation,occurred_at) SELECT id,?,node_id,size_class_id,generation,? FROM databases WHERE id=?",
+  )
+    .bind(kind, at, id)
+    .run();
+/** An awake database whose last base backup is `hours` old and that has been awake since. */
+const overdue = (f: Fixture, name: string, now: number, hours: number) =>
+  database(
+    f,
+    name,
+    awake(now, {
+      backup_health: "ok",
+      backup_observed_at: ago(now, 10_000),
+      backup_last_completed_at: ago(now, hours * HOUR),
+    }),
+  );
+/** The columns a sleep leaves behind, idle or asked for. */
+const asleep = (id: string, reason: "idle" | "manual" = "idle") =>
+  setBackup(id, {
+    desired_state: "suspended",
+    suspension_reason: reason,
+    observed_state: "provisioning",
+    observed_power: "hibernated",
+  });
+
+it("keeps a stale base backup alarmed through the node's sleeps and wakes until a new one completes", async () => {
+  // Live (EU1, 2026-12-23): one database without a base backup since 2026-12-01 woke and slept
+  // many times a day. Every sleep sent a recovery and every wake the alarm again.
+  const f = await fixture(),
+    hook = receiver(),
+    old = {
+      backup: {
+        backup_id: "20261201T073900",
+        timeline: 1,
+        completed_at: ago(Date.now(), 23 * 24 * HOUR),
+      },
+    },
+    evaluate = async () => {
+      await runInfrastructureHealthAlerts(hook.env, Date.now(), hook.fetcher);
+      return status(f, "database_base_backup_stale");
+    },
+    id = await database(f, "sleeper", {
+      created_at: ago(Date.now(), 40 * 24 * HOUR),
+    });
+  expect(await verdicts(await report(f, id, 1, "ready", old))).toEqual([
+    "accept",
+  ]);
+  const first = await evaluate();
+  expect(first).toMatchObject({ active: true });
+  expect(hook.events.map((value) => value.event.database_ids)).toEqual([[id]]);
+  let generation = 1;
+  for (let round = 0; round < 2; round++) {
+    // The base backup fails, the idle sleep goes on without it.
+    expect(
+      await verdicts(await report(f, id, generation, "asleep", old)),
+    ).toEqual(["accept"]);
+    expect(await evaluate()).toEqual(first);
+    const resumed = await request(
+      `/v1/databases/${id}/resume`,
+      f.integrator,
+      "POST",
+    );
+    expect(resumed.status).toBe(202);
+    expect(await evaluate()).toEqual(first);
+    generation += 2;
+    expect(
+      await verdicts(await report(f, id, generation, "ready", old)),
+    ).toEqual(["accept"]);
+    expect(await evaluate()).toEqual(first);
+  }
+  expect(hook.events).toHaveLength(1);
+  expect(hook.recoveries).toHaveLength(0);
+  // The idle sleep takes the backup that is due and reports it with the sleep.
+  expect(
+    await verdicts(
+      await report(f, id, generation, "asleep", {
+        backup: {
+          backup_id: "20261224T060100",
+          timeline: 1,
+          completed_at: new Date().toISOString(),
+        },
+      }),
+    ),
+  ).toEqual(["accept"]);
+  expect(await evaluate()).toMatchObject({ active: false });
+  await evaluate();
+  expect(hook.events).toHaveLength(1);
+  expect(hook.recoveries).toHaveLength(1);
+  expect(hook.recoveries[0]!.event).toMatchObject({
+    event_id: first!.event_id,
+    episode_started_at: first!.occurred_at,
+  });
+});
+
+it("carries an overdue sleeper into the event of the next overdue database and recovers only after both", async () => {
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    evaluate = async (at: number) => {
+      await runInfrastructureHealthAlerts(hook.env, at, hook.fetcher);
+      return status(f, "database_base_backup_stale");
+    },
+    a = await overdue(f, "a", now, 90);
+  await evaluate(now);
+  await asleep(a);
+  // Neither a report that names no backup, nor an older one, nor the node's silence is a backup.
+  await setBackup(a, { backup_last_completed_at: null });
+  expect(await evaluate(now + 1000)).toMatchObject({ active: true });
+  await setBackup(a, {
+    backup_last_completed_at: ago(now, 200 * HOUR),
+    backup_health: "unknown",
+    backup_observed_at: ago(now, 5 * HOUR),
+  });
+  expect(await evaluate(now + 2000)).toMatchObject({ active: true });
+  expect(hook.events).toHaveLength(1);
+  const b = await overdue(f, "b", now, 40);
+  await evaluate(now + 3000);
+  expect(hook.events).toHaveLength(2);
+  expect(new Set(hook.events[1]!.event.database_ids)).toEqual(new Set([a, b]));
+  await setBackup(b, { backup_last_completed_at: ago(now, 1000) });
+  expect(await evaluate(now + 4000)).toMatchObject({ active: true });
+  expect(hook.recoveries).toHaveLength(0);
+  // The backup is a fact: it ends the episode although the node has not named the database since.
+  await setBackup(a, { backup_last_completed_at: ago(now, 500) });
+  expect(await evaluate(now + 5000)).toMatchObject({ active: false });
+  expect(hook.events).toHaveLength(2);
+  expect(hook.recoveries).toHaveLength(1);
+});
+
+it("keeps a suspended database with a stale base backup alarmed until it is deleted", async () => {
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    evaluate = async (at: number) => {
+      await runInfrastructureHealthAlerts(hook.env, at, hook.fetcher);
+      return status(f, "database_base_backup_stale");
+    },
+    id = await overdue(f, "paused", now, 90);
+  await evaluate(now);
+  await asleep(id, "manual");
+  await lifecycle(id, "suspended", ago(now, -1000));
+  expect(await evaluate(now + 2000)).toMatchObject({ active: true });
+  // Resumed, its count would start at the wake for a new alarm; the open one has no new backup.
+  await lifecycle(id, "woke", ago(now, -3000));
+  await setBackup(id, {
+    desired_state: "running",
+    suspension_reason: null,
+    observed_state: "ready",
+    observed_power: "awake",
+    backup_observed_at: ago(now, -3000),
+  });
+  expect(await evaluate(now + 4000)).toMatchObject({ active: true });
+  await setBackup(id, {
+    desired_state: "deleted",
+    deleted_at: ago(now, -5000),
+  });
+  expect(await evaluate(now + 6000)).toMatchObject({ active: false });
+  expect(hook.events).toHaveLength(1);
+  expect(hook.recoveries).toHaveLength(1);
+});
+
+it("announces a listed database that misses its backup again after a new one while another holds the episode", async () => {
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    // At the later times the node is stale too, which is an event of its own.
+    alarms = () =>
+      hook.events
+        .map((value) => value.event)
+        .filter((event) => event.kind === "database_base_backup_stale"),
+    evaluate = async (at: number) => {
+      await runInfrastructureHealthAlerts(hook.env, at, hook.fetcher);
+      return status(f, "database_base_backup_stale");
+    },
+    a = await overdue(f, "a", now, 90),
+    b = await overdue(f, "b", now, 80);
+  await evaluate(now);
+  await asleep(b);
+  await setBackup(a, { backup_last_completed_at: ago(now, 1000) });
+  const later = now + 40 * HOUR;
+  await setBackup(a, { backup_observed_at: ago(later, 10_000) });
+  await evaluate(later);
+  await evaluate(later + 1000);
+  expect(alarms().map((event) => event.occurred_at)).toEqual([
+    new Date(now).toISOString(),
+    new Date(later).toISOString(),
+  ]);
+  expect(new Set(alarms()[1]!.database_ids)).toEqual(new Set([a, b]));
+  // Asleep, it is held by the new episode after the other one has its backup.
+  await asleep(a);
+  await setBackup(b, { backup_last_completed_at: ago(later, 0) });
+  expect(await evaluate(later + 2000)).toMatchObject({ active: true });
+  expect(hook.recoveries).toHaveLength(0);
+});
+
+it("opens an episode again whose sleeping database recovered without a new base backup", async () => {
+  // What the evaluation before this rule left behind: cleared at the sleep, no backup since.
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    // At the later times the node is stale too, which is an event of its own.
+    alarms = () =>
+      hook.events
+        .map((value) => value.event)
+        .filter((event) => event.kind === "database_base_backup_stale"),
+    evaluate = async (at: number) => {
+      await runInfrastructureHealthAlerts(hook.env, at, hook.fetcher);
+      return status(f, "database_base_backup_stale");
+    },
+    id = await overdue(f, "hidden", now, 90);
+  await evaluate(now);
+  await asleep(id);
+  await env.DB.prepare(
+    "UPDATE infrastructure_alerts SET active=0,resolved_at=? WHERE region_id=? AND kind='database_base_backup_stale'",
+  )
+    .bind(ago(now, -1000), f.region)
+    .run();
+  expect(await evaluate(now + 2000)).toMatchObject({
+    active: true,
+    occurred_at: new Date(now + 2000).toISOString(),
+  });
+  await evaluate(now + 3000);
+  expect(alarms()).toHaveLength(2);
+  // Cleared by a backup, it stays cleared however long the database sleeps.
+  await setBackup(id, { backup_last_completed_at: ago(now, -3500) });
+  expect(await evaluate(now + 4000)).toMatchObject({ active: false });
+  expect(await evaluate(now + 400 * HOUR)).toMatchObject({ active: false });
+  expect(alarms()).toHaveLength(2);
+});
+
+it("does not alarm a database at its wake because its generation changed while it slept", async () => {
+  // Live (US1, 2026-12-24): a resize of a sleeping database writes another `hibernated` event. It
+  // was read as a sleep that missed its backup, and a healthy database was alarmed as it woke.
+  const f = await fixture(),
+    now = Date.now(),
+    hook = receiver(),
+    id = await overdue(f, "resized-asleep", now, 72);
+  await lifecycle(id, "woke", ago(now, 72.1 * HOUR));
+  await lifecycle(id, "hibernated", ago(now, 72 * HOUR));
+  await lifecycle(id, "hibernated", ago(now, 23 * HOUR));
+  await lifecycle(id, "woke", ago(now, 60_000));
+  await runInfrastructureHealthAlerts(hook.env, now, hook.fetcher);
+  expect(await status(f, "database_base_backup_stale")).toBeUndefined();
+  // Awake for 36 h without a backup, it is.
+  const later = now + 36 * HOUR;
+  await setBackup(id, { backup_observed_at: ago(later, 10_000) });
+  await runInfrastructureHealthAlerts(hook.env, later, hook.fetcher);
+  expect(await status(f, "database_base_backup_stale")).toMatchObject({
+    active: true,
   });
 });
 
