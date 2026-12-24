@@ -350,7 +350,8 @@ async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back()
         .await
         .unwrap();
     let turn = format!("op_{}", "v".repeat(20));
-    let primary = pair.primary.clone();
+    let mut primary = pair.primary.clone();
+    primary["replication"]["turn"] = json!(turn);
     apply(
         &pair.b,
         &primary,
