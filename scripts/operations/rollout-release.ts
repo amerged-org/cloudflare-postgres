@@ -300,7 +300,13 @@ function permit({ node, gateway, units }: Change, options: RolloutOptions) {
 const facts = ({ change, node, former }: Plan) => ({
   change,
   node_uid: node.node_uid,
-  os: node.os,
+  // Without `booted_at`: an agent that starts computes it anew, and it can differ by a second.
+  os: [
+    node.os!.boot_id,
+    node.os!.kernel_release,
+    node.os!.packages_sha256,
+    node.os!.host_files_sha256,
+  ],
   assignment: [
     former.revision,
     former.release_id,
