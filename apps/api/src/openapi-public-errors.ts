@@ -102,7 +102,7 @@ export const publicRouteErrors: Readonly<Record<string, readonly number[]>> = {
   "PUT /v1/databases/{id}/replica/automation": [400, 401, 403, 404, 409, 500],
   "POST /v1/nodes/{id}/handover": [400, 401, 403, 404, 409, 500],
   "GET /v1/nodes/{id}/handover": [400, 401, 403, 404, 500],
-  "DELETE /v1/nodes/{id}/handover": [400, 401, 403, 404, 409, 500],
+  "DELETE /v1/nodes/{id}/handover/{operation}": [400, 401, 403, 404, 500],
   // reserveNodeAddition's slot refusal is NodeStateError.capacity_unavailable -> 503.
   "POST /v1/nodes/additions": [400, 401, 403, 404, 409, 500, 503],
   // This list reads each stored addition through readNodeAddition and its intent-integrity guard.

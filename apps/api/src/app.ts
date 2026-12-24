@@ -76,6 +76,7 @@ export const DIAGNOSTIC_ROUTES = new Set([
   "/v1/databases/:id/replica/failover",
   "/v1/databases/:id/replica/automation",
   "/v1/nodes/:id/handover",
+  "/v1/nodes/:id/handover/:operation",
   "/v1/databases/:id/restore-in-place",
   "/v1/databases/:id/restores/in-place",
   "/v1/costs/node-facts",

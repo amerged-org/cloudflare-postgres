@@ -2,6 +2,7 @@
 // Opt-in notifications only. Placement and purchase decisions deliberately keep their own rules.
 import { CapacityAlertPolicy } from "@pgcf/contracts/nodes";
 import type { InfraAlert } from "@pgcf/contracts";
+import type { Guard } from "./database-replicas.ts";
 import {
   LATEST_SAMPLES_SQL,
   NODE_OBSERVATION_MAX_AGE_MS,
@@ -35,20 +36,20 @@ interface Pressure {
   cpu_count: number;
   data_count: number;
   metadata_count: number;
+  evidence: string;
 }
 const ratio = (used: string, total: string) =>
   `CAST(1000000.0*(${used})/NULLIF((${total}),0) AS INTEGER)`;
 
-async function pressureReadings(
-  db: D1Database,
+/** What each fresh node of a region measured, now and over the policy's persistence. */
+function readingsQuery(
   regionId: string,
   policy: CapacityAlertPolicy,
   now: number,
-): Promise<Pressure[]> {
+): Guard {
   const minutes = policy.persistence_seconds / 60;
-  const readings = await db
-    .prepare(
-      `WITH latest AS (
+  return {
+    sql: `WITH latest AS (
     ${LATEST_SAMPLES_SQL} AND n.region_id=? AND n.lost_at IS NULL
       AND julianday(n.last_observed_at)>=julianday(?) AND julianday(n.last_observed_at)<=julianday(?)
   ), samples AS (
@@ -64,7 +65,7 @@ async function pressureReadings(
     SELECT node_id,MIN(ram) ram_min,MIN(cpu) cpu_min,MIN(data) data_min,MIN(metadata) metadata_min,
       COUNT(ram) ram_count,COUNT(cpu) cpu_count,COUNT(data) data_count,COUNT(metadata) metadata_count
     FROM samples WHERE minute>=last_minute-? GROUP BY node_id
-  ) SELECT l.node_id id,
+  ) SELECT l.node_id id,l.observed_at,
       ${ratio("l.memory_total_bytes-l.memory_available_bytes", "l.memory_total_bytes")} ram,
       ${ratio("l.cpu_busy_millicores", "l.cpu_cores*1000")} cpu,
       ${ratio("l.pool_data_used_bytes", "l.pool_data_total_bytes")} data,
@@ -72,15 +73,32 @@ async function pressureReadings(
       s.ram_min,s.cpu_min,s.data_min,s.metadata_min,
       COALESCE(s.ram_count,0) ram_count,COALESCE(s.cpu_count,0) cpu_count,
       COALESCE(s.data_count,0) data_count,COALESCE(s.metadata_count,0) metadata_count
-    FROM latest l LEFT JOIN sustained s ON s.node_id=l.node_id ORDER BY l.node_id`,
-    )
-    .bind(
+    FROM latest l LEFT JOIN sustained s ON s.node_id=l.node_id`,
+    bindings: [
       regionId,
       new Date(now - NODE_OBSERVATION_MAX_AGE_MS).toISOString(),
       new Date(now + 5000).toISOString(),
       minuteOf(now) - minutes - 3,
       minutes,
+    ],
+  };
+}
+/** All of a node's reading as one text, to compare it with a later look. */
+const EVIDENCE =
+  "json_array(e.id,e.observed_at,e.ram,e.cpu,e.data,e.metadata,e.ram_min,e.cpu_min,e.data_min,e.metadata_min,e.ram_count,e.cpu_count,e.data_count,e.metadata_count)";
+
+async function pressureReadings(
+  db: D1Database,
+  regionId: string,
+  policy: CapacityAlertPolicy,
+  now: number,
+): Promise<Pressure[]> {
+  const query = readingsQuery(regionId, policy, now);
+  const readings = await db
+    .prepare(
+      `SELECT e.*,${EVIDENCE} evidence FROM (${query.sql}) e ORDER BY e.id`,
     )
+    .bind(...query.bindings)
     .all<Pressure>();
   return readings.results;
 }
@@ -111,27 +129,40 @@ const sustained = (
 };
 
 /**
- * The nodes of a region that are under sustained pressure by the operator's action thresholds, and
- * the ones that are known to be below all of them now. A node without a fresh sample is neither.
+ * Whether a replica's primary is on a node of the region that is under sustained pressure by the
+ * operator's action thresholds, and its standby on one that is known to be below all of them now. A
+ * node without a fresh sample is neither. Null: no two such nodes. The guard measures both nodes again
+ * in the write it is part of, and holds only while each reading is exactly the one decided on.
  */
-export async function pressuredNodes(
+export async function pressureRelief(
   db: D1Database,
   regionId: string,
   policy: CapacityAlertPolicy,
   now: number,
-): Promise<{ pressured: string[]; relaxed: string[] }> {
-  const nodes = await pressureReadings(db, regionId, policy, now);
+): Promise<Guard | null> {
+  const nodes = await pressureReadings(db, regionId, policy, now),
+    pressured = nodes.filter((node) =>
+      RESOURCES.some((r) => sustained(node, r, policy)),
+    ),
+    relaxed = nodes.filter((node) =>
+      RESOURCES.every(
+        (r) => node[r] !== null && node[r] < actionThreshold(policy, r),
+      ),
+    );
+  if (pressured.length === 0 || relaxed.length === 0) return null;
+  const query = readingsQuery(regionId, policy, now);
+  const still = (side: "primary" | "standby", decided: Pressure[]): Guard => ({
+    sql: `${side}_node_id IN(SELECT e.id FROM (${query.sql}) e WHERE ${EVIDENCE} IN(SELECT value FROM json_each(?)))`,
+    bindings: [
+      ...query.bindings,
+      JSON.stringify(decided.map((node) => node.evidence)),
+    ],
+  });
+  const primary = still("primary", pressured),
+    standby = still("standby", relaxed);
   return {
-    pressured: nodes
-      .filter((node) => RESOURCES.some((r) => sustained(node, r, policy)))
-      .map((node) => node.id),
-    relaxed: nodes
-      .filter((node) =>
-        RESOURCES.every(
-          (r) => node[r] !== null && node[r] < actionThreshold(policy, r),
-        ),
-      )
-      .map((node) => node.id),
+    sql: `${primary.sql} AND ${standby.sql}`,
+    bindings: [...primary.bindings, ...standby.bindings],
   };
 }
 

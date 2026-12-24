@@ -6,6 +6,8 @@ ALTER TABLE database_replicas ADD COLUMN automatic_pressure INTEGER NOT NULL DEF
 -- Why Cloudflare starts none any more, until an administrator sets the consents again.
 ALTER TABLE database_replicas ADD COLUMN automation_halted TEXT
   CHECK (automation_halted IS NULL OR (length(automation_halted) BETWEEN 1 AND 64 AND NOT automation_halted GLOB '*[^a-z0-9_]*'));
+-- Counts what an administrator decided and every halt, so that a decision is made on what was read.
+ALTER TABLE database_replicas ADD COLUMN automation_revision INTEGER NOT NULL DEFAULT 0 CHECK (automation_revision >= 0);
 -- Who started the turn of the row: NULL is an administrator.
 ALTER TABLE database_replicas ADD COLUMN turn_cause TEXT CHECK (turn_cause IS NULL OR turn_cause IN ('handover', 'pressure'));
 
@@ -16,6 +18,8 @@ CREATE TABLE node_handovers (
     CHECK (length(operation) = 23 AND substr(operation, 1, 3) = 'op_' AND NOT substr(operation, 4) GLOB '*[^a-z0-9]*'),
   node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
   region_id TEXT NOT NULL REFERENCES regions(id),
+  -- The node's handover before this one: a request is made after one it names, and only once.
+  previous TEXT REFERENCES node_handovers(operation),
   not_before TEXT NOT NULL CHECK (length(not_before) = 24 AND not_before GLOB '????-??-??T??:??:??.???Z'),
   not_after TEXT NOT NULL CHECK (length(not_after) = 24 AND not_after GLOB '????-??-??T??:??:??.???Z'),
   created_at TEXT NOT NULL CHECK (length(created_at) = 24 AND created_at GLOB '????-??-??T??:??:??.???Z'),
@@ -27,12 +31,12 @@ CREATE TABLE node_handovers (
   CHECK ((reason IS NOT NULL) = (outcome IS 'stopped'))
 );
 CREATE UNIQUE INDEX node_handovers_open_idx ON node_handovers(region_id) WHERE completed_at IS NULL;
-CREATE INDEX node_handovers_node_idx ON node_handovers(node_id, created_at);
+CREATE UNIQUE INDEX node_handovers_node_idx ON node_handovers(node_id, COALESCE(previous, ''));
 ALTER TABLE database_replicas ADD COLUMN handover TEXT REFERENCES node_handovers(operation) ON DELETE SET NULL;
 
 -- A handover that is over stays over, and none changes its node or its window.
 CREATE TRIGGER node_handovers_final BEFORE UPDATE ON node_handovers
-WHEN OLD.completed_at IS NOT NULL OR NEW.operation <> OLD.operation OR NEW.node_id <> OLD.node_id OR NEW.region_id <> OLD.region_id
+WHEN OLD.completed_at IS NOT NULL OR NEW.operation <> OLD.operation OR NEW.node_id <> OLD.node_id OR NEW.region_id <> OLD.region_id OR NEW.previous IS NOT OLD.previous
   OR NEW.not_before <> OLD.not_before OR NEW.not_after <> OLD.not_after OR NEW.created_at <> OLD.created_at
 BEGIN SELECT RAISE(ABORT, 'node_handover_final'); END;
 
@@ -47,3 +51,9 @@ WHEN NEW.turn_cause IS NOT NULL AND (
   OR (NEW.turn IS OLD.turn AND NEW.turn_cause IS NOT OLD.turn_cause)
   OR NEW.status = 'fencing')
 BEGIN SELECT RAISE(ABORT, 'database_replica_automatic'); END;
+
+CREATE TRIGGER database_replicas_automation_revision BEFORE UPDATE ON database_replicas
+WHEN (NEW.automation_revision <> OLD.automation_revision AND NEW.automation_revision <> OLD.automation_revision + 1)
+  OR (NEW.automation_revision = OLD.automation_revision AND (NEW.automatic_maintenance <> OLD.automatic_maintenance
+    OR NEW.automatic_pressure <> OLD.automatic_pressure OR NEW.automation_halted IS NOT OLD.automation_halted))
+BEGIN SELECT RAISE(ABORT, 'database_replica_automation_revision'); END;

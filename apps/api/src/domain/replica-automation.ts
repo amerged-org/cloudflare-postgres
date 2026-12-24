@@ -3,7 +3,7 @@ import { DatabaseId, newOperationId, NodeId } from "@pgcf/contracts";
 import { CapacityAlertPolicy } from "@pgcf/contracts/nodes";
 import { ApiError } from "../api-error.ts";
 import type { Env } from "../env.ts";
-import { pressuredNodes } from "./capacity-pressure.ts";
+import { pressureRelief } from "./capacity-pressure.ts";
 import {
   activeReplica,
   live,
@@ -93,22 +93,42 @@ function waitsFor(row: ReplicaRow, now: number): string | null {
 /**
  * Sets which causes may hand the database over without an administrator, and lifts a halt. A
  * switchover that already runs goes on. The consents end with the replica.
+ *
+ * The request names the replica and the revision it was decided on. One that comes late, after
+ * another replica, another decision or a halt, changes nothing; the same one again is answered as
+ * it was done.
  */
 export async function setReplicaAutomation(
   env: Env,
   databaseId: string,
-  consent: { maintenance: boolean; pressure: boolean },
+  consent: {
+    replica: string;
+    revision: number;
+    maintenance: boolean;
+    pressure: boolean;
+  },
 ): Promise<DatabaseReplica> {
   DatabaseId.parse(databaseId);
+  const wanted = [Number(consent.maintenance), Number(consent.pressure)];
+  await env.DB.prepare(
+    `UPDATE database_replicas SET automatic_maintenance=?,automatic_pressure=?,automation_halted=NULL,automation_revision=automation_revision+1
+      WHERE operation=? AND database_id=? AND completed_at IS NULL AND automation_revision=?`,
+  )
+    .bind(...wanted, consent.replica, databaseId, consent.revision)
+    .run();
   const row = await activeReplica(env.DB, databaseId);
   if (!row) throw new ApiError("not_found", "The database has no replica");
-  const set = await env.DB.prepare(
-    "UPDATE database_replicas SET automatic_maintenance=?,automatic_pressure=?,automation_halted=NULL WHERE operation=? AND completed_at IS NULL",
+  if (
+    row.operation !== consent.replica ||
+    row.automation_revision !== consent.revision + 1 ||
+    row.automation_halted !== null ||
+    row.automatic_maintenance !== wanted[0] ||
+    row.automatic_pressure !== wanted[1]
   )
-    .bind(Number(consent.maintenance), Number(consent.pressure), row.operation)
-    .run();
-  if (set.meta.changes !== 1)
-    throw new ApiError("conflict", "The replica ended; read it again");
+    throw new ApiError(
+      "conflict",
+      "The replica or its automation changed since it was read; read it and decide again",
+    );
   return (await readReplica(env.DB, databaseId))!;
 }
 
@@ -118,6 +138,7 @@ interface HandoverRow {
   operation: string;
   node_id: string;
   region_id: string;
+  previous: string | null;
   not_before: string;
   not_after: string;
   created_at: string;
@@ -150,13 +171,9 @@ const LISTED = 200;
 const CONSENTED =
   "completed_at IS NULL AND primary_node_id=? AND automatic_maintenance=1";
 
-const openHandover = (db: D1Database, nodeId: string) =>
-  db
-    .prepare(
-      "SELECT * FROM node_handovers WHERE node_id=? AND completed_at IS NULL",
-    )
-    .bind(nodeId)
-    .first<HandoverRow>();
+/** The node's newest handover: the one that no other names as its previous. */
+const NEWEST =
+  "SELECT h.operation FROM node_handovers h WHERE h.node_id=? AND NOT EXISTS(SELECT 1 FROM node_handovers later WHERE later.previous=h.operation)";
 
 async function handoverView(
   db: D1Database,
@@ -213,26 +230,30 @@ export async function readNodeHandover(
   now = Date.now(),
 ): Promise<NodeHandover | null> {
   const row = await db
-    .prepare(
-      "SELECT * FROM node_handovers WHERE node_id=? ORDER BY completed_at IS NULL DESC,created_at DESC,operation DESC LIMIT 1",
-    )
+    .prepare(`SELECT * FROM node_handovers WHERE operation=(${NEWEST})`)
     .bind(nodeId)
     .first<HandoverRow>();
   return row === null ? null : handoverView(db, row, now);
 }
 
-/** Schedules the handover of a node. The same request again answers with the open one. */
+/**
+ * Schedules the handover of a node. The request names the node's newest handover it was decided
+ * after, null for none, and one handover follows each. So the same request again is answered with
+ * the handover it scheduled, also when that one is over, and never schedules another.
+ */
 export async function scheduleNodeHandover(
   env: Env,
   request: {
     nodeId: string;
     nodeUid: string;
+    previous: string | null;
     notBefore: string;
     notAfter: string;
   },
   now = Date.now(),
 ): Promise<NodeHandover> {
   const nodeId = NodeId.parse(request.nodeId),
+    { previous } = request,
     from = Date.parse(request.notBefore),
     until = Date.parse(request.notAfter);
   const node = await env.DB.prepare(
@@ -246,19 +267,25 @@ export async function scheduleNodeHandover(
       "conflict",
       "A handover requires the current physical node identity",
     );
-  const same = (open: HandoverRow) => {
+  const scheduled = async (): Promise<NodeHandover | null> => {
+    const row = await env.DB.prepare(
+      "SELECT * FROM node_handovers WHERE node_id=? AND previous IS ?",
+    )
+      .bind(nodeId, previous)
+      .first<HandoverRow>();
+    if (!row) return null;
     if (
-      Date.parse(open.not_before) !== from ||
-      Date.parse(open.not_after) !== until
+      Date.parse(row.not_before) !== from ||
+      Date.parse(row.not_after) !== until
     )
       throw new ApiError(
         "conflict",
-        "The node has an open handover with another window; cancel it first",
+        "Another handover was scheduled since; read it and decide again",
       );
-    return handoverView(env.DB, open, now);
+    return handoverView(env.DB, row, now);
   };
-  const open = await openHandover(env.DB, nodeId);
-  if (open) return same(open);
+  const before = await scheduled();
+  if (before) return before;
   if (
     until - from < WINDOW_MIN_MS ||
     until - from > WINDOW_MAX_MS ||
@@ -274,52 +301,61 @@ export async function scheduleNodeHandover(
       "conflict",
       "A lost or fenced node cannot prove its last writes and is not handed over",
     );
-  const operation = newOperationId();
-  let written: D1Result;
   try {
-    written = await env.DB.prepare(
-      `INSERT INTO node_handovers(operation,node_id,region_id,not_before,not_after,created_at)
-      SELECT ?,n.id,n.region_id,?,?,? FROM nodes n WHERE n.id=? AND n.node_uid=? AND ${live("n")}
+    await env.DB.prepare(
+      `INSERT INTO node_handovers(operation,node_id,region_id,previous,not_before,not_after,created_at)
+      SELECT ?,n.id,n.region_id,?,?,?,? FROM nodes n WHERE n.id=? AND n.node_uid=? AND ${live("n")} AND (${NEWEST}) IS ?
         AND EXISTS(SELECT 1 FROM database_replicas WHERE ${CONSENTED})
         AND NOT EXISTS(SELECT 1 FROM database_replicas WHERE ${CONSENTED} AND automation_halted IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM node_handovers h WHERE h.region_id=n.region_id AND h.completed_at IS NULL)`,
     )
       .bind(
-        operation,
+        newOperationId(),
+        previous,
         iso(from),
         iso(until),
         iso(now),
         nodeId,
         request.nodeUid,
         nodeId,
+        previous,
+        nodeId,
         nodeId,
       )
       .run();
   } catch (error) {
     if (!isConstraintError(error)) throw error;
-    written = { meta: { changes: 0 } } as D1Result;
   }
-  const row = await openHandover(env.DB, nodeId);
-  if (row && row.operation !== operation) return same(row);
-  if (written.meta.changes !== 1 || !row)
+  const written = await scheduled();
+  if (!written)
     throw new ApiError(
       "conflict",
-      "Nothing to hand over: the node leads no replica that consents to it, the automation of one is halted, or another node of the region has an open handover",
+      "Nothing scheduled: `previous_handover` is not the node's newest one, the node leads no replica that consents, the automation of one is halted, or the region has an open handover",
     );
-  return handoverView(env.DB, row, now);
+  return written;
 }
 
-/** Cancels the open handover of a node. A switchover that runs ends by itself; none follows it. */
+/**
+ * Cancels one handover of a node, and no other. A switchover that runs ends by itself; none follows
+ * it. A handover that is over is answered as it is.
+ */
 export async function cancelNodeHandover(
   env: Env,
   nodeId: string,
+  operation: string,
   now = Date.now(),
 ): Promise<NodeHandover> {
-  const open = await openHandover(env.DB, NodeId.parse(nodeId));
-  if (open) await finish(env.DB, open, "cancelled", null, now);
-  const found = await readNodeHandover(env.DB, nodeId, now);
-  if (!found) throw new ApiError("not_found", "The node has no handover");
-  return found;
+  const read = () =>
+    env.DB.prepare(
+      "SELECT * FROM node_handovers WHERE operation=? AND node_id=?",
+    )
+      .bind(operation, nodeId)
+      .first<HandoverRow>();
+  const row = await read();
+  if (!row) throw new ApiError("not_found", "The node has no such handover");
+  if (row.completed_at === null)
+    await finish(env.DB, row, "cancelled", null, now);
+  return handoverView(env.DB, (await read())!, now);
 }
 
 async function finish(
@@ -435,22 +471,20 @@ async function runPressure(env: Env, now: number): Promise<void> {
   ).results;
   for (const region of regions) {
     const policy = CapacityAlertPolicy.parse(JSON.parse(region.policy));
-    const nodes = await pressuredNodes(env.DB, region.region_id, policy, now);
-    if (nodes.pressured.length === 0 || nodes.relaxed.length === 0) continue;
+    const relief = await pressureRelief(env.DB, region.region_id, policy, now);
+    if (relief === null) continue;
     await handOver(
       env,
       {
         cause: "pressure",
         handover: null,
-        guard: both(ready(now), {
+        guard: both(both(ready(now), relief), {
           // After a switchover the pressure must have lasted its whole window again.
-          sql: `automatic_pressure=1 AND region_id=? AND primary_node_id IN(SELECT value FROM json_each(?)) AND standby_node_id IN(SELECT value FROM json_each(?))
+          sql: `automatic_pressure=1 AND region_id=?
             AND EXISTS(SELECT 1 FROM node_region_policies p WHERE p.region_id=database_replicas.region_id AND p.capacity_alert_policy=?)
             AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.primary_node_id=database_replicas.primary_node_id AND r.turn_cause='pressure' AND r.completed_at>?)`,
           bindings: [
             region.region_id,
-            JSON.stringify(nodes.pressured),
-            JSON.stringify(nodes.relaxed),
             region.policy,
             iso(now - (policy.persistence_seconds + 60) * 1000),
           ],

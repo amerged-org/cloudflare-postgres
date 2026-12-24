@@ -121,6 +121,7 @@ export interface ReplicaRow {
   automatic_maintenance: number;
   automatic_pressure: number;
   automation_halted: string | null;
+  automation_revision: number;
   turn_cause: "handover" | "pressure" | null;
   handover: string | null;
 }
@@ -185,6 +186,7 @@ export interface DatabaseReplica {
     maintenance: boolean;
     pressure: boolean;
     halted: string | null;
+    revision: number;
   };
   status_since: string;
   created_at: string;
@@ -242,6 +244,7 @@ function view(row: ReplicaRow): DatabaseReplica {
       maintenance: row.automatic_maintenance === 1,
       pressure: row.automatic_pressure === 1,
       halted: row.automation_halted,
+      revision: row.automation_revision,
     },
     status_since: row.status_since,
     created_at: row.created_at,
@@ -781,8 +784,10 @@ async function step(
  * other until an administrator sets the consents again: `reason` says why, and is null for a turn
  * that found the database busy and stopped nothing.
  */
-const GIVEN_UP =
-  "automation_halted=CASE WHEN turn_cause IS NULL THEN automation_halted ELSE ? END,turn_cause=NULL,handover=NULL";
+const givenUp = (reason: string | null): Guard => ({
+  sql: `${reason === null ? "" : "automation_halted=CASE WHEN turn_cause IS NULL THEN automation_halted ELSE ? END,automation_revision=automation_revision+(turn_cause IS NOT NULL),"}turn_cause=NULL,handover=NULL`,
+  bindings: reason === null ? [] : [reason],
+});
 const closeTurn = (db: D1Database, row: ReplicaRow, at: string) =>
   db
     .prepare(
@@ -1079,7 +1084,10 @@ async function advance(
         primary?.state === "asleep" &&
         primary.proven_sleep !== null &&
         primary.generation === database.generation &&
-        leads?.held_by === row.turn
+        leads?.held_by === row.turn &&
+        leads.operation === row.operation &&
+        leads.epoch === row.epoch &&
+        (row.turn_cause === null || leads.durable_hold === true)
       )
         return step(
           env,
@@ -1117,10 +1125,17 @@ async function advance(
             : order.result_reason === "power_busy"
               ? null
               : (order.result_reason ?? "unproven");
+        const ended = givenUp(reason);
         const results = await env.DB.batch([
           env.DB.prepare(
-            `UPDATE database_replicas SET status='synchronous',epoch=epoch+1,status_since=?,${GIVEN_UP} WHERE operation=? AND status='switching' AND epoch=? AND turn=?`,
-          ).bind(iso(now), reason, row.operation, row.epoch, row.turn),
+            `UPDATE database_replicas SET status='synchronous',epoch=epoch+1,status_since=?,${ended.sql} WHERE operation=? AND status='switching' AND epoch=? AND turn=?`,
+          ).bind(
+            iso(now),
+            ...ended.bindings,
+            row.operation,
+            row.epoch,
+            row.turn,
+          ),
           closeTurn(env.DB, row, iso(now)),
         ]);
         await hintBoth(env, row);
@@ -1150,11 +1165,12 @@ async function advance(
       ) {
         // Final for this epoch: the standby stays one, and the primary, which holds everything,
         // goes on alone until the standby has caught up.
-        const at = iso(now);
+        const at = iso(now),
+          ended = givenUp(follows.refusal);
         const results = await env.DB.batch([
           env.DB.prepare(
-            `UPDATE database_replicas SET status='degraded',epoch=epoch+1,status_since=?,${GIVEN_UP} WHERE operation=? AND status='promoting' AND epoch=?`,
-          ).bind(at, follows.refusal, row.operation, row.epoch),
+            `UPDATE database_replicas SET status='degraded',epoch=epoch+1,status_since=?,${ended.sql} WHERE operation=? AND status='promoting' AND epoch=?`,
+          ).bind(at, ...ended.bindings, row.operation, row.epoch),
           closeTurn(env.DB, row, at),
         ]);
         await hintBoth(env, row);

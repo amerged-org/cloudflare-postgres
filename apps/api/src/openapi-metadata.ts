@@ -358,9 +358,9 @@ export const routeMetadata: Readonly<Record<string, RouteMetadata>> = {
     "Read the handover of a node",
     "admin_read",
   ),
-  "DELETE /v1/nodes/{id}/handover": route(
+  "DELETE /v1/nodes/{id}/handover/{operation}": route(
     "cancelNodeHandover",
-    "Cancel the handover of a node",
+    "Cancel a handover of a node",
     "admin",
   ),
   "POST /v1/nodes/additions": route(

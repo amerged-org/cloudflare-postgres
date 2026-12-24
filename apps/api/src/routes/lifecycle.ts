@@ -169,6 +169,12 @@ const DatabaseReplica = z
           .describe(
             "Why Cloudflare starts no switchover of this replica any more: the last one it started was given up. Set the automation again to lift it.",
           ),
+        revision: z
+          .int()
+          .min(0)
+          .describe(
+            "Counts every decision of an administrator and every halt. PUT .../replica/automation names the one it was decided on.",
+          ),
       })
       .describe(
         "The switchovers Cloudflare may start itself. Both are off until an administrator sets them.",
@@ -179,6 +185,13 @@ const DatabaseReplica = z
   })
   .meta({ id: "DatabaseReplica" });
 const ReplicaAutomationRequest = z.strictObject({
+  expected_operation: OperationId.describe(
+    "The `operation` of the replica the consent is for.",
+  ),
+  expected_revision: z
+    .int()
+    .min(0)
+    .describe("`automation.revision` of that replica as it was read."),
   maintenance: z
     .boolean()
     .describe(
@@ -192,6 +205,9 @@ const ReplicaAutomationRequest = z.strictObject({
 });
 const HandoverRequest = z.strictObject({
   expected_node_uid: z.uuid(),
+  previous_handover: OperationId.nullable().describe(
+    "`operation` of the node's newest handover as GET answers it, null when it has none. One handover follows each.",
+  ),
   not_before: Timestamp.describe(
     "No switchover starts earlier. At most 30 days ahead.",
   ),
@@ -475,18 +491,20 @@ export function registerLifecycle(app: ApiApp): void {
       tags: ["Nodes"],
       summary: "Set which causes may hand a database over by themselves",
       description:
-        "Consents to switchovers that Cloudflare starts itself, and lifts a halt. Each is the switchover of POST /v1/databases/{id}/replica/switchover: sessions end once, and no acknowledged write is lost. A failover never starts by itself. The consent ends with the replica, so after a switchover the next replica needs its own. A switchover that already runs goes on.",
+        "Consents to switchovers that Cloudflare starts itself, and lifts a halt. Each is the switchover of POST /v1/databases/{id}/replica/switchover: sessions end once, and no acknowledged write is lost. A failover never starts by itself. The consent ends with the replica, so after a switchover the next replica needs its own. A switchover that already runs goes on. The same request again answers as before. 409: another replica, another decision or a halt came since `expected_revision` was read.",
       request: { params: replica, body: body(ReplicaAutomationRequest) },
       responses: responses(DatabaseReplica),
     },
     async (c) => {
       await requireScope(c, "admin");
+      const request = ReplicaAutomationRequest.parse(await c.req.json());
       return c.json(
-        await setReplicaAutomation(
-          c.env,
-          DatabaseId.parse(c.req.param("id")),
-          ReplicaAutomationRequest.parse(await c.req.json()),
-        ),
+        await setReplicaAutomation(c.env, DatabaseId.parse(c.req.param("id")), {
+          replica: request.expected_operation,
+          revision: request.expected_revision,
+          maintenance: request.maintenance,
+          pressure: request.pressure,
+        }),
       );
     },
   );
@@ -500,7 +518,7 @@ export function registerLifecycle(app: ApiApp): void {
       tags: ["Nodes"],
       summary: "Schedule the handover of a node's replicated databases",
       description:
-        "In the window, Cloudflare switches the databases that the node leads and that consent to `maintenance` over to their standbys, one at a time. It touches no other database, closes no placement and orders no maintenance. A database whose primary cannot prove its last write stays where it is, and stops the handover. A busy one is tried again every five minutes. The same request again answers with the open handover. 409: another window or another node's handover is open in the region, the node is lost, or nothing on it consents.",
+        "In the window, Cloudflare switches the databases that the node leads and that consent to `maintenance` over to their standbys, one at a time. It touches no other database, closes no placement and orders no maintenance. A database whose primary cannot prove its last write stays where it is, and stops the handover. A busy one is tried again every five minutes. The same request again answers with the handover it scheduled, also when that is over, and schedules no other. 409: another handover followed `previous_handover`, one is open in the region, the node is lost, or nothing on it consents or the automation of a database is halted.",
       request: { params: node, body: body(HandoverRequest) },
       responses: responses(NodeHandover, 202, "Handover scheduled or running"),
     },
@@ -511,6 +529,7 @@ export function registerLifecycle(app: ApiApp): void {
         await scheduleNodeHandover(c.env, {
           nodeId: NodeId.parse(c.req.param("id")),
           nodeUid: request.expected_node_uid,
+          previous: request.previous_handover,
           notBefore: request.not_before,
           notAfter: request.not_after,
         }),
@@ -545,19 +564,23 @@ export function registerLifecycle(app: ApiApp): void {
     app,
     {
       method: "delete",
-      path: "/v1/nodes/{id}/handover",
+      path: "/v1/nodes/{id}/handover/{operation}",
       security,
       tags: ["Nodes"],
-      summary: "Cancel the handover of a node",
+      summary: "Cancel a handover of a node",
       description:
-        "No further switchover starts. One that runs goes on to its end. Databases already handed over stay where they are. A handover that is over is answered as it is.",
-      request: { params: node },
+        "No further switchover starts. One that runs goes on to its end. Databases already handed over stay where they are. A handover that is over is answered as it is. Only the named one is cancelled, never a later one. 404: the node has no such handover.",
+      request: { params: node.extend({ operation: OperationId }) },
       responses: responses(NodeHandover),
     },
     async (c) => {
       await requireScope(c, "admin");
       return c.json(
-        await cancelNodeHandover(c.env, NodeId.parse(c.req.param("id"))),
+        await cancelNodeHandover(
+          c.env,
+          NodeId.parse(c.req.param("id")),
+          OperationId.parse(c.req.param("operation")),
+        ),
       );
     },
   );
