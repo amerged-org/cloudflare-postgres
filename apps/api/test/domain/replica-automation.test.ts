@@ -607,6 +607,7 @@ it("moves a consenting database off a node under sustained pressure, to one that
   // A third node of the region is under pressure, or is the only one that is not.
   const third = await addNode(f.region);
   await samples(low, low);
+  await forgetSamples(third);
   await seedSamples(third, steady(at, 32, high));
   await stays("the pressure is on another node");
   await forgetSamples(third);
