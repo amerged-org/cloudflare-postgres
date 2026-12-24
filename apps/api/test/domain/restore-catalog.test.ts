@@ -199,3 +199,38 @@ it("drops only the backup whose objects changed, and refuses the archive only wh
     (await env.ARCHIVE.list({ prefix })).objects.map((o) => o.key),
   );
 });
+
+it("reads an archive whose listing comes in many short pages, as production R2 returns it", async () => {
+  const prefix = `catalog-pages/${crypto.randomUUID()}/`;
+  const wal = (segment: number) =>
+    `00000001${"0".repeat(8)}${segment.toString(16).toUpperCase().padStart(8, "0")}`;
+  const id = "20260101T000000";
+  await env.ARCHIVE.put(
+    `${prefix}base/${id}/backup.info`,
+    `status=DONE\nbegin_time=2026-01-01T00:00:00Z\nend_time=2026-01-01T00:01:00Z\nbegin_wal=${wal(1)}\nend_wal=${wal(1)}\nxlog_segment_size=16777216\n`,
+  );
+  await env.ARCHIVE.put(`${prefix}base/${id}/data.tar.gz`, "data");
+  for (let n = 1; n <= 38; n++)
+    await env.ARCHIVE.put(
+      `${prefix}wals/${wal(n).slice(0, 16)}/${wal(n)}`,
+      "wal",
+    );
+  // R2 may return fewer objects than the limit: 463 of 1,000 for a live archive on 2026-12-24.
+  let pages = 0;
+  const bucket = {
+    get: (key: string) => env.ARCHIVE.get(key),
+    list: (options: R2ListOptions) => {
+      pages++;
+      return env.ARCHIVE.list({ ...options, limit: 2 });
+    },
+  } as unknown as R2Bucket;
+  const catalog = await readRestoreCatalog(bucket, prefix, undefined, {
+    recorded: new Map(),
+    enforced: false,
+  });
+  expect(pages).toBe(20);
+  expect(catalog.backups.map((backup) => backup.id)).toEqual([id]);
+  await env.ARCHIVE.delete(
+    (await env.ARCHIVE.list({ prefix })).objects.map((o) => o.key),
+  );
+});

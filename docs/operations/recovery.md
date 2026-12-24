@@ -219,7 +219,7 @@ credentials and the corresponding `CREDENTIAL_KEYS` key IDs until that window en
 archive cleanup is bounded and uses only the exact owned prefix; do not modify archive timestamps
 to simulate expiration.
 
-The v1 catalog is limited to 16 pages, 16,000 objects, 64 backup metadata files and 64 KiB per
+The v1 catalog is limited to 160 pages, 16,000 objects, 64 backup metadata files and 64 KiB per
 metadata file. A newer WAL timeline needs a completed base backup on that timeline. Unsupported,
 missing or ambiguous coverage is refused rather than creating an empty database.
 

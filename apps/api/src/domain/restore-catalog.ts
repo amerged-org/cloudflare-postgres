@@ -8,7 +8,9 @@ import {
 } from "./archive-digests.ts";
 const WAL = /^[0-9A-F]{24}$/;
 const BACKUP = /^[0-9]{8}T[0-9]{6}$/;
-const CATALOG_PAGE_LIMIT = 16,
+// R2 may return fewer objects than the limit of 1,000 (463 a page for a live archive on 2026-12-24),
+// so the objects are the bound; the pages only stop a listing that does not end.
+const CATALOG_PAGE_LIMIT = 160,
   CATALOG_OBJECT_LIMIT = 16000;
 export interface RestoreBackup {
   id: string;
