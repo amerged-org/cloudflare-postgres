@@ -622,6 +622,12 @@ GiB (the 500 MB class), a role with `membership_options`, a managed extension an
 storage. Databases that exist keep working. If the cycle cannot follow, assign the previous release
 again. A release with the same lock and kernel has no such window.
 
+A fix of the node agent can therefore reach a node ahead of its cycle: put `packages.lock.json` and
+`mkosi.conf` of the node's release back on `main`, let that push sign its release, and restore the
+refreshed lock with the next pull request (a push to `main` cancels a running one). Before the
+assignment compare the release's `spec.os.kernel_release` and `spec.os.packages_sha256` with the
+node's `os`, and add the release to the `NATIVE_*_RELEASE_IDS` of the API.
+
 The current agent stages the release's verified `.deb` files under their canonical APT cache
 names in its private maintenance directory. It uses that directory as the archive cache and
 keeps `--no-download` enabled for installation.
