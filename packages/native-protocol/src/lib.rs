@@ -5,6 +5,7 @@ pub mod activity;
 pub mod agent;
 #[path = "constants.generated.rs"]
 pub mod generated;
+pub mod replication;
 pub mod route;
 pub mod startup;
 pub mod wake;

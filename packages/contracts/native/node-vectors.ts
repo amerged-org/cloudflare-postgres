@@ -212,6 +212,25 @@ const rolledBack = {
     replacement_generation: 4,
   },
 };
+const primaryPart = {
+  role: "primary",
+  operation: op("p"),
+  epoch: 2,
+  synchronous: true,
+};
+const standbyPart = {
+  role: "standby",
+  operation: op("p"),
+  epoch: 2,
+  source: {
+    database_id: source,
+    path: path(source, 3, op("d")),
+    backup_id: "20261017T110000",
+    credential,
+  },
+  stream: { url: "https://edge.example.com/replication", grant: "r1.a.b" },
+};
+const standby = { ...moved, origin: undefined, replication: standbyPart };
 const binary = {
   url: "https://releases.example/binary",
   sha256: "a".repeat(64),
@@ -357,6 +376,26 @@ const observation = {
     last_segment: "000000010000000000000002",
     ready_files: 0,
     failing_since: null,
+  },
+};
+const standbyObservation = {
+  id,
+  generation: 4,
+  operation,
+  storage_generation: 2,
+  state: "standby",
+  proven_sleep: null,
+  backup: null,
+  archive: observation.archive,
+  replication: {
+    role: "standby",
+    operation: op("p"),
+    epoch: 2,
+    streaming: true,
+    system_identifier: proof.system_identifier,
+    timeline: 1,
+    received_lsn: "0/3000060",
+    replayed_lsn: "0/3000060",
   },
 };
 const reportEvent = {
@@ -980,6 +1019,65 @@ const cases: Record<keyof typeof nodeSchemas, Case[]> = {
     ],
   ],
   NodeDesiredPage: [
+    ["replication-primary", withDatabase({ replication: primaryPart }), true],
+    ["replication-standby", { ...bare, databases: [standby] }, true],
+    [
+      "replication-standby-promoted",
+      {
+        ...bare,
+        databases: [
+          {
+            ...standby,
+            replication: {
+              ...standbyPart,
+              epoch: 3,
+              promote: { operation: op("q"), end: proof },
+            },
+          },
+        ],
+      },
+      true,
+    ],
+    [
+      "replication-standby-with-an-origin",
+      { ...bare, databases: [{ ...moved, replication: standbyPart }] },
+      false,
+      true,
+    ],
+    [
+      "replication-standby-of-its-own-generation",
+      {
+        ...bare,
+        databases: [
+          {
+            ...standby,
+            storage_generation: 3,
+            archive: { path: path(source, 3, op("m")), credential },
+          },
+        ],
+      },
+      false,
+      true,
+    ],
+    [
+      "replication-stream-without-tls",
+      {
+        ...bare,
+        databases: [
+          {
+            ...standby,
+            replication: {
+              ...standbyPart,
+              stream: {
+                ...standbyPart.stream,
+                url: "http://edge.example.com/r",
+              },
+            },
+          },
+        ],
+      },
+      false,
+    ],
     [
       "cold-target-without-pending-fence",
       {
@@ -1774,6 +1872,30 @@ const cases: Record<keyof typeof nodeSchemas, Case[]> = {
     ],
   ],
   NodeObservationReport: [
+    ["replication-standby", observations(standbyObservation), true],
+    [
+      "replication-standby-without-its-part",
+      observations({ ...standbyObservation, replication: undefined }),
+      false,
+      true,
+    ],
+    [
+      "replication-primary",
+      observations({
+        ...observation,
+        state: "ready",
+        proven_sleep: null,
+        instance,
+        replication: {
+          ...primaryPart,
+          restart_pending: false,
+          stream: "absent",
+          absent_since: now,
+          lag_bytes: null,
+        },
+      }),
+      true,
+    ],
     [
       "cold-target-requires-new-storage-generation",
       observations({

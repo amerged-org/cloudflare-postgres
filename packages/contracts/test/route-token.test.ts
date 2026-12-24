@@ -20,6 +20,10 @@ import {
   verifyRouteToken,
   type RouteKeyring,
 } from "../src/route-token.ts";
+import {
+  signReplicationGrant,
+  verifyReplicationGrant,
+} from "../src/route-token-core.ts";
 import conformance from "../native/conformance.generated.json" with { type: "json" };
 
 const region = "eu-1";
@@ -723,5 +727,68 @@ describe("ReplayCache", () => {
     swept.use(db, "short", nowSec + 10, now);
     expect(swept.use(db, "next", nowSec + 30, now + 20_000)).toBe("fresh");
     expect(swept.size).toBe(2);
+  });
+});
+
+describe("replication grants", () => {
+  const grant = {
+    keyring: master,
+    region,
+    db,
+    node,
+    gateway: "https://gw.example.com",
+    standby: other,
+    operation: "op_" + "a1b2c3d4e5f6g7h8i9j0",
+    storageGeneration: 3,
+    now,
+  };
+  it("names what it was signed for and ends after its lifetime", async () => {
+    const token = await signReplicationGrant(grant);
+    expect(await verifyReplicationGrant(token, master, now)).toMatchObject({
+      node,
+      gw: "https://gw.example.com",
+      standby: other,
+      sg: 3,
+    });
+    expect(
+      await verifyReplicationGrant(token, master, now + 86_400_000),
+    ).toBeNull();
+  });
+  it("is refused once a claim is changed or its key is not the node's", async () => {
+    const [prefix, payload, signature] = (
+      await signReplicationGrant(grant)
+    ).split(".");
+    const claims = JSON.parse(
+      Buffer.from(payload!, "base64url").toString("utf8"),
+    );
+    for (const change of [
+      { gw: "https://evil.example.com" },
+      { node: "nod_" + "b".repeat(20) },
+    ]) {
+      const changed = Buffer.from(
+        JSON.stringify({ ...claims, ...change }),
+      ).toString("base64url");
+      expect(
+        await verifyReplicationGrant(
+          `${prefix}.${changed}.${signature}`,
+          master,
+          now,
+        ),
+      ).toBeNull();
+    }
+  });
+  it("is never a route, and a primary has no grant to itself", async () => {
+    const token = await signReplicationGrant(grant);
+    expect(
+      await verifyRouteToken(token, {
+        keys: await nodeKeys(),
+        region,
+        node,
+        now,
+      }),
+    ).toMatchObject({ ok: false });
+    await expect(
+      signReplicationGrant({ ...grant, standby: node }),
+    ).rejects.toThrow(RangeError);
   });
 });

@@ -58,6 +58,7 @@ import {
   KernelRelease,
   NodeHostFiles,
 } from "./releases.ts";
+import { REPLICATION_GRANT_MAX_LENGTH } from "./route-token-core.ts";
 import { USAGE_HOUR_MS } from "./usage.ts";
 import {
   ADMISSION_REFUSALS,
@@ -1029,6 +1030,54 @@ export const DatabaseOrigin = z.discriminatedUnion("kind", [
 ]);
 export type DatabaseOrigin = z.infer<typeof DatabaseOrigin>;
 
+/** A position in the write-ahead log, as PostgreSQL writes it (`X/Y`, upper case). */
+const Lsn = ProvenSleepRecord.shape.checkpoint_lsn;
+/**
+ * The part a node plays in the replication of a database inside its region. Absent for every
+ * database without a standby, which is the default. The API sends it only to nodes whose release
+ * is qualified for replication (`NATIVE_REPLICATION_RELEASE_IDS`).
+ *
+ * `epoch` orders the decisions of D1 on one replica: a node never acts on a lower one than it
+ * applied. `synchronous` makes every commit of the primary wait for the standby's flush. Only D1
+ * ends it, and D1 withdraws the standby's right to be promoted in the same write, so there is no
+ * moment in which a commit is acknowledged by the primary alone while a failover may still happen.
+ * A primary that loses its standby and cannot reach Cloudflare therefore blocks its commits.
+ */
+export const DatabaseReplication = z.discriminatedUnion("role", [
+  z.strictObject({
+    role: z.literal("primary"),
+    operation: OperationId,
+    epoch: Positive,
+    synchronous: z.boolean(),
+  }),
+  z.strictObject({
+    role: z.literal("standby"),
+    operation: OperationId,
+    epoch: Positive,
+    /** The primary's archive: the standby is built from it and fills gaps of the stream with it. */
+    source: RestoreSource.omit({ target_time: true }),
+    /** Where the stream is reached, and the grant the Edge and the primary's gateway verify. */
+    stream: z.strictObject({
+      url: z
+        .string()
+        .regex(/^https:\/\/[a-z0-9][a-z0-9.-]{0,252}\/[a-z0-9/-]{1,64}$/),
+      grant: z.string().min(1).max(REPLICATION_GRANT_MAX_LENGTH),
+    }),
+    /**
+     * Present once D1 has proof that the primary is stopped: the standby ends the stream, replays
+     * what it holds and promotes. `end` is the primary's proven-sleep record in a switchover; the
+     * standby refuses to promote unless it holds the WAL through that checkpoint.
+     */
+    promote: z
+      .strictObject({
+        operation: OperationId,
+        end: ProvenSleepRecord.optional(),
+      })
+      .optional(),
+  }),
+]);
+export type DatabaseReplication = z.infer<typeof DatabaseReplication>;
+
 export const NodeDesiredDatabase = z
   .strictObject({
     id: DatabaseId,
@@ -1068,8 +1117,26 @@ export const NodeDesiredDatabase = z
       credential: ArchiveCredentialReference,
     }),
     origin: DatabaseOrigin.optional(),
+    /** Absent: the database is not replicated. Ignored by an agent that does not know it. */
+    replication: DatabaseReplication.optional(),
   })
   .superRefine((db, ctx) => {
+    if (db.replication?.role === "standby") {
+      const from = parseArchivePath(db.replication.source.path);
+      if (
+        db.origin !== undefined ||
+        !from ||
+        from.database !== db.id ||
+        db.replication.source.database_id !== db.id ||
+        from.generation >= db.storage_generation
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["replication"],
+          message:
+            "A standby is built from this database's earlier generation and has no other origin",
+        });
+    }
     const archive = parseArchivePath(db.archive.path);
     if (
       archive &&
@@ -1381,7 +1448,7 @@ export type NodeDesiredPage = z.infer<typeof NodeDesiredPage>;
  * has a DONE base backup; `asleep`: a proven sleep; `unproven`: stopped without a matching record,
  * recovery pending; `error`: see `error`; `deleted`: all of the database is gone from the node
  * (its unit, its volumes, its user and its files); the node reports nothing of a delete that is
- * not complete.
+ * not complete; `standby`: PostgreSQL replays another node's writes and serves nobody.
  */
 export const NODE_DATABASE_STATES = [
   "building",
@@ -1390,6 +1457,7 @@ export const NODE_DATABASE_STATES = [
   "unproven",
   "error",
   "deleted",
+  "standby",
 ] as const;
 /**
  * What the filesystem of a volume leaves unused at the end of its volume (`FS_END_GAP_BYTES` of the
@@ -1423,6 +1491,42 @@ export const ColdSnapshotRestoreAttestation = z.strictObject({
 });
 export type ColdSnapshotRestoreAttestation = z.infer<
   typeof ColdSnapshotRestoreAttestation
+>;
+
+/**
+ * What a node says of a replicated database. A primary reports `synchronous` only after the setting
+ * is in force for every commit and the standby has flushed all WAL written before that moment. The
+ * standby's lag is null while it is not known, never zero.
+ */
+export const NodeReplicationObservation = z.discriminatedUnion("role", [
+  z.strictObject({
+    role: z.literal("primary"),
+    operation: OperationId,
+    epoch: Positive,
+    synchronous: z.boolean(),
+    /** The database must be restarted before it can send WAL (its class runs no WAL sender). */
+    restart_pending: z.boolean(),
+    stream: z.enum(["streaming", "catching_up", "absent"]),
+    absent_since: Timestamp.nullable(),
+    lag_bytes: Count.nullable(),
+  }),
+  z.strictObject({
+    role: z.literal("standby"),
+    operation: OperationId,
+    epoch: Positive,
+    streaming: z.boolean(),
+    system_identifier: ProvenSleepRecord.shape.system_identifier,
+    timeline: ProvenSleepRecord.shape.timeline,
+    received_lsn: Lsn.nullable(),
+    replayed_lsn: Lsn.nullable(),
+    /** A promotion this node refused: it does not hold what the order names. */
+    refusal: z
+      .enum(["wal_incomplete", "identity_mismatch", "promotion_failed"])
+      .optional(),
+  }),
+]);
+export type NodeReplicationObservation = z.infer<
+  typeof NodeReplicationObservation
 >;
 
 export const NodeDatabaseObservation = z
@@ -1491,9 +1595,17 @@ export const NodeDatabaseObservation = z
         blocked: z.array(RoleName).max(ROLE_LIMIT),
       })
       .optional(),
+    /** Sent only for a database the page names a replication role for. */
+    replication: NodeReplicationObservation.optional(),
     message: z.string().max(TEXT_MAX_LENGTH).optional(),
   })
   .superRefine((db, ctx) => {
+    if ((db.state === "standby") !== (db.replication?.role === "standby"))
+      ctx.addIssue({
+        code: "custom",
+        path: ["replication"],
+        message: "Exactly a standby reports the standby's part",
+      });
     if ((db.state === "ready") !== (db.instance !== undefined))
       ctx.addIssue({
         code: "custom",
