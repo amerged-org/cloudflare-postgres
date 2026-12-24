@@ -314,6 +314,28 @@ impl<M: Machine> Core<M> {
                 observation["replication"] = part.clone();
             }
             (_, "standby") => return None,
+            // The sleep a switchover waits for names its order: a proof counts for no other.
+            (_, "asleep") => {
+                if let (Some(order), Some(held)) = (
+                    &view.moving,
+                    stored
+                        .and_then(|state| state.replication.as_ref())
+                        .filter(|held| !held.standby),
+                ) {
+                    observation["replication"] = json!({
+                        "role": "primary",
+                        "operation": held.operation,
+                        "epoch": held.epoch,
+                        "synchronous": false,
+                        "restart_pending": false,
+                        "gateway_pending": false,
+                        "held_by": order,
+                        "stream": "absent",
+                        "absent_since": null,
+                        "lag_bytes": null,
+                    });
+                }
+            }
             _ => {}
         }
         if matches!(state, "ready" | "asleep") && Self::volume_id(entry).is_some() {

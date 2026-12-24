@@ -1495,7 +1495,8 @@ export type ColdSnapshotRestoreAttestation = z.infer<
 
 /**
  * What a node says of a replicated database. A primary reports `synchronous` only after the setting
- * is in force for every commit and the standby has flushed all WAL written before that moment. The
+ * is in force for every session that did not set `synchronous_commit` itself, and the standby has
+ * flushed all WAL written before that moment. It is no proof that the standby has every commit. The
  * standby's lag is null while it is not known, never zero.
  */
 export const NodeReplicationObservation = z.discriminatedUnion("role", [
@@ -1511,6 +1512,11 @@ export const NodeReplicationObservation = z.discriminatedUnion("role", [
      * replication. The database has no part in it until a maintenance cycle replaces that gateway.
      */
     gateway_pending: z.boolean(),
+    /**
+     * Of a database that is asleep: the open `move` order that holds this very sleep, so that its
+     * proof counts for that order alone. Null while the database serves.
+     */
+    held_by: OperationId.nullable(),
     stream: z.enum(["streaming", "catching_up", "absent"]),
     /** Since when the standby is away, once that is ten seconds; `stream` says so at once. */
     absent_since: Timestamp.nullable(),

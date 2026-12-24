@@ -32,7 +32,6 @@ import {
   replicationNativeGuard,
 } from "./native-capabilities.ts";
 import { hintNode } from "./node-hints.ts";
-import { declareNodeLost } from "./node-loss.ts";
 import { powerTransitionStatements } from "./power-transition.ts";
 import {
   effectiveSleepAfterSql,
@@ -42,22 +41,27 @@ import {
 
 /**
  * Replication inside a region (ULTRA plan 9.11): a standby of one database on another node, which
- * holds every write its primary acknowledged and takes over when D1 says so. An administrator
- * turns it on for one database; nothing else does.
+ * takes over when D1 says so. An administrator turns it on for one database, and an administrator
+ * starts each switchover and each failover; Cloudflare starts neither.
  *
  * D1 alone decides who may be promoted. The row's status and epoch are that decision, each step is
  * a compare-and-set on both, and the triggers of migration 0105 refuse any other order of them:
  *
- * - The primary acknowledges a commit alone only while no failover is possible. `synchronous`, the
- *   one status a failover starts from, is reached only when the primary confirms at the row's
- *   epoch that every commit waits for the standby. It is left by withdrawing the right to promote
- *   first, in the write that raises the epoch; only the page after it frees the primary.
+ * - The primary's commits wait for nobody only while no turn is possible. `synchronous`, the one
+ *   status a turn starts from, is reached only when the primary confirms at the row's epoch that
+ *   its commits wait for the standby. It is left by withdrawing the right to promote first, in the
+ *   write that raises the epoch; only the page after it frees the primary.
  * - The standby is promoted only with proof that the primary is stopped: its proven sleep, held by
- *   an open order (switchover), its node's own report that it retired the storage generation, or
- *   the provider's word that the node is powered off (failover). A node that is silent proves
- *   nothing.
+ *   the open order of this turn (switchover), its node's own report that it retired the storage
+ *   generation, or the provider's word that the node is powered off (failover). A node that is
+ *   silent proves nothing.
  * - Whatever is not proven waits. A primary cut off from its standby and from Cloudflare blocks its
  *   commits; a promotion that does not finish leaves the database down and says so.
+ *
+ * A switchover loses nothing: the standby holds the primary's proven last record. A failover has no
+ * such record, and PostgreSQL lets every session decide whether its commits wait
+ * (`synchronous_commit`) and acknowledges a commit whose wait is cancelled. Cloudflare cannot see
+ * either, so it claims no protection, and a failover needs an administrator who accepts it.
  */
 const STATUSES = [
   "building",
@@ -99,7 +103,6 @@ interface ReplicaRow {
   archive_path: string;
   status: ReplicaStatus;
   epoch: number;
-  automatic: number;
   turn: string | null;
   turn_kind: "switchover" | "failover" | null;
   end_json: string | null;
@@ -144,9 +147,6 @@ export interface DatabaseReplica {
   standby_node_id: string;
   storage_generation: number;
   status: ReplicaStatus;
-  /** A failover would lose no acknowledged write and may start. */
-  protected: boolean;
-  automatic_failover: boolean;
   epoch: number;
   failure: string | null;
   primary: {
@@ -185,8 +185,6 @@ function view(row: ReplicaRow): DatabaseReplica {
     standby_node_id: row.standby_node_id,
     storage_generation: row.storage_generation,
     status: row.status,
-    protected: row.status === "synchronous",
-    automatic_failover: row.automatic === 1,
     epoch: row.epoch,
     failure: row.failure,
     primary:
@@ -244,21 +242,15 @@ const changed = () =>
 /** Starts a standby of the database on `standbyNodeId`. A repeat answers with the running one. */
 export async function startReplica(
   env: Env,
-  input: { databaseId: string; standbyNodeId: string; automatic: boolean },
+  input: { databaseId: string; standbyNodeId: string },
   now = Date.now(),
 ): Promise<DatabaseReplica> {
   const databaseId = DatabaseId.parse(input.databaseId),
     standbyNodeId = NodeId.parse(input.standbyNodeId);
-  const same = async (row: ReplicaRow) => {
+  const same = (row: ReplicaRow) => {
     if (row.standby_node_id !== standbyNodeId || row.status === "removing")
       throw conflict("The database has another replica; remove it first");
-    if (row.automatic !== Number(input.automatic))
-      await env.DB.prepare(
-        "UPDATE database_replicas SET automatic=? WHERE operation=? AND completed_at IS NULL",
-      )
-        .bind(Number(input.automatic), row.operation)
-        .run();
-    return view({ ...row, automatic: Number(input.automatic) });
+    return view(row);
   };
   const running = await activeReplica(env.DB, databaseId);
   if (running) return same(running);
@@ -376,9 +368,9 @@ export async function startReplica(
   try {
     result = await env.DB.prepare(
       `INSERT INTO database_replicas(operation,database_id,project_id,region_id,primary_node_id,primary_storage_generation,primary_archive_path,
-        backup_id,standby_node_id,storage_generation,archive_path,status,epoch,automatic,status_since,created_at)
+        backup_id,standby_node_id,storage_generation,archive_path,status,epoch,status_since,created_at)
       SELECT ?,d.id,d.project_id,d.region_id,d.node_id,d.storage_generation,d.archive_path,?,?,?,?,'building',
-        COALESCE((SELECT MAX(epoch) FROM database_replicas WHERE database_id=d.id),0)+1,?,?,?
+        COALESCE((SELECT MAX(epoch) FROM database_replicas WHERE database_id=d.id),0)+1,?,?
       FROM databases d WHERE d.id=? AND d.generation=? AND d.storage_generation=? AND d.node_id=? AND d.desired_state='running'
         AND d.deleted_at IS NULL AND d.storage_residency='local' AND ${effectiveSleepAfterSql("d")} IS NULL
         AND NOT EXISTS(SELECT 1 FROM archive_retention_claims WHERE archive_path=d.archive_path)
@@ -400,7 +392,6 @@ export async function startReplica(
           storageGeneration,
           operation,
         ),
-        Number(input.automatic),
         at,
         at,
         databaseId,
@@ -454,7 +445,10 @@ export async function removeReplica(
   return (await readReplica(env.DB, databaseId))!;
 }
 
-/** Starts a switchover or a failover. A repeat answers with the running one. */
+/**
+ * Starts a switchover or a failover, which only an administrator does. A repeat answers with the
+ * running one.
+ */
 export async function turnReplica(
   env: Env,
   databaseId: string,
@@ -471,12 +465,26 @@ export async function turnReplica(
     return view(row);
   if (row.status !== "synchronous")
     throw conflict(
-      "The standby does not hold every acknowledged write now, so it may not take over",
+      "The primary's commits do not wait for the standby now, so it may not take over",
     );
-  if (!(await turn(env, row, kind, now))) throw changed();
+  if (!(await turn(env, row, kind, now)))
+    throw conflict(
+      kind === "switchover"
+        ? "The replica changed, or its nodes are not ready for a switchover: both must report, the standby must be whole, and the primary must be awake and have confirmed the replica's epoch"
+        : "The replica changed, or its standby is not ready to take over: its node must report, and the standby must be whole",
+    );
   return (await readReplica(env.DB, databaseId))!;
 }
 
+/** Both nodes are heard, the standby is whole and nobody maintains either node, at the write. */
+const standbyReady = `json_extract(standby_json,'$.state')='standby' AND json_extract(standby_json,'$.backup') IS NOT NULL
+  AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=database_replicas.standby_node_id AND ${live("n")} AND n.last_observed_at>=?)
+  AND NOT EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.type='maintenance' AND o.closed_at IS NULL AND o.node_id IN(database_replicas.primary_node_id,database_replicas.standby_node_id))`;
+/** The primary serves, and said at the row's epoch that its commits wait. */
+const primaryReady = `json_extract(primary_json,'$.state')='ready' AND json_extract(primary_json,'$.replication.operation')=operation
+  AND json_extract(primary_json,'$.replication.epoch')=epoch AND json_extract(primary_json,'$.replication.synchronous')=1
+  AND EXISTS(SELECT 1 FROM databases d WHERE d.id=database_replicas.database_id AND d.observed_state='ready' AND d.observed_power='awake' AND d.observed_generation=d.generation)
+  AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=database_replicas.primary_node_id AND ${live("n")} AND n.last_observed_at>=?)`;
 async function turn(
   env: Env,
   row: ReplicaRow,
@@ -485,6 +493,7 @@ async function turn(
 ): Promise<boolean> {
   const operation = newOperationId(),
     at = iso(now),
+    fresh = iso(now - NODE_STALE_MS),
     status = kind === "switchover" ? "switching" : "fencing";
   const started = {
     sql: "EXISTS(SELECT 1 FROM database_replicas r WHERE r.operation=? AND r.turn=? AND r.status=?)",
@@ -496,9 +505,16 @@ async function turn(
       WHERE operation=? AND status='synchronous' AND epoch=?
         AND EXISTS(SELECT 1 FROM databases d WHERE d.id=database_replicas.database_id AND d.desired_state='running' AND d.deleted_at IS NULL
           AND d.node_id=database_replicas.primary_node_id AND d.storage_generation=database_replicas.primary_storage_generation)
-        AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=database_replicas.standby_node_id AND ${live("n")})
-        ${kind === "switchover" ? `AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=database_replicas.primary_node_id AND ${live("n")})` : ""}`,
-    ).bind(status, operation, kind, at, row.operation, row.epoch),
+        AND ${standbyReady}${kind === "switchover" ? ` AND ${primaryReady}` : ""}`,
+    ).bind(
+      status,
+      operation,
+      kind,
+      at,
+      row.operation,
+      row.epoch,
+      ...(kind === "switchover" ? [fresh, fresh] : [fresh]),
+    ),
     kind === "switchover"
       ? env.DB.prepare(
           `INSERT INTO lifecycle_orders(operation,node_id,type,database_id,storage_generation,created_at)
@@ -650,6 +666,10 @@ export async function standbyObserved(
 
 // ---- the steps
 
+interface Guard {
+  sql: string;
+  bindings: (string | number | null)[];
+}
 interface DatabaseState extends DatabaseRow {
   backup_observed_at: string | null;
 }
@@ -663,16 +683,20 @@ async function hintBoth(
   ]);
 }
 
-/** One step, which holds only while the row is as it was read. */
+/**
+ * One step, which holds only while the row is as it was read and `proof`, looked at in the same
+ * write, holds.
+ */
 async function step(
   env: Env,
   row: ReplicaRow,
   to: ReplicaStatus,
   now: number,
   set: { epoch?: number; end?: string } = {},
+  proof: Guard = { sql: "1=1", bindings: [] },
 ): Promise<boolean> {
   const result = await env.DB.prepare(
-    `UPDATE database_replicas SET status=?,epoch=?,end_json=COALESCE(?,end_json),status_since=? WHERE operation=? AND status=? AND epoch=?`,
+    `UPDATE database_replicas SET status=?,epoch=?,end_json=COALESCE(?,end_json),status_since=? WHERE operation=? AND status=? AND epoch=? AND turn IS ? AND ${proof.sql}`,
   )
     .bind(
       to,
@@ -682,6 +706,8 @@ async function step(
       row.operation,
       row.status,
       row.epoch,
+      row.turn,
+      ...proof.bindings,
     )
     .run();
   if (result.meta.changes !== 1) return false;
@@ -794,20 +820,14 @@ async function end(
  * reported its order to retire it done, which it wrote to disk before it stopped the database, or
  * the provider says the node is powered off, after which its key reads nothing but its fence.
  */
-async function stopped(
-  db: D1Database,
-  nodeId: string,
-  databaseId: string,
-  storageGeneration: number,
-): Promise<boolean> {
-  return !!(await db
-    .prepare(
-      `SELECT 1 WHERE EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.type='superseded' AND o.node_id=? AND o.database_id=? AND o.storage_generation=? AND o.result_status='done')
-      OR EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=? AND l.powered_off_at IS NOT NULL)`,
-    )
-    .bind(nodeId, databaseId, storageGeneration, nodeId)
+const stoppedSql = (node: string, database: string, generation: string) =>
+  `(EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.type='superseded' AND o.node_id=${node} AND o.database_id=${database} AND o.storage_generation=${generation} AND o.result_status='done')
+    OR EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=${node} AND l.powered_off_at IS NOT NULL))`;
+const standbyStopped = async (db: D1Database, row: ReplicaRow) =>
+  !!(await db
+    .prepare(`SELECT 1 WHERE ${stoppedSql("?1", "?2", "?3")}`)
+    .bind(row.standby_node_id, row.database_id, row.storage_generation)
     .first());
-}
 
 /** A replicated database that D1 holds idle runs again: its primary stopped by itself. */
 async function resumePrimary(
@@ -948,16 +968,9 @@ async function advance(
       standby.replication.operation === row.operation
         ? standby.replication
         : null,
-    // What the primary says counts for a decision only at the epoch of the last one.
-    current = leads?.epoch === row.epoch ? leads : null;
-  const primaryStopped = () =>
-    stopped(
-      env.DB,
-      row.primary_node_id,
-      row.database_id,
-      row.primary_storage_generation,
-    );
-
+    // What the primary says counts for a decision only while it serves, at the epoch of the last.
+    current =
+      primary?.state === "ready" && leads?.epoch === row.epoch ? leads : null;
   switch (row.status) {
     case "building":
     case "arming":
@@ -967,12 +980,13 @@ async function advance(
         return remove(env, row, "standby_lost", now);
       if (standby?.state === "error")
         return remove(env, row, standby.error ?? "build_failed", now);
+      // Nobody ordered it to serve: it has left its primary's history.
+      if (standby?.state === "ready")
+        return remove(env, row, "standby_diverged", now);
       if (!alive(row.primary_node_id))
-        // The operator declared the primary's node lost. Only a synchronous standby takes over;
-        // any other is kept as it is, and the database is restored from its archive.
-        return row.status === "synchronous"
-          ? turn(env, row, "failover", now)
-          : false;
+        // The operator declared the primary's node lost, and decides on the failover too, or
+        // restores the database from its archive.
+        return false;
       if (row.status === "arming" || row.status === "synchronous") {
         // `absent_since` is set once the primary has missed its standby for a while.
         if (current !== null && current.absent_since !== null)
@@ -992,37 +1006,54 @@ async function advance(
     }
     case "switching": {
       const order = await env.DB.prepare(
-        "SELECT result_status,result_reason FROM lifecycle_orders WHERE operation=?",
+        "SELECT result_status FROM lifecycle_orders WHERE operation=?",
       )
         .bind(row.turn)
-        .first<{
-          result_status: string | null;
-          result_reason: string | null;
-        }>();
+        .first<{ result_status: string | null }>();
       const lost = !alive(row.primary_node_id) || !alive(row.standby_node_id);
+      // The sleep of this turn and no earlier one: the primary names the order that holds it.
       if (
         !lost &&
         order?.result_status === "done" &&
         primary?.state === "asleep" &&
         primary.proven_sleep !== null &&
-        primary.generation === database.generation
+        primary.generation === database.generation &&
+        leads?.held_by === row.turn
       )
-        return step(env, row, "promoting", now, {
-          epoch: row.epoch + 1,
-          end: JSON.stringify(primary.proven_sleep),
-        });
+        return step(
+          env,
+          row,
+          "promoting",
+          now,
+          {
+            epoch: row.epoch + 1,
+            end: JSON.stringify(primary.proven_sleep),
+          },
+          {
+            sql: `primary_json=? AND ${standbyReady}
+              AND EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.operation=database_replicas.turn AND o.type='move' AND o.node_id=database_replicas.primary_node_id
+                AND o.database_id=database_replicas.database_id AND o.storage_generation=database_replicas.primary_storage_generation AND o.result_status='done' AND o.closed_at IS NULL)
+              AND EXISTS(SELECT 1 FROM databases d WHERE d.id=database_replicas.database_id AND d.generation=? AND d.node_id=database_replicas.primary_node_id
+                AND d.storage_generation=database_replicas.primary_storage_generation AND d.deleted_at IS NULL AND d.desired_state<>'deleted')`,
+            bindings: [
+              row.primary_json,
+              iso(now - NODE_STALE_MS),
+              database.generation,
+            ],
+          },
+        );
       if (
         lost ||
         order?.result_status === "failed" ||
         now - Date.parse(row.status_since) > SWITCH_BOUND_MS
       ) {
-        // Nothing was promoted: the order ends, and the primary serves again, still synchronous.
-        const at = iso(now);
+        // Nothing was promoted: the order ends, and the primary serves again. Its commits waited all
+        // along, so the replica is still synchronous, at a new epoch that no word of this turn has.
         const results = await env.DB.batch([
           env.DB.prepare(
-            "UPDATE database_replicas SET status='synchronous',status_since=? WHERE operation=? AND status='switching' AND epoch=?",
-          ).bind(at, row.operation, row.epoch),
-          closeTurn(env.DB, row, at),
+            "UPDATE database_replicas SET status='synchronous',epoch=epoch+1,status_since=? WHERE operation=? AND status='switching' AND epoch=? AND turn=?",
+          ).bind(iso(now), row.operation, row.epoch, row.turn),
+          closeTurn(env.DB, row, iso(now)),
         ]);
         await hintBoth(env, row);
         return results[0]!.meta.changes === 1;
@@ -1030,11 +1061,20 @@ async function advance(
       return false;
     }
     case "fencing":
-      return (await primaryStopped())
-        ? step(env, row, "promoting", now, { epoch: row.epoch + 1 })
-        : false;
+      return step(
+        env,
+        row,
+        "promoting",
+        now,
+        { epoch: row.epoch + 1 },
+        {
+          sql: `json_extract(standby_json,'$.state')='standby' AND ${stoppedSql("database_replicas.primary_node_id", "database_replicas.database_id", "database_replicas.primary_storage_generation")}`,
+          bindings: [],
+        },
+      );
     case "promoting":
-      if (standby?.state === "ready") return promoted(env, row, database, now);
+      if (standby?.state === "ready" && row.standby_at! >= row.status_since)
+        return promoted(env, row, database, now);
       if (
         row.turn_kind === "switchover" &&
         follows?.refusal !== undefined &&
@@ -1057,12 +1097,7 @@ async function advance(
         ? withdraw(env, row, standby?.error ?? "standby_lost", now)
         : false;
     case "withdrawing":
-      return (await stopped(
-        env.DB,
-        row.standby_node_id,
-        row.database_id,
-        row.storage_generation,
-      ))
+      return (await standbyStopped(env.DB, row))
         ? remove(env, row, null, now)
         : false;
     case "removing":
@@ -1141,76 +1176,6 @@ export async function progressReplicas(
 }
 
 /**
- * Starts the failovers Cloudflare may start itself, for replicas an administrator marked
- * `automatic`. Both begin like an operator's: the primary is proven stopped before anything is
- * promoted.
- *
- * - The primary's node answers and says that it cannot run the database.
- * - The primary's node is silent, every standby of its databases lost the stream after its last
- *   word, and every live database on it has an automatic, synchronous standby. The node is then
- *   declared lost, which powers it off. One database without such a standby leaves the decision to
- *   the operator, who can also see a network fault that ends by itself.
- */
-async function automaticFailovers(env: Env, now: number): Promise<void> {
-  const fresh = iso(now - NODE_STALE_MS);
-  const rows = (
-    await env.DB.prepare(
-      `SELECT r.*,n.last_observed_at,n.node_uid,EXISTS(SELECT 1 FROM nodes s WHERE s.id=r.standby_node_id AND ${live("s")} AND s.last_observed_at>=?) standby_fresh
-      FROM database_replicas r JOIN nodes n ON n.id=r.primary_node_id AND ${live("n")}
-      WHERE r.completed_at IS NULL AND r.automatic=1 AND r.status='synchronous' ORDER BY r.primary_node_id,r.operation`,
-    )
-      .bind(fresh)
-      .all<
-        ReplicaRow & {
-          last_observed_at: string | null;
-          node_uid: string;
-          standby_fresh: number;
-        }
-      >()
-  ).results.filter((row) => row.standby_fresh === 1);
-  const silent = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const heard =
-      row.last_observed_at !== null && row.last_observed_at >= fresh;
-    if (heard) {
-      if (said(row.primary_json)?.state === "error") {
-        await turn(env, row, "failover", now);
-        await advanceAll(env, row.operation, now);
-      }
-      continue;
-    }
-    const standby = said(row.standby_json)?.replication;
-    if (
-      standby?.role === "standby" &&
-      !standby.streaming &&
-      row.standby_at! > (row.last_observed_at ?? "")
-    )
-      silent.set(row.primary_node_id, [
-        ...(silent.get(row.primary_node_id) ?? []),
-        row,
-      ]);
-  }
-  for (const [nodeId, replicas] of silent) {
-    const databases = await env.DB.prepare(
-      "SELECT COUNT(*) n FROM databases WHERE node_id=? AND deleted_at IS NULL AND desired_state<>'deleted'",
-    )
-      .bind(nodeId)
-      .first<number>("n");
-    if (databases !== replicas.length) continue;
-    await declareNodeLost(
-      env,
-      nodeId,
-      {
-        expected_node_uid: replicas[0]!.node_uid,
-        reason:
-          "Automatic failover: the node is silent and every standby of its databases lost the stream",
-      },
-      now,
-    );
-  }
-}
-
-/**
  * Orders away the volume a promotion left on the old primary, once the new one has a base backup
  * it took after the promotion: from then on the database is restorable without anything older.
  */
@@ -1240,9 +1205,9 @@ async function removeSources(env: Env, now: number): Promise<void> {
 }
 
 /**
- * The runner of the minute cron: proofs that arrive without a report of either node, bounds, and
- * the failovers Cloudflare may start. It fails after its work while a replica protects nothing or
- * a turn does not end, so that `control_cron_step_failing` tells the operator.
+ * The runner of the minute cron: proofs that arrive without a report of either node, and bounds. It
+ * fails after its work while a replica does not become synchronous, a turn does not end, or the
+ * primary's node is lost and nobody has decided on the failover, so that `control_cron_step_failing` tells the operator.
  */
 export async function runReplicas(env: Env, now: number): Promise<void> {
   // One statement while no database is replicated.
@@ -1254,11 +1219,11 @@ export async function runReplicas(env: Env, now: number): Promise<void> {
   if (open.length === 0) return;
   for (const row of open)
     if (row.completed_at === null) await advanceAll(env, row.operation, now);
-  await automaticFailovers(env, now);
   await removeSources(env, now);
   const stuck = await env.DB.prepare(
     `SELECT status FROM database_replicas WHERE completed_at IS NULL AND status_since<?
-      AND status IN('arming','degraded','switching','fencing','promoting','withdrawing')
+      AND (status IN('arming','degraded','switching','fencing','promoting','withdrawing')
+        OR (status='synchronous' AND EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=primary_node_id)))
     ORDER BY status NOT IN('fencing','promoting','withdrawing'),status_since LIMIT 1`,
   )
     .bind(iso(now - STUCK_MS))

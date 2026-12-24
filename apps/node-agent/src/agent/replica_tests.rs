@@ -342,7 +342,13 @@ async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back()
         .await
         .unwrap();
 
-    // A planned switchover: the primary proves its sleep, and the standby takes over at its end.
+    // A planned switchover: the primary proves its sleep, and the standby takes over at its end. That
+    // covers the commit of a session that waits for nobody.
+    client(&pair.b, &id)
+        .await
+        .batch("SET synchronous_commit = off; INSERT INTO writes VALUES (1000002)")
+        .await
+        .unwrap();
     let turn = format!("op_{}", "v".repeat(20));
     let primary = pair.primary.clone();
     apply(
@@ -366,6 +372,12 @@ async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back()
         pair.b.core.pending_order(&turn)
     );
     let end = on_b.state().unwrap().record.expect("a proven sleep");
+    // The proof names the order that holds it, so that it counts for no other.
+    let slept = part(&pair.b, &id);
+    assert_eq!(
+        (&slept["held_by"], &slept["epoch"]),
+        (&json!(turn), &json!(5))
+    );
     // It holds its wakes while the switchover is open.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(on_b.phase(), Phase::Asleep);
@@ -376,7 +388,7 @@ async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back()
     )
     .await;
     ready(&on_a, "the switchover").await;
-    assert_eq!(count(&pair.a, &id).await, rows + 1);
+    assert_eq!(count(&pair.a, &id).await, rows + 2);
 }
 
 /// A standby that does not hold the proven end of its primary refuses for good, and a primary
@@ -450,6 +462,93 @@ async fn a_standby_refuses_an_end_it_does_not_hold_and_a_withdrawn_one_frees_the
         .batch("INSERT INTO writes VALUES (2)")
         .await
         .unwrap();
+}
+
+/// An order to promote that came late, that was repeated after a restart, or that was taken back
+/// while the standby worked on it, never makes a second writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_to_promote_that_was_overtaken_promotes_nothing() {
+    let Some(mut pair) = Pair::new("ha-overtaken").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    let standby = pair.replicate(false, 2, 1).await;
+    let recovering = |rig: &Rig| {
+        let socket = rig.machine.layout().socket_directory(&id);
+        async move {
+            let session = postgres::agent(&socket).await.unwrap();
+            let rows = session.query("SELECT pg_is_in_recovery()", &[]).await;
+            rows.unwrap()[0].get::<_, bool>(0)
+        }
+    };
+    // D1 raises the generation only when the promotion is done, so every page here has the same.
+    let order = |epoch: u64, end: Option<Value>| {
+        let mut db = promoted(&standby, epoch, end);
+        db["generation"] = standby["generation"].clone();
+        db
+    };
+    let at = |epoch: u64| {
+        let mut db = standby.clone();
+        db["replication"]["epoch"] = json!(epoch);
+        db
+    };
+    // An end no WAL reaches: the standby replays and waits for it, with the order in its hands.
+    let identity = part(&pair.b, &id);
+    let far = json!({
+        "system_identifier": identity["system_identifier"], "timeline": 1,
+        "checkpoint_lsn": "7F/0",
+        "last_archived_segment": "000000010000007F00000000",
+        "proven_at": "2026-10-17T22:53:45.664Z",
+    });
+    apply(&pair.b, &order(3, Some(far)), vec![]).await;
+    let on_b = pair.b.core.db(&id);
+    eventually(30, "the standby to have the order", || {
+        on_b.state().unwrap().replication.unwrap().epoch == 3
+    })
+    .await;
+    // It holds the database's flow for as long as it waits.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(on_b.lock.try_lock().is_err(), "the standby does not wait");
+    // Taken back meanwhile: it is not refused either, because nobody asks any more.
+    apply(&pair.b, &at(4), vec![]).await;
+    eventually(30, "the next epoch", || part(&pair.b, &id)["epoch"] == 4).await;
+    let held = on_b.state().unwrap().replication.unwrap();
+    assert_eq!((held.epoch, held.refused), (4, None));
+
+    // The same order without an end promotes at once if it is obeyed. It is late.
+    let late = order(3, None);
+    apply(&pair.b, &late, vec![]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(on_b.phase(), Phase::Standby);
+    assert!(recovering(&pair.b).await);
+    // One of another replica of the database is no order for this one.
+    let mut other = order(9, None);
+    other["replication"]["operation"] = json!(format!("op_{}", "z".repeat(20)));
+    apply(&pair.b, &other, vec![]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(on_b.phase(), Phase::Standby);
+    assert!(recovering(&pair.b).await);
+
+    // The agent restarts and reads the late order first.
+    let socket = Pair::socket(&pair.a, &id);
+    let Pair { a, b, _looks, .. } = pair;
+    drop((_looks, on_b));
+    let b = b.restart().await;
+    b.sink.reach(Some(socket));
+    b.deliver(
+        standby["replication"]["source"]["path"].as_str().unwrap(),
+        "read_only",
+    );
+    b.deliver(standby["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&b, &late, vec![]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(recovering(&b).await);
+    assert_ne!(b.core.db(&id).phase(), Phase::Ready);
+    // The newest order is obeyed.
+    apply(&b, &order(5, None), vec![]).await;
+    ready(&b.core.db(&id), "the promotion of the newest order").await;
+    assert_eq!(count(&b, &id).await, 1);
 }
 
 /// A primary that went on alone is not synchronous again before its standby holds what it

@@ -617,6 +617,7 @@ export const NODE_REQUIRED: Record<string, string[]> = {
     "absent_since",
     "epoch",
     "gateway_pending",
+    "held_by",
     "lag_bytes",
     "operation",
     "restart_pending",

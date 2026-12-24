@@ -131,6 +131,7 @@ async function pair() {
             absent_since: null,
             restart_pending: false,
             gateway_pending: false,
+            held_by: null,
             ...part,
           },
           ...(extra.state === undefined ? READY : {}),
@@ -182,14 +183,13 @@ async function pair() {
     );
   };
   const status = async () => (await replica()).status;
-  const start = (automatic = false) =>
+  const start = () =>
     startReplica(configured, {
       databaseId: f.id,
       standbyNodeId: f.other,
-      automatic,
     });
-  const synchronous = async (automatic = false) => {
-    await start(automatic);
+  const synchronous = async () => {
+    await start();
     await standby();
     await primary();
     await primary({ synchronous: true });
@@ -297,7 +297,6 @@ it("builds a standby, waits for it, and never names it to anybody but its node",
   await f.primary({ synchronous: true });
   expect(await f.replica()).toMatchObject({
     status: "synchronous",
-    protected: true,
     epoch: 2,
   });
   // The database is where it was, untouched.
@@ -352,9 +351,10 @@ it("switches over with the primary's proven sleep, and the old primary's volume 
     storage_generation: 1,
   });
   // Neither the sleep without the order's result nor the result without the proof promotes.
-  await f.primary({}, asleep);
+  const held = { held_by: order!.operation };
+  await f.primary(held, asleep);
   expect(await f.status()).toBe("switching");
-  await f.primary({}, asleep, [done(order!.operation)]);
+  await f.primary(held, asleep, [done(order!.operation)]);
   expect(await f.replica()).toMatchObject({ status: "promoting", epoch: 3 });
   const entry = (await f.page(f.other))!;
   expect(entry.replication).toMatchObject({
@@ -440,7 +440,6 @@ it("switches over with the primary's proven sleep, and the old primary's volume 
   const back = await startReplica(f.configured, {
     databaseId: f.id,
     standbyNodeId: f.node,
-    automatic: false,
   });
   expect(back).toMatchObject({
     status: "building",
@@ -481,30 +480,218 @@ it("switches over with the primary's proven sleep, and the old primary's volume 
 it("keeps the primary when a switchover does not prove its sleep or the standby refuses", async () => {
   const f = await pair();
   await f.synchronous();
-  await turnReplica(f.configured, f.id, "switchover");
-  const [first] = await f.orders(f.node);
+  const turned = async () => {
+    await turnReplica(f.configured, f.id, "switchover");
+    return (await f.orders(f.node))[0]!.operation;
+  };
   await f.primary({ synchronous: true }, {}, [
-    failed(first!.operation, "archive_failed"),
+    failed(await turned(), "archive_failed"),
   ]);
-  expect(await f.replica()).toMatchObject({ status: "synchronous", epoch: 2 });
+  expect(await f.replica()).toMatchObject({ status: "synchronous", epoch: 3 });
   expect(await f.orders(f.node)).toEqual([]);
+  // The next one waits until the primary has the epoch that the first left behind.
+  await expect(turned()).rejects.toMatchObject({ code: "conflict" });
+  await f.primary({ synchronous: true });
 
-  await turnReplica(f.configured, f.id, "switchover");
+  await turned();
   await runReplicas(f.configured, Date.now() + 11 * 60_000).catch(() => {});
-  expect(await f.status()).toBe("synchronous");
+  expect(await f.replica()).toMatchObject({ status: "synchronous", epoch: 4 });
   expect(await f.orders(f.node)).toEqual([]);
+  await f.primary({ synchronous: true });
 
-  await turnReplica(f.configured, f.id, "switchover");
-  const [third] = await f.orders(f.node);
-  await f.primary({}, asleep, [done(third!.operation)]);
-  expect(await f.status()).toBe("promoting");
+  const third = await turned();
+  await f.primary({ held_by: third }, asleep, [done(third)]);
+  expect(await f.replica()).toMatchObject({ status: "promoting", epoch: 5 });
   // A refusal of an epoch before says nothing about this one.
-  await f.standby({ epoch: 2, refusal: "wal_incomplete" });
+  await f.standby({ epoch: 4, refusal: "wal_incomplete" });
   expect(await f.status()).toBe("promoting");
   await f.standby({ refusal: "wal_incomplete" });
-  expect(await f.replica()).toMatchObject({ status: "degraded", epoch: 4 });
+  expect(await f.replica()).toMatchObject({ status: "degraded", epoch: 6 });
   expect(await f.orders(f.node)).toEqual([]);
   expect(await f.row()).toMatchObject({ node_id: f.node, generation: 1 });
+});
+
+/** `env` whose database lets `meanwhile` happen once, right before the first write that matches. */
+function overtaken(e: Env, write: RegExp, meanwhile: () => Promise<void>): Env {
+  let due = true;
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement =>
+    new Proxy(statement, {
+      get(target, key) {
+        if (key === "bind")
+          return (...values: unknown[]) => wrap(target.bind(...values));
+        if (key === "run")
+          return async () => {
+            if (due) {
+              due = false;
+              await meanwhile();
+            }
+            return target.run();
+          };
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  const DB = new Proxy(e.DB, {
+    get(target, key) {
+      if (key === "prepare")
+        return (sql: string) =>
+          write.test(sql) ? wrap(target.prepare(sql)) : target.prepare(sql);
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { ...e, DB };
+}
+const STEP = /^UPDATE database_replicas SET status=\?,epoch=\?/;
+
+it("promotes for the proof of this very switchover and no earlier one", async () => {
+  const f = await pair();
+  await f.synchronous();
+  await turnReplica(f.configured, f.id, "switchover");
+  const [first] = await f.orders(f.node);
+  // The proof of the first is there and its result is on its way when it is given up. The primary
+  // wakes, writes, confirms the new epoch and is told to sleep again.
+  await f.primary({ held_by: first!.operation }, asleep);
+  await env.DB.prepare(
+    "UPDATE lifecycle_orders SET result_status='done' WHERE operation=?",
+  )
+    .bind(first!.operation)
+    .run();
+  let second = "";
+  await runReplicas(
+    overtaken(f.configured, STEP, async () => {
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE database_replicas SET status='synchronous',epoch=epoch+1 WHERE database_id=?",
+        ).bind(f.id),
+        env.DB.prepare(
+          "UPDATE lifecycle_orders SET closed_at=? WHERE operation=?",
+        ).bind(new Date().toISOString(), first!.operation),
+      ]);
+      await f.primary({ synchronous: true });
+      await turnReplica(f.configured, f.id, "switchover");
+      second = (await f.orders(f.node))[0]!.operation;
+    }),
+    Date.now(),
+  );
+  expect(second).not.toBe(first!.operation);
+  expect(await f.replica()).toMatchObject({ status: "switching", epoch: 3 });
+  // The late word of the first sleep, with the result of the second order.
+  await f.primary({ held_by: first!.operation }, asleep, [done(second)]);
+  expect(await f.status()).toBe("switching");
+  expect((await f.page(f.other))!.replication).not.toHaveProperty("promote");
+  await f.primary({ held_by: second }, asleep);
+  expect(await f.replica()).toMatchObject({ status: "promoting", epoch: 4 });
+});
+
+it("drops a step whose replica moved on while it was written", async () => {
+  const f = await pair();
+  await f.start();
+  await f.standby();
+  await f.primary();
+  expect(await f.replica()).toMatchObject({ status: "arming", epoch: 2 });
+  await env.DB.prepare(
+    "UPDATE database_replicas SET primary_json=json_set(primary_json,'$.replication.epoch',2,'$.replication.synchronous',json('true')) WHERE database_id=?",
+  )
+    .bind(f.id)
+    .run();
+  // The primary misses its standby and is armed again: what it confirmed before counts no more.
+  await runReplicas(
+    overtaken(f.configured, STEP, async () => {
+      for (const status of ["degraded", "arming"])
+        await env.DB.prepare(
+          "UPDATE database_replicas SET status=?,epoch=epoch+1 WHERE database_id=?",
+        )
+          .bind(status, f.id)
+          .run();
+    }),
+    Date.now(),
+  );
+  expect(await f.replica()).toMatchObject({ status: "arming", epoch: 4 });
+});
+
+it("does not promote for a proof that is withdrawn while the step is written", async () => {
+  for (const change of [
+    // The order ended, so nothing holds the sleep any more.
+    "UPDATE lifecycle_orders SET closed_at='2026-12-24T00:00:00.000Z' WHERE type='move' AND database_id=?",
+    // The primary said something newer.
+    `UPDATE database_replicas SET primary_json=json_set(primary_json,'$.state','ready') WHERE database_id=?`,
+    // The standby failed.
+    `UPDATE database_replicas SET standby_json=json_set(standby_json,'$.state','error') WHERE database_id=?`,
+    "UPDATE databases SET generation=generation+1 WHERE id=?",
+  ]) {
+    const f = await pair();
+    await f.synchronous();
+    await turnReplica(f.configured, f.id, "switchover");
+    const [order] = await f.orders(f.node);
+    await f.primary({ held_by: order!.operation }, asleep);
+    await env.DB.prepare(
+      "UPDATE lifecycle_orders SET result_status='done' WHERE operation=?",
+    )
+      .bind(order!.operation)
+      .run();
+    await runReplicas(
+      overtaken(f.configured, STEP, async () => {
+        await env.DB.prepare(change).bind(f.id).run();
+      }),
+      Date.now(),
+    );
+    expect(await f.replica(), change).toMatchObject({
+      status: "switching",
+      epoch: 2,
+    });
+    await cleanup();
+  }
+});
+
+it("starts a turn only with nodes that are ready for it at the write", async () => {
+  const f = await pair();
+  await f.synchronous();
+  const refusedWhile = async (
+    kind: "switchover" | "failover",
+    change: string,
+    undo: string,
+    of: string,
+  ) => {
+    await env.DB.prepare(change).bind(of).run();
+    await expect(
+      turnReplica(f.configured, f.id, kind),
+      change,
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(await f.status()).toBe("synchronous");
+    expect(await f.orders(f.node)).toEqual([]);
+    await env.DB.prepare(undo).bind(of).run();
+  };
+  const seen = (at: string) =>
+    `UPDATE nodes SET last_observed_at='${at}' WHERE id=?`;
+  const now = new Date().toISOString();
+  for (const kind of ["switchover", "failover"] as const) {
+    await refusedWhile(
+      kind,
+      seen("2026-01-01T00:00:00.000Z"),
+      seen(now),
+      f.other,
+    );
+    for (const state of ["error", "ready"])
+      await refusedWhile(
+        kind,
+        `UPDATE database_replicas SET standby_json=json_set(standby_json,'$.state','${state}') WHERE database_id=?`,
+        "UPDATE database_replicas SET standby_json=json_set(standby_json,'$.state','standby') WHERE database_id=?",
+        f.id,
+      );
+  }
+  await refusedWhile(
+    "switchover",
+    seen("2026-01-01T00:00:00.000Z"),
+    seen(now),
+    f.node,
+  );
+  await refusedWhile(
+    "switchover",
+    "UPDATE databases SET observed_power='hibernated' WHERE id=?",
+    "UPDATE databases SET observed_power='awake' WHERE id=?",
+    f.id,
+  );
 });
 
 it("takes a promotion back only once the standby is stopped for good", async () => {
@@ -512,7 +699,9 @@ it("takes a promotion back only once the standby is stopped for good", async () 
   await f.synchronous();
   await turnReplica(f.configured, f.id, "switchover");
   const [order] = await f.orders(f.node);
-  await f.primary({}, asleep, [done(order!.operation)]);
+  await f.primary({ held_by: order!.operation }, asleep, [
+    done(order!.operation),
+  ]);
   await removeReplica(f.configured, f.id);
   expect(await f.status()).toBe("withdrawing");
   // The primary's sleep is held until then.
@@ -569,8 +758,12 @@ it("fails a lost node's database over once the provider says that the node is of
     expected_node_uid: uid,
     reason: "hardware",
   });
-  await runReplicas(f.configured, Date.now());
-  expect(await f.status()).toBe("fencing");
+  // The loss is the administrator's word, and so is the failover: some commits may not have waited.
+  await expect(
+    runReplicas(f.configured, Date.now() + 11 * 60_000),
+  ).rejects.toThrow("replica_synchronous_stuck");
+  expect(await f.status()).toBe("synchronous");
+  await turnReplica(f.configured, f.id, "failover");
   await runReplicas(f.configured, Date.now());
   expect(await f.status()).toBe("fencing");
   await env.DB.prepare(
@@ -599,51 +792,32 @@ it("keeps a standby that may lack writes when the primary's node is lost", async
   expect(await f.row()).toMatchObject({ node_id: f.node });
 });
 
-it("starts a failover itself only when told to, and never for silence alone", async () => {
+it("never starts a failover or declares a loss itself", async () => {
   const f = await pair();
   await f.synchronous();
   const silent = Date.now() + NODE_STALE_MS + 60_000;
-  const losses = () =>
-    env.DB.prepare("SELECT COUNT(*) n FROM node_losses").first<number>("n");
-  const hear = (node: string, at: number) =>
-    env.DB.prepare("UPDATE nodes SET last_observed_at=? WHERE id=?")
-      .bind(new Date(at).toISOString(), node)
-      .run();
-  await hear(f.other, silent);
+  // The primary's node is silent and its standby lost the stream; then the node says it cannot run it.
   await f.standby({ streaming: false }, {}, [], silent);
   await runReplicas(f.configured, silent);
-  expect(await losses()).toBe(0);
-  await f.start(true);
-  // The standby still has the stream: the primary runs, and only its way to Cloudflare is cut.
-  await f.standby({}, {}, [], silent);
-  await runReplicas(f.configured, silent);
-  expect(await losses()).toBe(0);
-  // One database on the node has no standby: the decision stays the operator's.
-  const second = await f.create("second");
-  expect(second.status).toBe(202);
-  await env.DB.prepare("UPDATE databases SET node_id=? WHERE id<>?")
-    .bind(f.node, f.id)
-    .run();
-  await f.standby({ streaming: false }, {}, [], silent);
-  await runReplicas(f.configured, silent);
-  expect(await losses()).toBe(0);
-  await env.DB.prepare(
-    "UPDATE databases SET desired_state='deleted',deleted_at=? WHERE id<>?",
-  )
-    .bind(new Date().toISOString(), f.id)
-    .run();
-  await runReplicas(f.configured, silent);
-  expect(await losses()).toBe(1);
-  await runReplicas(f.configured, silent);
-  expect(await f.status()).toBe("fencing");
-});
-
-it("fails over by itself from a primary whose node says that it cannot run it", async () => {
-  const f = await pair();
-  await f.synchronous(true);
   await f.primary({}, { state: "error" });
   await runReplicas(f.configured, Date.now());
-  expect(await f.status()).toBe("fencing");
+  expect(await f.replica()).toMatchObject({ status: "synchronous", epoch: 2 });
+  expect(await f.orders(f.node)).toEqual([]);
+  expect(
+    await env.DB.prepare("SELECT COUNT(*) n FROM node_losses").first("n"),
+  ).toBe(0);
+});
+
+it("removes a standby that serves though nobody promoted it", async () => {
+  const f = await pair();
+  await f.synchronous();
+  await f.standby({}, READY);
+  expect(await f.replica()).toMatchObject({
+    status: "removing",
+    failure: "standby_diverged",
+    epoch: 3,
+  });
+  expect(await f.row()).toMatchObject({ node_id: f.node, generation: 1 });
 });
 
 it("removes a standby that fails, and frees the primary", async () => {
@@ -700,7 +874,6 @@ it("refuses a replica and what conflicts with one", async () => {
       startReplica(e, {
         databaseId: f.id,
         standbyNodeId: node,
-        automatic: false,
       }),
     ).rejects.toMatchObject(reason);
   await refused(f.configured, f.node, { code: "invalid_request" });
@@ -772,27 +945,43 @@ it("serves the replica to administrators only", async () => {
     ["POST", `${path}/switchover`],
     ["POST", `${path}/failover`],
   ] as const)
-    expect((await refusal(await request(at, f.integrator, method))).code).toBe(
-      "forbidden",
-    );
+    expect(
+      (
+        await refusal(
+          await request(
+            at,
+            f.integrator,
+            method,
+            at.endsWith("failover")
+              ? { accept_unconfirmed_commits: true }
+              : undefined,
+          ),
+        )
+      ).code,
+    ).toBe("forbidden");
   await startReplica(
     { ...f.configured, ...bindings },
     {
       databaseId: f.id,
       standbyNodeId: f.other,
-      automatic: true,
     },
   );
   const read = await request(path, f.admin);
   expect(read.status).toBe(200);
   expect(await read.json()).toMatchObject({
     status: "building",
-    protected: false,
-    automatic_failover: true,
     primary: null,
   });
+  const failover = (body?: unknown) =>
+    request(`${path}/failover`, f.admin, "POST", body);
+  for (const body of [{}, { accept_unconfirmed_commits: false }])
+    expect(await refusal(await failover(body))).toMatchObject({
+      status: 400,
+      code: "invalid_request",
+    });
   expect(
-    (await refusal(await request(`${path}/failover`, f.admin, "POST"))).status,
+    (await refusal(await failover({ accept_unconfirmed_commits: true })))
+      .status,
   ).toBe(409);
   expect((await request(path, f.admin, "DELETE")).status).toBe(202);
 });

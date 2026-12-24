@@ -4,8 +4,8 @@
 --
 -- The row is the only right to promote the standby. `epoch` orders its decisions and grows over all
 -- replicas a database ever had, because a node never acts on a lower one than it applied.
--- `synchronous` is the only status a failover may start from: the primary has confirmed, at this
--- epoch, that every commit waits for the standby's flush.
+-- `synchronous` is the only status a turn may start from: the primary has confirmed that its commits
+-- wait for the standby's flush, and was not told otherwise since. Each turn has an epoch of its own.
 --
 -- building: the standby is made. arming: the primary is told to wait for it. synchronous: it does.
 -- degraded: the primary goes on alone; nothing may be promoted. switching: the primary proves its
@@ -29,9 +29,7 @@ CREATE TABLE database_replicas (
   status TEXT NOT NULL CHECK (status IN ('building', 'arming', 'synchronous', 'degraded', 'switching', 'fencing',
     'promoting', 'withdrawing', 'removing', 'promoted', 'removed', 'failed')),
   epoch INTEGER NOT NULL CHECK (epoch >= 1),
-  -- 1: Cloudflare may start a failover itself. Off unless an administrator turned it on.
-  automatic INTEGER NOT NULL DEFAULT 0 CHECK (automatic IN (0, 1)),
-  -- The switchover or failover that is running or was the last one, and why it was started.
+  -- The switchover or failover that is running or was the last one.
   turn TEXT CHECK (turn IS NULL OR (length(turn) = 23 AND substr(turn, 1, 3) = 'op_')),
   turn_kind TEXT CHECK (turn_kind IS NULL OR turn_kind IN ('switchover', 'failover')),
   -- The primary's proven-sleep record, which the standby must hold before it is promoted.
@@ -90,8 +88,11 @@ WHEN NEW.operation <> OLD.operation OR NEW.database_id <> OLD.database_id OR NEW
     WHEN 'removed' THEN OLD.completed_at IS NULL
     WHEN 'failed' THEN OLD.completed_at IS NULL
     ELSE 0 END))
-  -- A primary is freed from its standby only at a new epoch.
+  -- A primary is freed from its standby only at a new epoch, and a switchover that was given up leaves
+  -- its own behind: what was proven for it counts for no later one.
   OR (NEW.status IN ('arming', 'degraded', 'removing', 'promoting') AND NEW.status <> OLD.status AND NEW.epoch = OLD.epoch)
+  OR (NEW.status = 'synchronous' AND OLD.status = 'switching' AND NEW.epoch = OLD.epoch)
+  OR (OLD.status IN ('switching', 'fencing', 'promoting', 'withdrawing') AND NEW.turn IS NOT OLD.turn)
 BEGIN SELECT RAISE(ABORT, 'database_replica_transition'); END;
 
 -- The two nodes of a replica hold the same resources and settings, and nothing else stages a storage

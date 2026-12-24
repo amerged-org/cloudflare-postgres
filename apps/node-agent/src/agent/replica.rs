@@ -453,6 +453,7 @@ impl<M: Machine> Core<M> {
                 "synchronous": established,
                 "restart_pending": pending.restart,
                 "gateway_pending": pending.gateway,
+                "held_by": null,
                 "stream": match stream {
                     Some((true, _)) => "streaming",
                     Some((false, _)) => "catching_up",
@@ -757,6 +758,10 @@ impl<M: Machine> Core<M> {
         let Some((held, part)) = held.zip(entry.replication.as_ref()) else {
             return;
         };
+        // A page that was overtaken decides nothing any more, above all no promotion.
+        if part.operation != held.operation || part.epoch < held.epoch {
+            return;
+        }
         if part.epoch > held.epoch
             && self
                 .save_state(db, |state| {
@@ -769,7 +774,6 @@ impl<M: Machine> Core<M> {
         {
             return;
         }
-        let epoch = part.epoch.max(held.epoch);
         if !self.unit_awake(&db.id, false).await {
             let now = now_ms();
             if db
@@ -848,9 +852,6 @@ impl<M: Machine> Core<M> {
         {
             drop(session);
             let _flow = db.lock.lock().await;
-            if db.phase() != Phase::Standby {
-                return;
-            }
             match self.promote(db, entry, &standby.source, end.as_ref()).await {
                 Ok(()) => return,
                 Err(Unpromoted::Refused(refusal)) => {
@@ -883,7 +884,7 @@ impl<M: Machine> Core<M> {
         let mut observation = json!({
             "role": "standby",
             "operation": held.operation,
-            "epoch": epoch,
+            "epoch": part.epoch,
             "streaming": streaming && !promoting,
             "system_identifier": identity.identifier,
             "timeline": identity.timeline,
@@ -947,8 +948,40 @@ impl<M: Machine> Core<M> {
         });
     }
 
+    /// Whether the promotion that `entry` orders is still the last word: the standby is the one it
+    /// names, at the epoch it holds on disk, nothing refused it, and the newest page orders the same.
+    fn promotion_stands(db: &Db, entry: &Entry) -> bool {
+        let view = db.view();
+        let ordered = |entry: &Entry| {
+            let part = entry.replication.as_ref()?;
+            let end = entry.standby()?.promote.clone()?;
+            Some((
+                entry.storage_generation,
+                part.operation.clone(),
+                part.epoch,
+                end,
+            ))
+        };
+        let (Some(order), Some(newest)) = (ordered(entry), view.entry.as_ref().and_then(ordered))
+        else {
+            return false;
+        };
+        view.phase == Phase::Standby
+            && order == newest
+            && view.state.as_ref().is_some_and(|state| {
+                state.storage_generation == order.0
+                    && state.replication.as_ref().is_some_and(|held| {
+                        held.standby
+                            && held.operation == order.1
+                            && held.epoch == order.2
+                            && held.refused.is_none()
+                    })
+            })
+    }
+
     /// Makes the standby the database. The page orders it only after D1 has the proof that the
-    /// primary is stopped. The caller holds the flow.
+    /// primary is stopped. The caller holds the flow. The order is looked at again under it, and
+    /// right before PostgreSQL is told: a page may have taken it back while the standby replayed.
     ///
     /// The stream ends first, so that nothing is received after the decision. With the primary's
     /// proven `end` the standby must hold its shutdown checkpoint, from the stream or the archive;
@@ -961,6 +994,9 @@ impl<M: Machine> Core<M> {
         source: &Source,
         end: Option<&ProvenSleepRecord>,
     ) -> Result<(), Unpromoted> {
+        if !Self::promotion_stands(db, entry) {
+            return Err(failed!());
+        }
         self.end_relay(db);
         let socket = self.layout().socket_directory(&db.id);
         let session = postgres::agent(&socket).await.map_err(|_| failed!())?;
@@ -993,6 +1029,9 @@ impl<M: Machine> Core<M> {
                 }
                 let deadline = tokio::time::Instant::now() + REPLAY_WAIT;
                 loop {
+                    if !Self::promotion_stands(db, entry) {
+                        return Err(failed!());
+                    }
                     let replayed =
                         scalar(&session, "SELECT pg_catalog.pg_last_wal_replay_lsn()::text")
                             .await
@@ -1006,6 +1045,9 @@ impl<M: Machine> Core<M> {
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+            }
+            if !Self::promotion_stands(db, entry) {
+                return Err(failed!());
             }
             session
                 .batch_long("SELECT pg_catalog.pg_promote(true, 60)")

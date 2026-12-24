@@ -2691,6 +2691,12 @@
                       "synchronous": { "type": "boolean" },
                       "restart_pending": { "type": "boolean" },
                       "gateway_pending": { "type": "boolean" },
+                      "held_by": {
+                        "anyOf": [
+                          { "$ref": "#/$defs/OperationId" },
+                          { "type": "null" }
+                        ]
+                      },
                       "stream": {
                         "type": "string",
                         "enum": ["streaming", "catching_up", "absent"]
@@ -2719,6 +2725,7 @@
                       "synchronous",
                       "restart_pending",
                       "gateway_pending",
+                      "held_by",
                       "stream",
                       "absent_since",
                       "lag_bytes"
