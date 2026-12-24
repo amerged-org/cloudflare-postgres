@@ -104,6 +104,8 @@ export default {
       return Response.json({ status: "ok" });
     if (url.pathname === "/sql")
       return (await import("./sql.ts")).serveSql(request, env, ctx);
+    if (url.pathname === "/replication")
+      return (await import("./replication.ts")).serveReplication(request, env);
     if (url.pathname !== "/v2")
       return new Response("Not found", { status: 404 });
     if (

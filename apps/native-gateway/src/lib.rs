@@ -6,6 +6,7 @@ pub mod budget;
 pub mod hold;
 pub mod http;
 pub mod local;
+mod replication;
 pub mod sessions;
 pub mod sql;
 pub mod telemetry;

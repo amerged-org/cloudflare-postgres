@@ -16,6 +16,7 @@ use pgcf_native_protocol::{
     route::{Keyring, ReplayCache, Route, valid_websocket_key, verify},
     startup::{Event, StartupReader, error_response_with},
     wake::{self, Outcome, WakeClaims},
+    wire,
 };
 use std::{
     collections::HashMap,
@@ -726,9 +727,9 @@ impl Drop for Stages {
         }
     }
 }
-fn upgrade(head: &HttpHead) -> bool {
+/// A well-formed WebSocket upgrade; the caller has matched the path.
+pub(crate) fn upgrade(head: &HttpHead) -> bool {
     head.method == "GET"
-        && head.path.split('?').next() == Some("/pg")
         && head
             .one("upgrade")
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
@@ -875,7 +876,10 @@ pub async fn serve_socket(
     if path == crate::sql::PATH {
         return crate::sql::serve(socket, head, gateway, stop, handshake_permit, received).await;
     }
-    if !upgrade(&head) {
+    if path == wire("replicationPath") {
+        return crate::replication::serve(socket, head, gateway, stop, handshake_permit).await;
+    }
+    if path != "/pg" || !upgrade(&head) {
         return http::reply(
             &mut socket,
             if path == "/pg" { 400 } else { 404 },
@@ -1032,7 +1036,7 @@ async fn route_denied(socket: &mut TcpStream, reason: &str) -> Result<(), Failur
     )
     .await
 }
-fn websocket_config() -> WebSocketConfig {
+pub(crate) fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
@@ -2281,6 +2285,7 @@ mod tests {
             .write()
             .await
             .replace(vec![pgcf_native_protocol::agent::Database {
+                replication: None,
                 database: DATABASE.into(),
                 generation: 2,
                 operation: format!("op_{}", "w".repeat(20)),
@@ -2367,6 +2372,7 @@ mod tests {
             instance: INSTANCE.into(),
         };
         let running = |route_revision| pgcf_native_protocol::agent::Database {
+            replication: None,
             database: DATABASE.into(),
             generation: 2,
             operation: format!("op_{}", "w".repeat(20)),
@@ -2412,6 +2418,7 @@ mod tests {
             .write()
             .await
             .update(pgcf_native_protocol::agent::Database {
+                replication: None,
                 mode: Mode::Quiesce,
                 ..running(8)
             });

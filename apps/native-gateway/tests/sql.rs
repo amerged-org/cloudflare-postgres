@@ -108,6 +108,7 @@ fn entry_of(
         operation: operation.into(),
         mode,
         route_revision: ROUTE_REVISION,
+        replication: None,
         writer: matches!(mode, Mode::Running | Mode::Quiesce).then(|| unit.clone()),
     }
 }

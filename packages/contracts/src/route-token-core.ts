@@ -482,7 +482,7 @@ export async function verifyReplicationGrant(
   let claims: unknown;
   try {
     claims = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
     );
   } catch {
     return null;
