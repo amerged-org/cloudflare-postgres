@@ -316,12 +316,10 @@ impl<M: Machine> Core<M> {
             (_, "standby") => return None,
             // The sleep a switchover waits for names its order: a proof counts for no other.
             (_, "asleep") => {
-                if let (Some(order), Some(held)) = (
-                    &view.moving,
-                    stored
-                        .and_then(|state| state.replication.as_ref())
-                        .filter(|held| !held.standby),
-                ) {
+                if let Some((order, held)) = stored
+                    .and_then(|state| state.replication.as_ref())
+                    .and_then(|held| held.held_by.as_ref().zip(Some(held)))
+                {
                     observation["replication"] = json!({
                         "role": "primary",
                         "operation": held.operation,
@@ -329,6 +327,7 @@ impl<M: Machine> Core<M> {
                         "synchronous": false,
                         "restart_pending": false,
                         "gateway_pending": false,
+                        "durable_hold": true,
                         "held_by": order,
                         "stream": "absent",
                         "absent_since": null,

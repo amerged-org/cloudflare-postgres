@@ -256,6 +256,9 @@ impl<M: Machine> Core<M> {
         if page.complete {
             // A move ends when the API has its result: the hold on the wakes ends with its order.
             for db in self.all() {
+                self.free_held(&db, |held| {
+                    page.orders.iter().any(|order| order.operation() == held)
+                });
                 let held = db.view().moving.clone();
                 let replacing = db
                     .view()
@@ -1196,6 +1199,22 @@ impl<M: Machine> Core<M> {
             self.report_order(operation, Err("desired_stale"));
             return;
         }
+        // The process before this one gave the proof, and D1 may have acted on it: whatever the
+        // node finds now takes nothing back.
+        if db.view().proven_for().is_some_and(|held| held == operation) {
+            self.set(&db, |view| view.moving = Some(operation.to_string()));
+            self.report_order(operation, Ok(()));
+            return;
+        }
+        let Some(turn) = db.view().turn_of(operation) else {
+            // The order of a turn that is over, or one the node has no page of yet. Nothing is
+            // stopped, held or answered for it, and a later page may bring it again.
+            self.taken
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(operation);
+            return;
+        };
         self.set(&db, |view| view.moving = Some(operation.to_string()));
         let ended = if db.phase() == Phase::Ready {
             match self.sleep_locked(&db, Why::Order).await {
@@ -1210,6 +1229,10 @@ impl<M: Machine> Core<M> {
             Ok(())
         } else {
             Err("unproven")
+        };
+        let ended = match ended {
+            Ok(()) => self.hold_primary(&db, operation, turn.as_ref()),
+            ended => ended,
         };
         if ended.is_err() {
             self.set(&db, |view| view.moving = None);

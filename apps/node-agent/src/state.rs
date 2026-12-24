@@ -221,6 +221,11 @@ pub struct Replication {
     /// restart: D1 opens the primary again on it, and nothing may promote after that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The `move` order a primary proved its sleep for. It is on disk before the proof is reported,
+    /// because D1 may promote the standby from that moment on: the primary runs nothing until a
+    /// page of a later epoch names no open turn (`Core::free_held`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +350,10 @@ impl DatabaseState {
                 operation_valid(&held.operation)
                     && (1..=9_007_199_254_740_991).contains(&held.epoch)
                     && !(held.standby && held.synchronous)
+                    && held
+                        .held_by
+                        .as_deref()
+                        .is_none_or(|order| !held.standby && operation_valid(order))
                     && held.refused.as_deref().is_none_or(|refused| {
                         held.standby && matches!(refused, "wal_incomplete" | "identity_mismatch")
                     })

@@ -12,6 +12,7 @@ import { runBackupRetention } from "./domain/backup-retention.ts";
 import { runColdStorageCron } from "./domain/cold-storage.ts";
 import { runWebhookEvents } from "./domain/webhook-events.ts";
 import { runReplicas } from "./domain/database-replicas.ts";
+import { runReplicaAutomation } from "./domain/replica-automation.ts";
 import { runNodeFencingCron } from "./domain/node-loss.ts";
 import { purgeIdempotency } from "./middleware/idempotency.ts";
 import { runInfrastructureBackupCron } from "./domain/infrastructure-backups.ts";
@@ -162,7 +163,14 @@ export async function runCron(
   );
   await attempt("node_fencing", undefined, () => runNodeFencingCron(env, now));
   // After the fence, whose last step is the proof a failover waits for.
-  await attempt("database_replicas", undefined, () => runReplicas(env, now));
+  const replicas = await attempt("database_replicas", "failed", () =>
+    runReplicas(env, now),
+  );
+  // After a step that failed or did not end, nothing is known well enough to start a switchover.
+  await attempt("replica_automation", undefined, async () => {
+    if (replicas !== "none")
+      await runReplicaAutomation(env, { start: replicas === "looked" });
+  });
   await attempt("resource_profile_rollouts", undefined, () =>
     runResourceProfileRollouts(env, now),
   );

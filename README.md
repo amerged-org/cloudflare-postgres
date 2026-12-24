@@ -36,7 +36,7 @@ per-node releases and operating health; a historical closeout is not a rolling d
 - Databases sleep when idle and wake on the next connection.
 - Continuous backups to R2 with point-in-time recovery.
 - Optional per database, with a second node in the region: a synchronous standby with fenced switchover and
-  failover ([plan 9.11](docs/architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
+  failover, and switchovers that start by themselves for a maintenance window or a node under pressure, off by default ([plan 9.11](docs/architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
 - Usage and infrastructure-cost metrics per database. You put your own pricing on top.
 - Cloudflare installs a node from the image through the VPS provider's rescue system, with no
   inbound port and no SSH ([plan 9.2](docs/architecture/cloudflare-convergence-and-serverless-plan.md#92-installing-a-node-on-contabo-no-relay-no-ssh)).

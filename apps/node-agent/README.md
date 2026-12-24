@@ -744,7 +744,9 @@ a lower epoch, or a page that says nothing of the part, changes nothing.
 - **Primary.** The agent sets `synchronous_standby_names` as the page says. It reports `synchronous`
   only when the standby has flushed a position taken after the setting was in force, anew at each epoch. A
   session may still opt out of waiting (`synchronous_commit`), which the agent cannot see. A sleep that a
-  switchover asked for is reported with the order that holds it. Its own sessions commit locally, so that it can act while the standby is away. It
+  switchover asked for is held by that order in `state.json` before it is reported (`durable_hold`): no restart,
+  recovery or older page starts PostgreSQL again, only a page of a later epoch without the order and
+  without a running turn. Its own sessions commit locally, so that it can act while the standby is away. It
   wakes a replicated database that a restart or a recovery left asleep.
 - **Standby.** Built from the primary's base backup, in recovery without an end, with an archive of its
   own. It is reported as `standby`, is never served, metered or slept, and `agent/relay.rs` serves its WAL
