@@ -497,6 +497,7 @@ mod tests {
             operation: format!("op_{}", "b".repeat(20)),
             mode,
             route_revision: 7,
+            replication: None,
             writer,
         }
     }

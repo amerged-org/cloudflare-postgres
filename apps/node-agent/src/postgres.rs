@@ -200,7 +200,7 @@ mod tests {
             ("default_transaction_read_only", "off"),
             ("statement_timeout", "60000"),
             ("lock_timeout", "2000"),
-            ("synchronous_commit", "on"),
+            ("synchronous_commit", "local"),
             ("idle_in_transaction_session_timeout", "60000"),
             ("transaction_timeout", "0"),
             ("idle_session_timeout", "0"),

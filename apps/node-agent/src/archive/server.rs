@@ -777,7 +777,7 @@ mod tests {
                 .await
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while entry.serial.try_lock().is_ok() {
+        while entry.fetching.try_lock().is_ok() {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

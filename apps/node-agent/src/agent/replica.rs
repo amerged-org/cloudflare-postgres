@@ -53,6 +53,9 @@ const RETRY_MS: i64 = 30_000;
 /// How often a primary that is not synchronous closes its WAL segment for its standby, whose base
 /// backup ends only when the segment of its last record is archived.
 const SWITCH_EVERY_MS: i64 = 30_000;
+/// How long a primary misses its standby before it says since when: a stream that a deployment of
+/// the Edge or a gateway cut is back sooner, and D1 lets the primary go on alone after this.
+const ABSENT_AFTER_MS: i64 = 10_000;
 /// How long a standby may take to replay the proven end of its primary before it refuses.
 const REPLAY_WAIT: Duration = Duration::from_secs(60);
 
@@ -63,7 +66,7 @@ pub(crate) struct Replica {
     pub observation: Option<Value>,
     observed_ms: i64,
     /// The unit's invocation and the WAL position the standby must flush before every commit this
-    /// primary ever acknowledged is on it.
+    /// primary ever acknowledged is on it. It is taken anew at each epoch.
     barrier: Option<(String, Lsn)>,
     /// The standby has flushed the barrier.
     established: bool,
@@ -203,7 +206,12 @@ impl<M: Machine> Core<M> {
                     {
                         return;
                     }
-                    self.set(db, |view| view.replica.established = false);
+                    // What was flushed for an earlier epoch says nothing of the commits that
+                    // waited for nobody since.
+                    self.set(db, |view| {
+                        view.replica.barrier = None;
+                        view.replica.established = false;
+                    });
                     next
                 }
             },
@@ -385,7 +393,11 @@ impl<M: Machine> Core<M> {
         self.set_quietly(db, |replica| {
             replica.absent_since_ms = absent.then(|| replica.absent_since_ms.unwrap_or(now));
         });
-        let since = db.view().replica.absent_since_ms;
+        let since = db
+            .view()
+            .replica
+            .absent_since_ms
+            .filter(|since| now - since >= ABSENT_AFTER_MS);
         self.observe_replication(
             db,
             json!({

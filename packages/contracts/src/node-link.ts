@@ -1507,6 +1507,7 @@ export const NodeReplicationObservation = z.discriminatedUnion("role", [
     /** The database must be restarted before it can send WAL (its class runs no WAL sender). */
     restart_pending: z.boolean(),
     stream: z.enum(["streaming", "catching_up", "absent"]),
+    /** Since when the standby is away, once that is ten seconds; `stream` says so at once. */
     absent_since: Timestamp.nullable(),
     lag_bytes: Count.nullable(),
   }),

@@ -432,3 +432,63 @@ async fn a_standby_refuses_an_end_it_does_not_hold_and_a_withdrawn_one_frees_the
         .await
         .unwrap();
 }
+
+/// A primary that went on alone is not synchronous again before its standby holds what it
+/// acknowledged meanwhile, though the standby streams and once held everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_armed_again_waits_for_the_writes_it_acknowledged_alone() {
+    let Some(mut pair) = Pair::new("ha-rearm").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let at = |epoch: u64, synchronous: bool| {
+        let mut db = pair.primary.clone();
+        db["replication"] = primary_part(epoch, synchronous);
+        db
+    };
+    // The standby's receiver stands still: its stream stays open and flushes nothing more.
+    let receiver: i32 = client(&pair.b, &id)
+        .await
+        .query("SELECT pid FROM pg_stat_wal_receiver", &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    let signal = |name: &str| {
+        assert!(
+            std::process::Command::new("kill")
+                .args([name, &receiver.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    apply(&pair.a, &at(3, false), vec![]).await;
+    eventually(30, "the primary to go on alone", || {
+        part(&pair.a, &id)["epoch"] == 3
+    })
+    .await;
+    client(&pair.a, &id)
+        .await
+        .batch("INSERT INTO writes VALUES (1)")
+        .await
+        .unwrap();
+    apply(&pair.a, &at(4, true), vec![]).await;
+    eventually(30, "the primary to be told", || {
+        part(&pair.a, &id)["epoch"] == 4
+    })
+    .await;
+    for _ in 0..30 {
+        let said = part(&pair.a, &id);
+        assert_eq!(said["stream"], "streaming");
+        assert_eq!(said["synchronous"], false, "the standby lacks a write");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    signal("-CONT");
+    eventually(30, "the primary to be synchronous", || {
+        part(&pair.a, &id)["synchronous"] == true
+    })
+    .await;
+    assert_eq!(count(&pair.b, &id).await, 2);
+}
