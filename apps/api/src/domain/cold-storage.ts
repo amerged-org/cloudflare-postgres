@@ -257,6 +257,7 @@ export async function startColdStorageArchive(
       AND NOT EXISTS(SELECT 1 FROM database_cold_storage c WHERE c.region_id=d.region_id AND (c.phase IN('capturing','verifying','cancelling') OR (c.kind='archive' AND c.phase IN('cancelling','cancelled','failed') AND c.verification_dispatched_at IS NOT NULL AND EXISTS(SELECT 1 FROM archive_pins pin WHERE pin.operation=c.operation AND pin.released_at IS NULL))))
       AND NOT EXISTS(SELECT 1 FROM database_cold_storage cf WHERE cf.database_id=d.id AND cf.kind='archive' AND cf.phase='failed' AND cf.source_storage_generation=d.storage_generation AND cf.proven_sleep_json=d.proven_sleep_json AND cf.completed_at>?)
       AND NOT EXISTS(SELECT 1 FROM database_moves m WHERE m.database_id=d.id AND m.status IN('proving','restoring'))
+      AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.database_id=d.id AND r.completed_at IS NULL)
       AND NOT EXISTS(SELECT 1 FROM database_replacements p WHERE p.database_id=d.id AND p.phase IN('proving','restoring','rolling_back'))
       AND NOT EXISTS(SELECT 1 FROM archive_retention_claims c WHERE c.archive_path=d.archive_path)
       AND EXISTS(SELECT 1 FROM nodes n WHERE ${placement.sql}) AND (${capability.sql})
@@ -788,8 +789,8 @@ export async function placeColdStorageRestore(
   const highest = await env.DB.prepare(
     `SELECT MAX(n) n FROM (
     SELECT storage_generation n FROM databases WHERE id=? UNION ALL SELECT target_storage_generation FROM database_cold_storage WHERE database_id=?
-    UNION ALL SELECT target_storage_generation FROM database_moves WHERE database_id=? UNION ALL SELECT target_storage_generation FROM database_replacements WHERE database_id=?
-    UNION ALL SELECT rollback_storage_generation FROM database_replacements WHERE database_id=?)`,
+    UNION ALL SELECT target_storage_generation FROM database_moves WHERE database_id=? UNION ALL SELECT MAX(COALESCE(target_storage_generation,0),COALESCE(rollback_storage_generation,0)) FROM database_replacements WHERE database_id=?
+    UNION ALL SELECT storage_generation FROM database_replicas WHERE database_id=?)`,
   )
     .bind(d.id, d.id, d.id, d.id, d.id)
     .first<number>("n");

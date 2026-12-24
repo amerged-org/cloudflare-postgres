@@ -55,6 +55,9 @@ const refused = () => new Error("archive_credential_refused");
 const unavailable = () => new Error("archive_credentials_unavailable");
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** The replica whose standby its node holds: it reads the primary's archive and writes its own. */
+export const STANDBY_ON_NODE =
+  "status IN('building','arming','synchronous','degraded','switching','fencing','promoting')";
 /**
  * A live node and a database of its region; a read-write credential also needs the node to serve
  * exactly this archive path, or to be the target of a move that restores onto exactly this path,
@@ -66,7 +69,9 @@ const stagedSql = `EXISTS(SELECT 1 FROM database_moves m WHERE m.database_id=d.i
     WHERE p.database_id=d.id AND p.node_id=n.id AND ((p.phase='restoring' AND p.target_archive_path=?)
       OR (p.phase='rolling_back' AND p.rollback_archive_path=?)))
     OR EXISTS(SELECT 1 FROM database_cold_storage cs WHERE cs.database_id=d.id AND cs.phase IN('restoring','activating')
-      AND cs.target_node_id=n.id AND cs.target_archive_path=?)`;
+      AND cs.target_node_id=n.id AND cs.target_archive_path=?)
+    OR EXISTS(SELECT 1 FROM database_replicas r WHERE r.database_id=d.id AND r.standby_node_id=n.id AND r.archive_path=?
+      AND r.${STANDBY_ON_NODE})`;
 // The source still appears on its node's desired page while verification holds it asleep.
 // Permit credential recovery after a restart until the durable retirement boundary, when the
 // source disappears from ordinary desired state and must never receive another write grant.
@@ -82,6 +87,7 @@ function guardBindings(scope: ArchiveCredentialScope, region: string) {
     scope.nodeId,
     region,
     scope.access,
+    scope.archivePath,
     scope.archivePath,
     scope.archivePath,
     scope.archivePath,
@@ -280,6 +286,7 @@ export async function deliverArchiveCredential(
       CASE WHEN n.lost_at IS NOT NULL OR EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id) THEN 1 ELSE 0 END lost,
       CASE WHEN EXISTS(SELECT 1 FROM database_moves m WHERE m.status='restoring' AND m.target_node_id=c.node_id AND m.source_archive_path=c.archive_path)
         OR EXISTS(SELECT 1 FROM database_replacements p WHERE p.node_id=c.node_id AND p.source_archive_path=c.archive_path AND p.phase IN('restoring','rolling_back'))
+        OR EXISTS(SELECT 1 FROM database_replicas r WHERE r.standby_node_id=c.node_id AND r.primary_archive_path=c.archive_path AND r.${STANDBY_ON_NODE})
         OR EXISTS(SELECT 1 FROM database_restores x JOIN databases t ON t.id=x.target_database_id JOIN operations o ON o.id=x.operation_id
           WHERE t.node_id=c.node_id AND x.source_archive_path=c.archive_path AND x.verified_at IS NULL AND o.status<>'failed') THEN 1 ELSE 0 END source_open,
       CASE WHEN EXISTS(SELECT 1 FROM database_moves m WHERE m.database_id=c.database_id AND m.status='restoring'
@@ -288,7 +295,9 @@ export async function deliverArchiveCredential(
           AND ((p.phase='restoring' AND p.target_archive_path=c.archive_path)
             OR (p.phase='rolling_back' AND p.rollback_archive_path=c.archive_path)))
         OR EXISTS(SELECT 1 FROM database_cold_storage cs WHERE cs.database_id=c.database_id AND cs.phase IN('restoring','activating')
-          AND cs.target_node_id=c.node_id AND cs.target_archive_path=c.archive_path) THEN 1 ELSE 0 END staged
+          AND cs.target_node_id=c.node_id AND cs.target_archive_path=c.archive_path)
+        OR EXISTS(SELECT 1 FROM database_replicas r WHERE r.database_id=c.database_id AND r.standby_node_id=c.node_id
+          AND r.archive_path=c.archive_path AND r.${STANDBY_ON_NODE}) THEN 1 ELSE 0 END staged
       FROM archive_credentials c JOIN nodes n ON n.id=c.node_id
       JOIN databases d ON d.id=c.database_id WHERE c.id=? AND c.node_id=?`,
   )

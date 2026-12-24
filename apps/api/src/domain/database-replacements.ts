@@ -367,9 +367,10 @@ async function highestStorage(db: D1Database, id: string, current: number) {
     .prepare(
       `SELECT MAX(g) highest FROM (
  SELECT storage_generation g FROM databases WHERE id=? UNION ALL SELECT target_storage_generation FROM database_moves WHERE database_id=?
- UNION ALL SELECT target_storage_generation FROM database_replacements WHERE database_id=? UNION ALL SELECT rollback_storage_generation FROM database_replacements WHERE database_id=?)`,
+ UNION ALL SELECT target_storage_generation FROM database_replacements WHERE database_id=? UNION ALL SELECT rollback_storage_generation FROM database_replacements WHERE database_id=?
+ UNION ALL SELECT storage_generation FROM database_replicas WHERE database_id=?)`,
     )
-    .bind(id, id, id, id)
+    .bind(id, id, id, id, id)
     .first<{ highest: number }>();
   return Math.max(current, row?.highest ?? 0);
 }

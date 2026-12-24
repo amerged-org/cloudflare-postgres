@@ -34,6 +34,7 @@ import {
   combineNativeGuard,
   extendedReleaseAssignmentGuard,
   managedExtensionsAssignmentGuard,
+  replicationAssignmentGuard,
 } from "./native-capabilities.ts";
 
 function canonical(value: unknown): string {
@@ -267,7 +268,10 @@ export async function assignFleetRegionRelease(
                 bindings: [regionId],
               },
         ),
-        managedExtensionsAssignmentGuard(c.env, regionId, input.release_id),
+        combineNativeGuard(
+          managedExtensionsAssignmentGuard(c.env, regionId, input.release_id),
+          replicationAssignmentGuard(c.env, regionId, input.release_id),
+        ),
       );
       if (
         !(await c.env.DB.prepare(`SELECT 1 WHERE ${native.sql}`)

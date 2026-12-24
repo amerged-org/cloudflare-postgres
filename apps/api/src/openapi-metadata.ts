@@ -318,6 +318,31 @@ export const routeMetadata: Readonly<Record<string, RouteMetadata>> = {
     "List the moves of a database",
     "admin_read",
   ),
+  "POST /v1/databases/{id}/replica": route(
+    "startDatabaseReplica",
+    "Start a standby of a database on another node of its region",
+    "admin",
+  ),
+  "GET /v1/databases/{id}/replica": route(
+    "getDatabaseReplica",
+    "Read the replica of a database",
+    "admin_read",
+  ),
+  "DELETE /v1/databases/{id}/replica": route(
+    "removeDatabaseReplica",
+    "Remove the replica of a database",
+    "admin",
+  ),
+  "POST /v1/databases/{id}/replica/switchover": route(
+    "switchDatabaseOver",
+    "Hand a database over to its standby",
+    "admin",
+  ),
+  "POST /v1/databases/{id}/replica/failover": route(
+    "failDatabaseOver",
+    "Fail a database over to its standby",
+    "admin",
+  ),
   "POST /v1/nodes/additions": route(
     "proposeNodeAddition",
     "Propose a provider node addition",

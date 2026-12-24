@@ -161,8 +161,9 @@ it(
       }),
     );
     // Raised from 850: the waves process the due archive (claim and check record, 7 statements) that main starved on a foreign bucket.
-    expect.soft(firstCount.count()).toBeLessThanOrEqual(860);
-    expect.soft(secondCount.count()).toBeLessThanOrEqual(860);
+    // One more for the replicas, of which there are none here.
+    expect.soft(firstCount.count()).toBeLessThanOrEqual(861);
+    expect.soft(secondCount.count()).toBeLessThanOrEqual(861);
     expect(first.usage.statements).toBeLessThanOrEqual(
       USAGE_CRON_STATEMENT_LIMIT,
     );

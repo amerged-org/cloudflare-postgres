@@ -1067,3 +1067,54 @@ it("skips archives that name another bucket, and sends one that throws to the ba
     checked: 0,
   });
 });
+
+it("applies the database's window to the archive its standby writes, and to nothing the standby is built from", async () => {
+  const a = await archive();
+  const operation = `op_${"s".repeat(20)}`,
+    row = await a.row(),
+    path = row.archive_path.replace(/\/g1-.*$/, `/g2-${operation}`),
+    prefix = `${path.replace(`s3://${env.ARCHIVE_BUCKET_NAME}/`, "")}/database/`;
+  const ids: string[] = [];
+  for (const days of [21, 11, 1]) {
+    const at = a.ago(days).toISOString(),
+      id = at.replace(/[-:]/g, "").slice(0, 15);
+    await put(
+      `${prefix}base/${id}/backup.info`,
+      `status=DONE\nbegin_time=${at}\nend_time=${at}\nbegin_wal=${wal(1)}\nend_wal=${wal(1)}\nxlog_segment_size=16777216\n`,
+    );
+    await put(`${prefix}base/${id}/data.tar.gz`);
+    await recordBackupDigest(env.ARCHIVE, env.DB, path, prefix, id, a.now);
+    ids.push(id);
+  }
+  await put(`${prefix}wals/${wal(1).slice(0, 16)}/${wal(1)}.gz`);
+  const old = await a.backup(21, 20, 1, 1);
+  await a.backup(11, 10, 1, 1);
+  await a.segments(1, 1);
+  const since = a.ago(30).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO database_replicas(operation,database_id,project_id,region_id,primary_node_id,primary_storage_generation,primary_archive_path,backup_id,standby_node_id,storage_generation,archive_path,status,epoch,status_since,created_at)
+    SELECT ?,id,project_id,region_id,node_id,storage_generation,archive_path,?,?,2,?,'building',1,?,? FROM databases WHERE id=?`,
+  )
+    .bind(operation, old, a.other, path, since, since, a.id)
+    .run();
+  expect(await enforceBackupRetention(env, a.now)).toMatchObject({
+    checked: 1,
+    backups: 1,
+    failed: 0,
+  });
+  expect(
+    bases((await list(prefix)).map((k) => k.slice(prefix.length))),
+  ).toEqual(ids.slice(1));
+  expect(bases(await a.names())).toContain(old);
+  // The standby is made: the primary's archive has its window again.
+  await env.DB.prepare(
+    "UPDATE database_replicas SET status='arming',epoch=2 WHERE operation=?",
+  )
+    .bind(operation)
+    .run();
+  expect(await enforceBackupRetention(env, a.now)).toMatchObject({
+    checked: 1,
+    backups: 1,
+  });
+  expect(bases(await a.names())).not.toContain(old);
+});

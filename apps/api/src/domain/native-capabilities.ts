@@ -178,6 +178,45 @@ export function coldStorageNativeGuard(
   );
 }
 
+/** Replication uses the same proof: a node that does not know it would refuse or drop its part. */
+function replicationCapabilities(
+  env: Pick<Env, "NATIVE_REPLICATION_RELEASE_IDS" | "DB">,
+): CapabilityEnv {
+  return {
+    DB: env.DB,
+    NATIVE_EXTENDED_RESOURCES_RELEASE_IDS: env.NATIVE_REPLICATION_RELEASE_IDS,
+  };
+}
+export function replicationNativeGuard(
+  env: Pick<Env, "NATIVE_REPLICATION_RELEASE_IDS" | "DB">,
+  scope: { nodeId: string },
+  now = Date.now(),
+  delivery = false,
+): NativeGuard {
+  return extendedNativeGuard(
+    replicationCapabilities(env),
+    scope,
+    true,
+    now,
+    delivery,
+  );
+}
+/** A region with a replica takes only releases that know one; the replicas are removed first. */
+export function replicationAssignmentGuard(
+  env: Pick<Env, "NATIVE_REPLICATION_RELEASE_IDS" | "DB">,
+  regionId: string,
+  releaseId: string,
+): NativeGuard {
+  if (
+    extendedNativeReleaseIds(replicationCapabilities(env)).includes(releaseId)
+  )
+    return unrestricted();
+  return {
+    sql: "NOT EXISTS(SELECT 1 FROM database_replicas WHERE region_id=? AND completed_at IS NULL)",
+    bindings: [regionId],
+  };
+}
+
 function managedCapabilities(env: ManagedExtensionsEnv): CapabilityEnv {
   return {
     DB: env.DB,
