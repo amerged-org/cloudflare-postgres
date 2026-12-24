@@ -8,6 +8,8 @@ import {
 } from "@pgcf/contracts";
 import {
   BACKUP_LIST_DEADLINE_MS,
+  BACKUP_LIST_PAGE_DEADLINE_MS,
+  BACKUP_LIST_PAGE_LIMIT,
   measureBackupUsage,
 } from "../../src/domain/backup-usage.ts";
 import { recordUsageSample } from "../../src/domain/usage.ts";
@@ -21,7 +23,7 @@ afterEach(async () => {
   await cleanupFixtures();
 });
 
-it("bounds the listing deadline and never consumes a late result after timeout", async () => {
+it("bounds one stalled page and never consumes a late result after timeout", async () => {
   const f = await setup(),
     empty = await env.ARCHIVE.list({ prefix: f.prefix });
   let started!: () => void, complete!: (listing: R2Objects) => void;
@@ -41,7 +43,7 @@ it("bounds the listing deadline and never consumes a late result after timeout",
   try {
     const measurement = measureBackupUsage(env, f.id);
     await entered;
-    await vi.advanceTimersByTimeAsync(BACKUP_LIST_DEADLINE_MS + 1);
+    await vi.advanceTimersByTimeAsync(BACKUP_LIST_PAGE_DEADLINE_MS + 1);
     const result = await measurement;
     expect(result.status).toBe("unavailable");
     expect(result.sample?.backup_bytes).toBeNull();
@@ -415,69 +417,102 @@ it("drops all accumulated bytes when a later page fails", async () => {
   expect(result.status).toBe("unavailable");
   expect(result.sample?.backup_bytes).toBeNull();
 });
-it("uses one total deadline for the walk and stops after a late later page", async () => {
-  const f = await pageFixture();
-  let enterFirst!: () => void, enterSecond!: () => void;
-  let finishFirst!: (value: R2Objects) => void,
-    finishSecond!: (value: R2Objects) => void;
-  const firstEntered = new Promise<void>((resolve) => {
-    enterFirst = resolve;
-  });
-  const secondEntered = new Promise<void>((resolve) => {
-    enterSecond = resolve;
-  });
-  const firstPending = new Promise<R2Objects>((resolve) => {
-    finishFirst = resolve;
-  });
-  const secondPending = new Promise<R2Objects>((resolve) => {
-    finishSecond = resolve;
-  });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const list = vi
+/** Lists `total` objects of 3 bytes in pages of `size`, each page answering after `delay` ms. */
+function mockPages(
+  f: Awaited<ReturnType<typeof pageFixture>>,
+  total: number,
+  size: number,
+  delay = 0,
+) {
+  return vi
     .spyOn(Object.getPrototypeOf(env.ARCHIVE), "list")
-    .mockImplementationOnce(() => {
-      enterFirst();
-      return firstPending;
-    })
-    .mockImplementationOnce(() => {
-      enterSecond();
-      return secondPending;
+    .mockImplementation(async (...args: unknown[]) => {
+      const from = Number((args[0] as R2ListOptions).cursor ?? 0),
+        to = Math.min(from + size, total);
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      return {
+        ...f.page,
+        objects: Array.from({ length: to - from }, (_, index) => ({
+          ...f.object,
+          key: `${f.prefix}wal/${from + index}`,
+        })),
+        truncated: to < total,
+        ...(to < total ? { cursor: String(to) } : {}),
+      };
     });
-  try {
-    const measurement = measureBackupUsage(env, f.id);
-    await firstEntered;
-    await vi.advanceTimersByTimeAsync(1500);
-    finishFirst({ ...f.page, truncated: true, cursor: "late-page" });
-    await Promise.race([
-      secondEntered,
-      measurement.then(() => {
-        throw new Error("walk completed before second page");
-      }),
-    ]);
-    await vi.advanceTimersByTimeAsync(BACKUP_LIST_DEADLINE_MS - 1500 + 1);
-    const result = await measurement;
-    expect(result.status).toBe("unavailable");
-    expect(result.sample?.backup_bytes).toBeNull();
-    finishSecond({
-      ...f.page,
-      objects: [],
-      truncated: true,
-      cursor: "never-requested",
-    });
-    await secondPending;
-    await Promise.resolve();
-    expect(list).toHaveBeenCalledTimes(2);
-    const stored = await env.DB.prepare(
-      "SELECT payload FROM usage_samples WHERE database_id=? AND source='backup'",
-    )
-      .bind(f.id)
-      .first<string>("payload");
-    expect(JSON.parse(stored!).backup_bytes).toBeNull();
-  } finally {
-    finishFirst(f.page);
-    finishSecond(f.page);
-    vi.useRealTimers();
+}
+async function storedBytes(id: string): Promise<unknown> {
+  const stored = await env.DB.prepare(
+    "SELECT payload FROM usage_samples WHERE database_id=? AND source='backup'",
+  )
+    .bind(id)
+    .first<string>("payload");
+  return JSON.parse(stored!).backup_bytes;
+}
+/** Runs a measurement whose pages take fake time, so the test does not wait for them. */
+async function measureInFakeTime(id: string) {
+  let done = false;
+  const measurement = measureBackupUsage(env, id).finally(() => {
+    done = true;
+  });
+  while (!done) {
+    await vi.advanceTimersByTimeAsync(100);
+    await new Promise((resolve) => setImmediate(resolve));
   }
+  return measurement;
+}
+it("measures an archive that R2 lists in short and slow pages", async () => {
+  // The live archive of 2026-12-24: 7,748 objects, 463 a page, more than two seconds in all.
+  const f = await pageFixture();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const list = mockPages(f, 7748, 463, 800);
+  const result = await measureInFakeTime(f.id);
+  expect(list).toHaveBeenCalledTimes(17);
+  expect(result.status).toBe("measured");
+  expect(result.objects).toBe(7748);
+  expect(result.sample?.backup_bytes).toBe(7748 * 3);
+  expect(await storedBytes(f.id)).toBe(7748 * 3);
+});
+it("measures the object ceiling in short pages and refuses one object more", async () => {
+  const f = await pageFixture();
+  mockPages(f, 16_000, 463);
+  const complete = await measureBackupUsage(env, f.id);
+  expect(complete.status).toBe("measured");
+  expect(complete.sample?.backup_bytes).toBe(48_000);
+  vi.restoreAllMocks();
+  mockPages(f, 16_001, 463);
+  const beyond = await measureBackupUsage(env, f.id);
+  expect(beyond.status).toBe("unavailable");
+  expect(beyond.sample?.backup_bytes).toBeNull();
+});
+it("uses one total deadline for the walk and requests no page after it", async () => {
+  const f = await pageFixture();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  // Every page answers within its own bound, but the walk as a whole does not end in time.
+  const delay = BACKUP_LIST_PAGE_DEADLINE_MS - 1000,
+    list = mockPages(f, 16_000, 100, delay);
+  const result = await measureInFakeTime(f.id);
+  expect(result.status).toBe("unavailable");
+  expect(result.sample?.backup_bytes).toBeNull();
+  const calls = Math.ceil(BACKUP_LIST_DEADLINE_MS / delay);
+  expect(list).toHaveBeenCalledTimes(calls);
+  await vi.advanceTimersByTimeAsync(BACKUP_LIST_DEADLINE_MS);
+  expect(list).toHaveBeenCalledTimes(calls);
+  expect(await storedBytes(f.id)).toBeNull();
+});
+it("drops the pages already read when a later page stalls", async () => {
+  const f = await pageFixture();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const list = mockPages(f, 2000, 463).mockImplementationOnce(async () => ({
+    ...f.page,
+    truncated: true,
+    cursor: "463",
+  }));
+  list.mockImplementationOnce(() => new Promise<never>(() => {}));
+  const result = await measureInFakeTime(f.id);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(result.status).toBe("unavailable");
+  expect(await storedBytes(f.id)).toBeNull();
 });
 it("bounds page count even when every page supplies a fresh cursor", async () => {
   const f = await pageFixture();
@@ -491,7 +526,7 @@ it("bounds page count even when every page supplies a fresh cursor", async () =>
     }),
   );
   const result = await measureBackupUsage(env, f.id);
-  expect(calls).toBe(16);
+  expect(calls).toBe(BACKUP_LIST_PAGE_LIMIT);
   expect(result.status).toBe("unavailable");
   expect(result.sample?.backup_bytes).toBeNull();
 });

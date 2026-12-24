@@ -643,11 +643,14 @@ keeps `--no-download` enabled for installation.
    lock and reboots if the kernel or core libraries changed (the release's host files are not
    part of the cycle: they are written when the release is assigned, users and directories
    included, [changing a unit without a new image](operator-installation.md#changing-a-unit-or-a-configuration-file-no-new-image)).
+   Without a reboot it restarts cloudflared if that package changed.
    It purges the installed packages the
    lock no longer names (never a kernel image, an essential or protected package) when nothing
    needs a reboot, or, after a reboot, in the cycle it runs for the open order once it is up; then
-   it runs its check and reports. Repeating the request while the cycle is open returns the same
-   operation. Until the cycle ends the capacity cron buys no node in the region at all, whatever
+   it makes sure that the Tunnel is up, runs its check and reports. Repeating the request while the
+   cycle is open returns the same operation. Assign no other release and do not restart the node
+   from the provider's panel meanwhile: the agent restarts for a new release, which ends an apt that
+   is running. Until the cycle ends the capacity cron buys no node in the region at all, whatever
    the shortage: `GET /v1/regions/{id}/capacity-decision` says `maintenance`. A `failed` cycle
    leaves placement closed and the cron buys again, as it does for any closed node.
 3. Poll `GET /v1/nodes/{id}/maintenance/{operation}`. `open` becomes `done` or `failed`; a
@@ -657,8 +660,9 @@ keeps `--no-download` enabled for installation.
    `release_signature_missing` or `release_signature_invalid` for a release the node does not trust
    (its agent checks the release key's signature before it reads the lock and reports the event
    `release_refused`; [release-signing.md](release-signing.md)), `signature_not_read`,
-   `lock_not_read`, `packages_not_read`, `packages_not_installed`, `reboot_failed` or
-   `check_failed`; `packages_not_installed` also names a purge that dpkg refused).
+   `lock_not_read`, `package_not_read`, `packages_not_read`, `packages_not_installed`,
+   `reboot_failed` or `check_failed`; `packages_not_installed` also names a purge that dpkg
+   refused, `check_failed` also a Tunnel that is not up).
 4. `done` reopens placement, if this cycle closed it (`placement_closed_at` is not null). A
    placement that an operator closed before or during the cycle stays closed: open it with
    `PUT /v1/nodes/{id}/database-placement`. Either way the API hints the node when it records
@@ -667,7 +671,12 @@ keeps `--no-download` enabled for installation.
 5. After `failed`, placement stays closed and the node serves wakes again; its databases are
    asleep. Read the node's events and logs, fix the cause, and submit the request again with a
    new key: the new cycle takes over the closure the failed one left, so that its `done`
-   reopens placement.
+   reopens placement. `signature_not_read`, `lock_not_read` and `package_not_read` are a failed
+   download: submit again. After `packages_not_installed` look at `dpkg --audit` and
+   `/var/log/dpkg.log` in the operator shell and finish with `dpkg --configure -a` first.
+6. Once apt has installed a kernel, only go forward. A cycle to the previous release finds the
+   previous kernel image still installed and does not install it again, so the node keeps booting the
+   newer kernel and never says `os_converged`.
 
 A lost or fenced node is refused with 409. A node that loses its link in the middle of the cycle
 keeps the order open until its agent answers after the reboot; staleness alone never declares it
