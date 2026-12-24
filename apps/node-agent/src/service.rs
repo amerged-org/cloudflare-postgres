@@ -51,6 +51,9 @@ const CREDENTIALS_AT_ONCE: usize = 32;
 /// How many data event batches the node posts at once, over all its databases' drains.
 const DATA_EVENT_POSTS_AT_ONCE: usize = 8;
 
+/// The node's Tunnel, the only way in for clients and the operator shell.
+const TUNNEL_UNIT: &str = "pgcf-cloudflared.service";
+
 /// How often each loop runs. The defaults are the plan's (4.3, 4.9); tests shorten them.
 #[derive(Clone, Debug)]
 pub struct Intervals {
@@ -1491,10 +1494,14 @@ impl<M: Machine> Service<M> {
                     // agent that starts after the boot finds the packages in place, purges what
                     // the lock dropped, checks the node and answers.
                     Ok(true) => {}
-                    Ok(false) => match self.machine.health_check().await {
-                        Ok(()) => self.core.report_order(&operation, Ok(())),
-                        Err(_) => self.core.report_order(&operation, Err("check_failed")),
-                    },
+                    // The check asks PostgreSQL alone, and the Tunnel is the only way in: placement
+                    // opens again on a node that both answer on.
+                    Ok(false) => {
+                        let checked = self.machine.start_service(TUNNEL_UNIT).await.is_ok()
+                            && self.machine.health_check().await.is_ok();
+                        let result = if checked { Ok(()) } else { Err("check_failed") };
+                        self.core.report_order(&operation, result);
+                    }
                     Err(reason) => self.core.report_order(&operation, Err(reason)),
                 }
             }
@@ -1612,14 +1619,14 @@ impl<M: Machine> Service<M> {
                 return Ok(true);
             }
             // A process keeps the binary it started with: without a boot the Tunnel takes its new
-            // one here, while the databases sleep. A Tunnel that does not come up leaves no way in.
+            // one here, while the databases sleep.
             if plan
                 .files
                 .iter()
                 .any(|package| package.name == "cloudflared")
             {
                 self.machine
-                    .restart_service("pgcf-cloudflared.service")
+                    .restart_service(TUNNEL_UNIT)
                     .await
                     .map_err(|_| "check_failed")?;
             }
@@ -5118,6 +5125,57 @@ mod tests {
                 .all(|hello| hello["os"]["boot_id"] == hellos[0]["os"]["boot_id"]),
             "{hellos:?}"
         );
+        service.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tunnel_that_is_not_up_fails_the_order_and_the_one_submitted_again() {
+        let Some((machine, _fixture, _root)) = site("maintenance-tunnel", &|root| {
+            root.join("r/agent/archive.sock")
+        }) else {
+            return;
+        };
+        runs(&machine, "r1", &same(b"bin"));
+        machine.set_packages(&[("cloudflared", "2026.10.0")]);
+        machine.fail_restarts_of("pgcf-cloudflared.service");
+        let cloud = Cloud::start().await;
+        let lock = json!({
+            "packages": [served(&cloud, "cloudflared", "2026.10.1")],
+            "extra": [],
+        })
+        .to_string();
+        let release = release_of(&cloud, "r1", &same(b"bin"), lock.as_bytes());
+        cloud.with(|inner| inner.release = Some(release));
+        let base = tempdir();
+        let service = serve(&machine, &cloud, &base).await;
+        // The second order finds nothing left to install, and the Tunnel is still down: placement
+        // must not open on a node that nothing reaches.
+        for (operation, status) in [
+            ("op_aaaaaaaaaaaaaaaaaaaa", "failed"),
+            ("op_bbbbbbbbbbbbbbbbbbbb", "failed"),
+            ("op_cccccccccccccccccccc", "done"),
+        ] {
+            if status == "done" {
+                machine.mend_restarts_of("pgcf-cloudflared.service");
+            }
+            cloud.with(|inner| {
+                inner.orders = vec![json!({"type": "maintenance", "operation": operation})]
+            });
+            cloud.push(json!({"type": "desired"}));
+            let answer = || {
+                cloud
+                    .acknowledged("/node/v1/observations")
+                    .iter()
+                    .flat_map(|report| report["orders"].as_array().cloned().unwrap_or_default())
+                    .find(|order| order["operation"] == operation)
+            };
+            eventually(60, "the order to be answered", || answer().is_some()).await;
+            let answer = answer().unwrap();
+            assert_eq!(answer["status"], status, "{answer}");
+            if status == "failed" {
+                assert_eq!(answer["reason"], "check_failed", "{answer}");
+            }
+        }
         service.stop();
     }
 

@@ -811,7 +811,8 @@ A change of that variable reaches a running node as a new credentials revision, 
 its credentials again within one pull and cloudflared keeps running: the Tunnel's ingress is
 remote configuration, and the agent restarts the gateway and cloudflared only when the Tunnel
 token or the route keyring changed. A maintenance cycle that installs another version of cloudflared
-and does not reboot restarts it too, since a running process keeps the binary it started with.
+and does not reboot restarts it too, since a running process keeps the binary it started with, and
+no cycle is `done` while the unit is not up.
 
 From 2026.12.2 on, `--post-quantum` makes cloudflared read its edge names and root certificates from
 `https://api.cftunnel.com` at every start, and it does not connect until that answers. Before a
