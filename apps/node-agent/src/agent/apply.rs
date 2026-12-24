@@ -1199,13 +1199,23 @@ impl<M: Machine> Core<M> {
             self.report_order(operation, Err("desired_stale"));
             return;
         }
-        self.set(&db, |view| view.moving = Some(operation.to_string()));
         // The process before this one gave the proof, and D1 may have acted on it: whatever the
         // node finds now takes nothing back.
         if db.view().proven_for().is_some_and(|held| held == operation) {
+            self.set(&db, |view| view.moving = Some(operation.to_string()));
             self.report_order(operation, Ok(()));
             return;
         }
+        let Some(turn) = db.view().turn_of(operation) else {
+            // The order of a turn that is over, or one the node has no page of yet. Nothing is
+            // stopped, held or answered for it, and a later page may bring it again.
+            self.taken
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(operation);
+            return;
+        };
+        self.set(&db, |view| view.moving = Some(operation.to_string()));
         let ended = if db.phase() == Phase::Ready {
             match self.sleep_locked(&db, Why::Order).await {
                 Slept::Proven => Ok(()),
@@ -1221,7 +1231,7 @@ impl<M: Machine> Core<M> {
             Err("unproven")
         };
         let ended = match ended {
-            Ok(()) if !self.hold_primary(&db, operation) => Err("record_unwritable"),
+            Ok(()) => self.hold_primary(&db, operation, turn.as_ref()),
             ended => ended,
         };
         if ended.is_err() {

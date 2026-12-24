@@ -177,18 +177,34 @@ impl<M: Machine> Core<M> {
 
     // ---- the primary
 
-    /// Writes that the primary proved its sleep for `order`, before anybody is told. `false` when
-    /// it is not on disk: the proof is then not reported. A database without a replica has none.
-    pub(crate) fn hold_primary(&self, db: &Db, order: &str) -> bool {
-        let leads = db.view().leads();
-        !leads
-            || self
-                .save_state(db, |state| {
-                    if let Some(held) = &mut state.replication {
-                        held.held_by = Some(order.to_string());
-                    }
-                })
-                .is_ok()
+    /// Writes that the primary proved its sleep for `order`, before anybody is told. The proof is
+    /// reported only when that is on disk, and only for the `turn` the sleep began for: a page that
+    /// came meanwhile may have ended it. A database without a replica (`None`) is held by no record.
+    pub(crate) fn hold_primary(
+        &self,
+        db: &Db,
+        order: &str,
+        turn: Option<&(String, u64)>,
+    ) -> Result<(), &'static str> {
+        let Some((operation, epoch)) = turn else {
+            return Ok(());
+        };
+        if db.view().turn_of(order).as_ref().map(Option::as_ref) != Some(turn) {
+            return Err("desired_stale");
+        }
+        let mut ours = false;
+        self.save_state(db, |state| {
+            if let Some(held) = &mut state.replication
+                && held.held_by.is_none()
+                && held.operation == *operation
+                && held.epoch == *epoch
+            {
+                held.held_by = Some(order.to_string());
+                ours = true;
+            }
+        })
+        .map_err(|_| "record_unwritable")?;
+        if ours { Ok(()) } else { Err("desired_stale") }
     }
 
     /// Frees a primary that was held for a switchover, once the page shows that D1 has decided
@@ -210,7 +226,7 @@ impl<M: Machine> Core<M> {
                 if held.held_by.as_deref().is_some_and(|order| !ordered(order))
                     && part.operation == held.operation
                     && part.epoch > held.epoch
-                    && matches!(part.role, Role::Primary { turn: false, .. }))
+                    && matches!(part.role, Role::Primary { turn: None, .. }))
         };
         if free {
             let _ = self.save_state(db, |state| {
@@ -219,6 +235,23 @@ impl<M: Machine> Core<M> {
                 }
             });
         }
+    }
+
+    /// Writes the primary's part, or that it has none any more. Never over a hold, which a move
+    /// order may have written since the caller looked.
+    fn take_part(&self, db: &Db, part: Option<&state::Replication>) -> bool {
+        let mut taken = false;
+        self.save_state(db, |state| {
+            taken = !state
+                .replication
+                .as_ref()
+                .is_some_and(|held| held.held_by.is_some());
+            if taken {
+                state.replication = part.cloned();
+            }
+        })
+        .is_ok()
+            && taken
     }
 
     async fn lead(
@@ -236,14 +269,16 @@ impl<M: Machine> Core<M> {
         // asynchronous: a page of an API that does not know the replica says nothing of it.
         let held = match (part, held) {
             (None, None) => return,
-            (None, Some(held)) if !held.synchronous => {
-                let _ = self.save_state(db, |state| state.replication = None);
-                self.set(db, |view| view.replica = Replica::default());
+            (None, Some(held)) if !held.synchronous && held.held_by.is_none() => {
+                if self.take_part(db, None) {
+                    self.set(db, |view| view.replica = Replica::default());
+                }
                 return;
             }
             (None, Some(held)) => held,
             (Some((operation, epoch, synchronous)), held) => match held {
-                Some(held) if held.epoch >= epoch => held,
+                // A held primary keeps the epoch of its proof until it is freed (`free_held`).
+                Some(held) if held.epoch >= epoch || held.held_by.is_some() => held,
                 held => {
                     let next = state::Replication {
                         standby: false,
@@ -270,10 +305,7 @@ impl<M: Machine> Core<M> {
                         );
                     }
                     // On disk before PostgreSQL has it, so that a restart in between starts with it.
-                    if self
-                        .save_state(db, |state| state.replication = Some(next.clone()))
-                        .is_err()
-                    {
+                    if !self.take_part(db, Some(&next)) {
                         return;
                     }
                     // What was flushed for an earlier epoch says nothing of the commits that
