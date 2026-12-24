@@ -921,7 +921,7 @@ impl<M: Machine> Core<M> {
             scalar(&session, "SELECT pg_catalog.pg_is_in_recovery()::text")
                 .await
                 .map(|recovering| recovering == "true")
-                .ok_or_else(|| failed!())
+                .ok_or(failed!())
         };
         if db
             .view()
@@ -933,13 +933,13 @@ impl<M: Machine> Core<M> {
         }
         if recovering().await? {
             if let Some(end) = end {
-                let identity = sleep::system(&session).await.ok_or_else(|| failed!())?;
+                let identity = sleep::system(&session).await.ok_or(failed!())?;
                 if identity.identifier != end.system_identifier
                     || u32::try_from(identity.timeline).ok() != Some(end.timeline)
                 {
                     return Err(Unpromoted::Refused("identity_mismatch"));
                 }
-                let checkpoint = Lsn::parse(&end.checkpoint_lsn).ok_or_else(|| failed!())?;
+                let checkpoint = Lsn::parse(&end.checkpoint_lsn).ok_or(failed!())?;
                 // The stream may have ended before the last record: the archive holds it.
                 if let Some(bytes) = self.segment_bytes(&db.id) {
                     let _ = self.register_standby(db, entry, source, bytes, Some(end));
@@ -974,15 +974,15 @@ impl<M: Machine> Core<M> {
         }
         // It writes from here on, for nobody yet: its own archive only, the page's roles only, and
         // none of the recovery's settings.
-        let account = self.machine.account(&db.id).ok_or_else(|| failed!())?;
-        let volume = Self::volume_id(entry).ok_or_else(|| failed!())?;
+        let account = self.machine.account(&db.id).ok_or(failed!())?;
+        let volume = Self::volume_id(entry).ok_or(failed!())?;
         let database = self.job_database(&volume, &account.name);
         let spool = recovery::spool_directory(&database.volume, &entry.operation);
         recovery::finish(&database.data_directory(), &spool).map_err(|_| failed!())?;
         self.table.set(Registration {
             store: self
                 .store(&entry.archive_path, Access::ReadWrite)
-                .ok_or_else(|| failed!())?,
+                .ok_or(failed!())?,
             recovery: None,
             upload_log: self.files(&db.id).upload_log(entry.storage_generation),
             database,
@@ -1011,7 +1011,7 @@ impl<M: Machine> Core<M> {
             .wait_started(&db.id)
             .await
             .map_err(|_| failed!())?;
-        let writer = writer_of(&started).ok_or_else(|| failed!())?;
+        let writer = writer_of(&started).ok_or(failed!())?;
         self.save_state(db, |state| {
             state.replication = None;
             state.roles = applied.revisions;
