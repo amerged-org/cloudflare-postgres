@@ -6,8 +6,9 @@
 //
 // `sign-commit` signs every release of a commit: `--locks` is the workflow's list of package locks
 // (infra/node-image/retained-locks.ts), `--artifacts` holds one directory for each artifact of the
-// job `node-image`, and a lock without a build, a build of another lock or name, or builds whose
-// software differs fail before anything is signed. The signatures go to DIR/release.sig and, for a
+// job `node-image`. A list that is not the checkout's, a lock without a build, a build whose lock is
+// not byte for byte the checkout's or that bears another name, or builds whose software differs fail
+// before anything is signed. The signatures go to DIR/release.sig and, for a
 // retained lock, DIR/os-<lock>/release.sig.
 //
 // `sign` takes the release's manifest (the digests the registration states, `ReleaseManifestFields`:
@@ -22,9 +23,15 @@
 // that name, an origin). The step fails, and writes nothing, while the committed public key is
 // still the placeholder, while the signer cannot be reached, and when it answers with anything
 // but a signature. Neither token is ever printed.
-import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  MAIN_LOCK,
+  lockFile,
+  retainedLocks,
+} from "../../infra/node-image/retained-locks.ts";
 import {
   RELEASE_SIGNATURE_FILE,
   RELEASE_SIGN_PATH,
@@ -42,6 +49,8 @@ import {
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 type Environment = Record<string, string | undefined>;
+/** The image definition of this checkout. */
+const IMAGE_DEFINITION = resolve(import.meta.dirname, "../../infra/node-image");
 
 /** The signer's origin, which is also the audience of the identity token: https, or http on this machine. */
 function signerOrigin(environment: Environment): string {
@@ -215,10 +224,17 @@ export async function signCommit(
     locks: readonly string[];
     artifacts: string;
     out: string;
-    tree?: string;
+    /** The commit's image definition, which the locks are read from. */
+    definition: string;
   },
   signing: Parameters<typeof signBuild>[2],
 ): Promise<string[]> {
+  // What is signed is what the commit says, not what a build says of itself.
+  const committed = [MAIN_LOCK, ...(await retainedLocks(options.definition))];
+  if ([...options.locks].sort().join(" ") !== [...committed].sort().join(" "))
+    throw new Error(
+      `the commit has the locks ${committed.join(", ")}, not ${options.locks.join(", ")}`,
+    );
   const names = await readdir(options.artifacts);
   // actions/download-artifact puts the files of a pattern's only match into the directory itself.
   const directories = names.includes("pgcf-node.json")
@@ -236,11 +252,13 @@ export async function signCommit(
       imageDir: directory,
       binariesDir: directory,
       lockPath: join(directory, "packages.lock.json"),
-      ...(options.tree ? { tree: options.tree } : {}),
     });
+    const expected = createHash("sha256")
+      .update(await readFile(lockFile(options.definition, lock)))
+      .digest("hex");
     const lockSha256 = manifest.registration.os.package_lock.sha256;
     if (
-      (lock !== "main" && lockSha256.slice(0, 12) !== lock) ||
+      lockSha256 !== expected ||
       manifest.version !==
         commitReleaseId(
           options.commit,
@@ -248,7 +266,7 @@ export async function signCommit(
         )
     )
       throw new Error(
-        `the build with the lock ${lock} is ${manifest.version} with the lock ${lockSha256.slice(0, 12)}`,
+        `the build with the lock ${lock} is ${manifest.version} with the lock ${lockSha256}, and the commit's is ${expected}`,
       );
     builds.push({ lock, directory, manifest });
   }
@@ -308,6 +326,7 @@ async function main(argv: string[], environment: Environment) {
         locks,
         artifacts: resolve(values.artifacts),
         out: resolve(values.out),
+        definition: IMAGE_DEFINITION,
       },
       { environment, committedKey: await readReleaseKey(RELEASE_KEY_FILE) },
     );

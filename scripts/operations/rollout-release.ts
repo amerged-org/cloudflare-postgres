@@ -11,21 +11,28 @@
 //           packages are the ones the node runs, and what the change does on it.
 //   apply   gives each node that release, in the order given, and waits until it runs it, has its
 //           host files, and has done so for the hold time on the boot, the kernel and the packages
-//           it had. A node that does not is given its former release again, and no other node is
-//           touched. The default times are 600 s to converge and 60 s to hold.
+//           it had. A node that does not is given exactly the release it ran before, as a release
+//           of its own, and no other node is touched. What the first check of all nodes found is
+//           checked again right before each write; whatever differs ends the rollout. The default
+//           times are 600 s to converge and 60 s to hold.
 //   follow  makes the commit's release of the next image the region's own, once every node of the
 //           region runs the commit's software: what a node that is installed from now on runs. The
 //           nodes that were given that same release follow the region again; a node on another
 //           package lock keeps its own release until its maintenance cycle.
 //
-// A release with another gateway needs --allow-gateway-change. An agent from this change on lets
-// the gateway serve its sessions and restarts it when there are none; the one before it restarted
-// the gateway at once, which ends every session. A release with a changed host file that restarts
-// a unit needs --allow-unit-restarts: the unit restarts at once.
+// A release with another gateway needs --allow-gateway-change. The agent of a release that has this
+// tool leaves the running gateway alone until the next maintenance cycle; the agents before it
+// restarted the gateway at once, which ends every session, so the flag is for a node whose running
+// agent is known to be a newer one. A release with a changed host file that restarts a unit needs
+// --allow-unit-restarts: the unit restarts at once.
+//
+// A write whose answer is lost is sent again under the same idempotency key, and then settled by
+// reading the revision and the release it was for. When that does not say either, the tool stops and
+// says what to read: it never starts another write in place of one that may still arrive.
 //
 // Credentials come from PGCF_API_URL and PGCF_API_KEY (an administrator key), in memory only.
 import { randomUUID } from "node:crypto";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { NodeInventory } from "../../packages/contracts/src/node-inventory.ts";
 import {
   FleetNodeReleaseAssignment,
@@ -41,43 +48,109 @@ type Fetch = (url: URL, init: RequestInit) => Promise<Response>;
 interface Schema<T> {
   parse(value: unknown): T;
 }
-export interface Client {
-  call<T>(schema: Schema<T>, path: string, put?: object): Promise<T>;
+/** A write of an assignment, and how to tell from the resource whether it is the one that is there. */
+interface Write<T> {
+  body: { expected_revision: number };
+  /** The present assignment is what this write makes of the expected one. */
+  done(current: T): boolean;
 }
+export interface Client {
+  read<T>(schema: Schema<T>, path: string): Promise<T>;
+  write<T extends { revision: number }>(
+    schema: Schema<T>,
+    path: string,
+    write: Write<T>,
+  ): Promise<T>;
+}
+/** The API's own answer that a request was refused: it changed nothing and will not. */
+class Refused extends Error {}
+/** The outcome of a write that cannot be told. */
+export class OutcomeUnknown extends Error {}
+/** How often a request whose answer was lost is sent. */
+const ATTEMPTS = 4;
 /** The management API with an administrator key, which no error names. */
 export function client(
   api: { apiUrl: string; apiKey: string },
   fetchImpl: Fetch = fetch,
+  pauseMs = 3000,
 ): Client {
   const origin = new URL(api.apiUrl);
   if (origin.protocol !== "https:")
     throw new Error("PGCF_API_URL must be an https URL");
+  const pause = () => new Promise((resolve) => setTimeout(resolve, pauseMs));
+  async function send<T>(
+    schema: Schema<T>,
+    path: string,
+    put?: { key: string; body: string },
+  ): Promise<T> {
+    const response = await fetchImpl(new URL(path, origin), {
+      method: put ? "PUT" : "GET",
+      headers: {
+        authorization: `Bearer ${api.apiKey}`,
+        ...(put
+          ? { "content-type": "application/json", "idempotency-key": put.key }
+          : {}),
+      },
+      ...(put ? { body: put.body } : {}),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const body: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = (
+        body as { error?: { code?: string; message?: string } } | null
+      )?.error;
+      const message = `${put ? "PUT" : "GET"} ${path}: ${response.status} ${error?.code ?? "error"}: ${error?.message ?? "no message"}`;
+      // A request that is still being worked on, or one a proxy or a failure cut off, may be done.
+      throw response.status < 500 &&
+        response.status !== 408 &&
+        error?.code !== undefined &&
+        error.code !== "idempotency_in_progress"
+        ? new Refused(message)
+        : new Error(message);
+    }
+    return schema.parse(body);
+  }
   return {
-    async call(schema, path, put) {
-      const response = await fetchImpl(new URL(path, origin), {
-        method: put ? "PUT" : "GET",
-        headers: {
-          authorization: `Bearer ${api.apiKey}`,
-          ...(put
-            ? {
-                "content-type": "application/json",
-                "idempotency-key": randomUUID(),
-              }
-            : {}),
-        },
-        ...(put ? { body: JSON.stringify(put) } : {}),
-        signal: AbortSignal.timeout(30_000),
-      });
-      const body: unknown = await response.json().catch(() => null);
-      if (!response.ok) {
-        const error = (
-          body as { error?: { code?: string; message?: string } } | null
-        )?.error;
-        throw new Error(
-          `${put ? "PUT" : "GET"} ${path}: ${response.status} ${error?.code ?? "error"}: ${error?.message ?? "no message"}`,
+    read: (schema, path) => send(schema, path),
+    async write(schema, path, { body, done }) {
+      const put = { key: randomUUID(), body: JSON.stringify(body) };
+      const expected = body.expected_revision;
+      let lost: unknown;
+      for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        try {
+          const answer = await send(schema, path, put);
+          if (answer.revision === expected + 1 && done(answer)) return answer;
+          lost = new Error(`PUT ${path}: answered with another assignment`);
+          break;
+        } catch (error) {
+          // The first answer is a refusal: nothing was written. After a lost answer a refusal can
+          // also mean that the write was done and something changed it since.
+          if (error instanceof Refused) {
+            if (lost === undefined) throw error;
+            lost = error;
+            break;
+          }
+          lost = error;
+        }
+        await pause();
+      }
+      const reason = lost instanceof Error ? lost.message : "no answer";
+      let current;
+      try {
+        current = await send(schema, path);
+      } catch {
+        throw new OutcomeUnknown(
+          `PUT ${path} at revision ${expected} has no known outcome (${reason}), and the assignment cannot be read. Read it before anything else is assigned: revision ${expected + 1} means that the write was done`,
+          { cause: lost },
         );
       }
-      return schema.parse(body);
+      if (current.revision === expected + 1 && done(current)) return current;
+      throw new OutcomeUnknown(
+        current.revision === expected
+          ? `PUT ${path} has no known outcome (${reason}): the assignment is still at revision ${expected}, and the request may yet arrive. Read it again before anything else is assigned`
+          : `PUT ${path} at revision ${expected} has no known outcome (${reason}): the assignment is at revision ${current.revision} and is not what was asked for, so somebody else changed it`,
+        { cause: lost },
+      );
     },
   };
 }
@@ -103,7 +176,7 @@ async function all<T>(
     const query: string = cursor
       ? `?limit=100&cursor=${encodeURIComponent(cursor)}`
       : "?limit=100";
-    const page = await api.call(Page, `${path}${query}`);
+    const page = await api.read(Page, `${path}${query}`);
     items.push(...page.data.map((value) => item.parse(value)));
     cursor = page.next_cursor;
   } while (cursor !== null);
@@ -116,9 +189,9 @@ const releasesOf = async (api: Client, commit: string) => {
   );
 };
 const readNode = (api: Client, id: string) =>
-  api.call(NodeInventory, `/v1/nodes/${encodeURIComponent(id)}`);
+  api.read(NodeInventory, `/v1/nodes/${encodeURIComponent(id)}`);
 const readAssignment = (api: Client, id: string) =>
-  api.call(
+  api.read(
     FleetNodeReleaseAssignment,
     `/v1/nodes/${encodeURIComponent(id)}/release-assignment`,
   );
@@ -190,23 +263,58 @@ export function change(
     removed: [...held.keys()].filter((path) => !next.has(path)).sort(),
   };
 }
-async function changeOf(api: Client, commit: string, id: string) {
+/** What a rollout decides on: a write follows only while all of it is as it was checked. */
+interface Plan {
+  change: Change;
+  node: NodeInventory;
+  /** What was assigned, to the node or its region, when it was read. */
+  former: FleetNodeReleaseAssignment;
+}
+async function planOf(api: Client, commit: string, id: string): Promise<Plan> {
+  const former = await readAssignment(api, id);
   const node = await readNode(api, id);
   const observed = node.release.observed_release_id;
   if (!observed) throw new Error(`${id} has never reported a release`);
-  const present = await api.call(
+  const present = await api.read(
     FleetRelease,
     `/v1/fleet/releases/${encodeURIComponent(observed)}`,
   );
-  return { node, change: change(node, await releasesOf(api, commit), present) };
+  const planned = change(node, await releasesOf(api, commit), present);
+  // The node runs what it was given, so its former release has one name, whoever assigned it.
+  if ((former.release_id ?? former.region_release_id) !== planned.from)
+    throw new Error(`${id} was given another release while it was read`);
+  return { node, former, change: planned };
 }
+/** Refuses what the operator did not allow. */
+function permit({ node, gateway, units }: Change, options: RolloutOptions) {
+  if (gateway && !options.allowGatewayChange)
+    throw new Error(
+      `${node} would get another gateway: state --allow-gateway-change once the agent it runs leaves a running gateway to the maintenance cycle`,
+    );
+  if (units.length > 0 && !options.allowUnitRestarts)
+    throw new Error(
+      `${node} would restart ${units.join(", ")}: state --allow-unit-restarts, or leave it to a maintenance cycle`,
+    );
+}
+/** The parts of a plan that have to be the same when it is carried out. */
+const facts = ({ change, node, former }: Plan) => ({
+  change,
+  node_uid: node.node_uid,
+  os: node.os,
+  assignment: [
+    former.revision,
+    former.release_id,
+    former.region_release_id,
+    former.region_id,
+  ],
+});
 const describe = (c: Change) =>
   `${c.node}: ${c.from} -> ${c.to}${
     c.none
       ? ", which it runs"
       : `; kernel and packages stay; the agent restarts; ${
           c.gateway
-            ? "ANOTHER GATEWAY, which takes over when no session is open"
+            ? "ANOTHER GATEWAY, which takes over in the maintenance cycle when the node's agent defers it"
             : "the gateway stays"
         }; ${c.units.length > 0 ? `RESTARTS ${c.units.join(", ")}` : "no unit restarts"}${
           c.removed.length > 0 ? `; removes ${c.removed.join(", ")}` : ""
@@ -279,10 +387,13 @@ async function settled(
   }
 }
 const assign = (api: Client, id: string, update: FleetNodeReleaseUpdate) =>
-  api.call(
+  api.write(
     FleetNodeReleaseAssignment,
     `/v1/nodes/${encodeURIComponent(id)}/release-assignment`,
-    update,
+    {
+      body: update,
+      done: (current) => current.release_id === update.release_id,
+    },
   );
 
 /** Rolls the commit out to the nodes, one after the other; the first that fails ends it. */
@@ -293,25 +404,26 @@ export async function rollOut(
   options: RolloutOptions,
 ): Promise<void> {
   // Every node is checked before the first one changes.
+  const plans = new Map<string, Plan>();
   for (const id of nodes) {
-    const { change } = await changeOf(api, commit, id);
-    options.log(describe(change));
-    if (change.gateway && !options.allowGatewayChange)
-      throw new Error(
-        `${id} would get another gateway: state --allow-gateway-change once its agent defers the switch to a moment without sessions`,
-      );
-    if (change.units.length > 0 && !options.allowUnitRestarts)
-      throw new Error(
-        `${id} would restart ${change.units.join(", ")}: state --allow-unit-restarts, or leave it to a maintenance cycle`,
-      );
+    const plan = await planOf(api, commit, id);
+    options.log(describe(plan.change));
+    if (!plan.change.none) permit(plan.change, options);
+    plans.set(id, plan);
   }
-  for (const id of nodes) {
-    const { node, change } = await changeOf(api, commit, id);
+  for (const [id, checked] of plans) {
+    // What is written is what is there now, and only if that is what was checked.
+    const plan = await planOf(api, commit, id);
+    const { node, change, former } = plan;
+    if (!isDeepStrictEqual(facts(plan), facts(checked)))
+      throw new Error(
+        `${id} is not as it was checked: its assignment, release, boot, kernel or packages changed. Nothing was assigned to it; run the plan again`,
+      );
     if (change.none) {
       options.log(`${id} runs ${change.to} already`);
       continue;
     }
-    const former = await readAssignment(api, id);
+    permit(change, options);
     const assigned = await assign(api, id, {
       expected_node_uid: node.node_uid!,
       expected_revision: former.revision,
@@ -322,12 +434,13 @@ export async function rollOut(
       await settled(api, node, change.to, options);
     } catch (error) {
       const failure = error instanceof Error ? error.message : "failed";
-      options.log(`${failure}: ${id} is given its former release again`);
+      options.log(`${failure}: ${id} is given ${change.from} again`);
       try {
         await assign(api, id, {
           expected_node_uid: node.node_uid!,
           expected_revision: assigned.revision,
-          release_id: former.release_id,
+          // By its name also when the node followed its region, which may have moved on since.
+          release_id: change.from,
         });
         // The way back is told from what the node is now: it may have failed by a reboot.
         const now = await readNode(api, id);
@@ -341,9 +454,10 @@ export async function rollOut(
           { cause: again },
         );
       }
-      throw new Error(`${failure}. ${id} runs ${change.from} again`, {
-        cause: error,
-      });
+      throw new Error(
+        `${failure}. ${id} runs ${change.from} again${former.release_id === null ? ", as a release of its own" : ""}`,
+        { cause: error },
+      );
     }
     options.log(
       `${id} runs ${change.to} on the boot, kernel and packages it had`,
@@ -359,6 +473,9 @@ export async function follow(
   log: (line: string) => void,
 ): Promise<void> {
   const target = commitReleaseId(commit);
+  const path = `/v1/regions/${encodeURIComponent(region)}/release`;
+  // Read before the nodes: a change of the region from here on refuses the write.
+  const status = await api.read(FleetRegionReleaseStatus, path);
   const nodes = (await all(api, NodeInventory, "/v1/nodes")).filter(
     (node) => node.region_id === region && !node.lost_at && node.node_uid,
   );
@@ -372,14 +489,15 @@ export async function follow(
         `${node.id} runs ${node.release.observed_release_id}, not the commit's software: roll it out first`,
       );
   }
-  const path = `/v1/regions/${encodeURIComponent(region)}/release`;
-  const status = await api.call(FleetRegionReleaseStatus, path);
   if (status.desired_release_id !== target) {
     const update: FleetRegionReleaseUpdate = {
       expected_revision: status.revision,
       release_id: target,
     };
-    await api.call(FleetRegionReleaseStatus, path, update);
+    await api.write(FleetRegionReleaseStatus, path, {
+      body: update,
+      done: (current) => current.desired_release_id === target,
+    });
   }
   log(`${region} has ${target}`);
   for (const node of nodes) {
@@ -393,6 +511,7 @@ export async function follow(
       expected_node_uid: node.node_uid!,
       expected_revision: own.revision,
       release_id: null,
+      expected_region_release_id: target,
     });
     log(`${node.id} follows its region`);
   }
@@ -438,7 +557,7 @@ async function main(
       let failed = false;
       for (const id of targets)
         try {
-          log(describe((await changeOf(api, commit, id)).change));
+          log(describe((await planOf(api, commit, id)).change));
         } catch (error) {
           failed = true;
           console.error(error instanceof Error ? error.message : "failed");

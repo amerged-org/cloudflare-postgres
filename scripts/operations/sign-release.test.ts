@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { readHostFiles } from "../../infra/node-image/host-files.ts";
+import type { PackageLock } from "../../infra/node-image/lock.ts";
 import {
   RELEASE_BINARY_FILES,
   hostFilesSha256,
@@ -393,16 +394,56 @@ const digestOf = (text: string) => ({
   sha256: createHash("sha256").update(text).digest("hex"),
   size: Buffer.byteLength(text),
 });
+const imageLock = JSON.parse(
+  await readFile(
+    new URL("../../infra/node-image/packages.lock.json", import.meta.url),
+    "utf8",
+  ),
+) as PackageLock;
+/** A package lock of one package, this kernel. */
+const lockOf = (kernel: string, seed = "1") =>
+  `${JSON.stringify({
+    ...imageLock,
+    packages: [
+      {
+        ...imageLock.packages[0]!,
+        name: `linux-image-${kernel}`,
+        version: seed,
+      },
+    ],
+    extra: [],
+  })}\n`;
+/** The image definition of a commit: the lock of the next image and the retained ones. */
+async function definitionOf(
+  directory: string,
+  main: string,
+  retained: string[] = [],
+): Promise<string> {
+  await mkdir(join(directory, "retained-locks"), { recursive: true });
+  await writeFile(join(directory, "packages.lock.json"), main);
+  for (const lock of retained)
+    await writeFile(
+      join(
+        directory,
+        "retained-locks",
+        `${digestOf(lock).sha256.slice(0, 12)}.json`,
+      ),
+      lock,
+    );
+  return directory;
+}
 /** The files the job `node-image` keeps of one build, small ones, with a lock that holds this kernel. */
 async function keep(
   directory: string,
   kernel: string,
-  options: { release?: string; retained?: boolean; agent?: string } = {},
+  options: {
+    release?: string;
+    retained?: boolean;
+    agent?: string;
+    seed?: string;
+  } = {},
 ): Promise<string> {
-  const lock = `${JSON.stringify({
-    packages: [{ name: `linux-image-${kernel}`, version: "1" }],
-    extra: [],
-  })}\n`;
+  const lock = lockOf(kernel, options.seed);
   const { sha256 } = digestOf(lock);
   const binary = (name: string) =>
     name === "pgcf-agent" ? (options.agent ?? name) : name;
@@ -461,8 +502,13 @@ test("every package lock's build of a commit is signed as a release of its own, 
     await keep(name(`-os-${lock}-2`), "6.12.0", { retained: true });
     await keep(name(`-os-${lock}-10`), "6.12.1", { retained: true });
     const signing = { environment: s.environment, committedKey: key.publicKey };
+    const definition = await definitionOf(
+      join(root, "definition"),
+      lockOf("6.12.2"),
+      [lockOf("6.12.1")],
+    );
     const signed = await signCommit(
-      { commit: COMMIT, locks: ["main", lock], artifacts, out },
+      { commit: COMMIT, locks: ["main", lock], artifacts, out, definition },
       signing,
     );
     const ids = ["sha-0123456789ab", `sha-0123456789ab-os-${lock}`];
@@ -486,6 +532,10 @@ test("every package lock's build of a commit is signed as a release of its own, 
         locks: ["main"],
         artifacts: name("-1"),
         out: join(root, "one"),
+        definition: await definitionOf(
+          join(root, "definition-of-one"),
+          lockOf("6.12.2"),
+        ),
       },
       signing,
     );
@@ -504,6 +554,7 @@ test("nothing of a commit is signed when a lock has no build, a build is another
       label: string,
       retained: Parameters<typeof keep>[2] | null,
       expected: RegExp,
+      committed?: string,
     ) => {
       const artifacts = join(root, label);
       const name = (suffix: string) =>
@@ -511,6 +562,11 @@ test("nothing of a commit is signed when a lock has no build, a build is another
       await keep(name("-1"), "6.12.2");
       const lock = await keep(join(root, "probe"), "6.12.1");
       if (retained) await keep(name(`-os-${lock}-1`), "6.12.1", retained);
+      const definition = await definitionOf(
+        join(root, `${label}-definition`),
+        lockOf("6.12.2", committed),
+        [lockOf("6.12.1")],
+      );
       await assert.rejects(
         signCommit(
           {
@@ -518,6 +574,7 @@ test("nothing of a commit is signed when a lock has no build, a build is another
             locks: ["main", lock],
             artifacts,
             out: join(root, "out"),
+            definition,
           },
           { environment: s.environment, committedKey: key.publicKey },
         ),
@@ -536,19 +593,48 @@ test("nothing of a commit is signed when a lock has no build, a build is another
       { retained: true, agent: "another agent" },
       /other binaries or host files/,
     );
+    // Builds that agree with themselves and with each other, on another lock than the commit's: the
+    // main lock carries no digits in its name, and those of a retained one are not the whole digest.
+    await attempt(
+      "other-main-lock",
+      { retained: true },
+      /the build with the lock main is sha-0123456789ab with the lock [0-9a-f]{64}, and the commit's is [0-9a-f]{64}/,
+      "2",
+    );
+    await attempt(
+      "other-retained-lock",
+      { retained: true, seed: "2", release: "sha-0123456789ab" },
+      /the build with the lock [0-9a-f]{12} is .* and the commit's is/,
+    );
+    // The list of the workflow is the commit's.
+    const one = await definitionOf(join(root, "one-lock"), lockOf("6.12.2"));
+    await assert.rejects(
+      signCommit(
+        {
+          commit: COMMIT,
+          locks: ["main", "0123456789ab"],
+          artifacts: join(root, "other-software"),
+          out: join(root, "out"),
+          definition: one,
+        },
+        { environment: s.environment, committedKey: key.publicKey },
+      ),
+      /the commit has the locks main, not main, 0123456789ab/,
+    );
     assert.deepEqual(s.ids, []);
     // One artifact, whose files lie in the directory itself, stands for no second lock.
     await assert.rejects(
       signCommit(
         {
           commit: COMMIT,
-          locks: ["main", "0123456789ab"],
+          locks: ["main", await keep(join(root, "probe"), "6.12.1")],
           artifacts: join(root, "missing", `pgcf-node-release-${COMMIT}-1`),
           out: join(root, "out"),
+          definition: join(root, "missing-definition"),
         },
         { environment: s.environment, committedKey: key.publicKey },
       ),
-      /kept no build with the lock 0123456789ab/,
+      /kept no build with the lock [0-9a-f]{12}/,
     );
     for (const locks of [
       [],
