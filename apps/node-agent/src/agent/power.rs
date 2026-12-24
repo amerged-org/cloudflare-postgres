@@ -705,7 +705,7 @@ impl<M: Machine> Core<M> {
                 Desired::Suspended => return Err(("suspended", None)),
                 Desired::Running => {}
             }
-            if view.moving.is_some() {
+            if view.held_by().is_some() {
                 return Err(("moving", None));
             }
             if self.maintenance.load(Ordering::Relaxed) {
@@ -1209,6 +1209,10 @@ impl<M: Machine> Core<M> {
         }
         if entry.desired == Desired::Deleted {
             return Recovered::Done;
+        }
+        if db.view().proven_for().is_some() {
+            // Its standby may be promoted from the proof it gave. It is recovered once D1 frees it.
+            return Recovered::Retry;
         }
         if entry.cold_snapshot_pending && entry.origin.is_none() {
             match self.activate_cold(db, &entry).await {

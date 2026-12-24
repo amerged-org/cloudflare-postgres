@@ -314,6 +314,15 @@ impl View {
             .and_then(|state| state.replication.as_ref())
             .is_some_and(|part| !part.standby)
     }
+    /// The order that keeps the database down: the open move order, or the switchover the primary
+    /// proved its sleep for, which outlives the order, the page and the process.
+    pub(super) fn held_by(&self) -> Option<&String> {
+        self.proven_for().or(self.moving.as_ref())
+    }
+    /// The switchover whose proof is on disk.
+    pub(super) fn proven_for(&self) -> Option<&String> {
+        self.state.as_ref()?.replication.as_ref()?.held_by.as_ref()
+    }
     /// Physical readiness is not a serving grant for a staged cold target. Keep the gateway,
     /// event drains and serving-usage accounting on this same durable boundary.
     pub(super) fn ungranted_cold(&self) -> bool {

@@ -256,6 +256,9 @@ impl<M: Machine> Core<M> {
         if page.complete {
             // A move ends when the API has its result: the hold on the wakes ends with its order.
             for db in self.all() {
+                self.free_held(&db, |held| {
+                    page.orders.iter().any(|order| order.operation() == held)
+                });
                 let held = db.view().moving.clone();
                 let replacing = db
                     .view()
@@ -1197,6 +1200,12 @@ impl<M: Machine> Core<M> {
             return;
         }
         self.set(&db, |view| view.moving = Some(operation.to_string()));
+        // The process before this one gave the proof, and D1 may have acted on it: whatever the
+        // node finds now takes nothing back.
+        if db.view().proven_for().is_some_and(|held| held == operation) {
+            self.report_order(operation, Ok(()));
+            return;
+        }
         let ended = if db.phase() == Phase::Ready {
             match self.sleep_locked(&db, Why::Order).await {
                 Slept::Proven => Ok(()),
@@ -1210,6 +1219,10 @@ impl<M: Machine> Core<M> {
             Ok(())
         } else {
             Err("unproven")
+        };
+        let ended = match ended {
+            Ok(()) if !self.hold_primary(&db, operation) => Err("record_unwritable"),
+            ended => ended,
         };
         if ended.is_err() {
             self.set(&db, |view| view.moving = None);

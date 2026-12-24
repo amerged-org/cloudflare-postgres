@@ -810,3 +810,82 @@ fn walk(directory: &std::path::Path) -> Option<std::path::PathBuf> {
             }
         })
 }
+
+/// Between the proof of a switchover and its end only the hold of the old primary keeps two nodes
+/// from serving the database. It stands over a restart of the agent and over a page that was read
+/// before the order, and ends only with a page of a later decision that names no open turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_held_for_a_switchover_stays_down_until_a_later_decision_frees_it() {
+    let Some(mut pair) = Pair::new("ha-held").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let turn = format!("op_{}", "v".repeat(20));
+    let order = || {
+        vec![Order::Move {
+            operation: turn.clone(),
+            database: id.clone(),
+            storage_generation: 1,
+        }]
+    };
+    let before = pair.primary.clone();
+    let at = |epoch: u64, open: bool| {
+        let mut db = before.clone();
+        db["replication"] = primary_part(epoch, true);
+        if open {
+            db["replication"]["turn"] = json!(turn);
+        }
+        db
+    };
+    apply(&pair.a, &at(2, true), order()).await;
+    eventually(60, "the primary to sleep", || {
+        pair.a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    assert_eq!(pair.a.core.pending_order(&turn).unwrap()["status"], "done");
+    let down = |rig: &Rig, what: &str| {
+        let (db, what) = (rig.core.db(&id), what.to_string());
+        async move {
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    matches!(db.phase(), Phase::Asleep),
+                    "{:?} after {what}",
+                    db.phase()
+                );
+            }
+        }
+    };
+    // A page that was read before the turn began and is applied after it.
+    apply(&pair.a, &before, vec![]).await;
+    down(&pair.a, "an older page").await;
+
+    let Pair { a, b, _looks, .. } = pair;
+    drop(_looks);
+    let a = a.restart().await;
+    a.deliver(before["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&a, &before, vec![]).await;
+    down(&a, "a restart and an older page").await;
+    assert_eq!(part(&a, &id)["held_by"], json!(turn));
+    // The standby is being promoted: the epoch is a later one, and the turn is open.
+    apply(&a, &at(3, true), vec![]).await;
+    down(&a, "the page of the promotion").await;
+    // The order alone holds it too, for a page of an API that does not name the turn.
+    apply(&a, &at(3, false), order()).await;
+    down(&a, "the order").await;
+
+    // D1 gave the switchover up: the primary serves again.
+    apply(&a, &at(4, false), vec![]).await;
+    ready(&a.core.db(&id), "the primary to serve again").await;
+    assert_eq!(count(&a, &id).await, 1);
+    assert!(
+        a.core
+            .db(&id)
+            .state()
+            .unwrap()
+            .replication
+            .is_some_and(|held| held.epoch >= 2)
+    );
+}

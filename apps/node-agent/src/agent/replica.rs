@@ -144,7 +144,7 @@ impl<M: Machine> Core<M> {
         }
         let part = match &entry.replication {
             Some(part) => match part.role {
-                Role::Primary { synchronous } => {
+                Role::Primary { synchronous, .. } => {
                     Some((part.operation.clone(), part.epoch, synchronous))
                 }
                 Role::Standby(_) => return,
@@ -158,7 +158,7 @@ impl<M: Machine> Core<M> {
             Phase::Asleep
                 if part.is_some()
                     && entry.desired == Desired::Running
-                    && db.view().moving.is_none()
+                    && db.view().held_by().is_none()
                     && !self.maintenance.load(Ordering::Relaxed) =>
             {
                 self.wake(&WakeRequest {
@@ -176,6 +176,50 @@ impl<M: Machine> Core<M> {
     }
 
     // ---- the primary
+
+    /// Writes that the primary proved its sleep for `order`, before anybody is told. `false` when
+    /// it is not on disk: the proof is then not reported. A database without a replica has none.
+    pub(crate) fn hold_primary(&self, db: &Db, order: &str) -> bool {
+        let leads = db.view().leads();
+        !leads
+            || self
+                .save_state(db, |state| {
+                    if let Some(held) = &mut state.replication {
+                        held.held_by = Some(order.to_string());
+                    }
+                })
+                .is_ok()
+    }
+
+    /// Frees a primary that was held for a switchover, once the page shows that D1 has decided
+    /// against it: a later epoch than the one the sleep was proven at, and neither an open turn nor
+    /// the order. A page that says less, an older one among them, frees nothing. After a promotion
+    /// no page names the primary again, and its storage generation is retired.
+    pub(crate) fn free_held(&self, db: &Db, ordered: impl Fn(&str) -> bool) {
+        let free = {
+            let view = db.view();
+            let held = view
+                .state
+                .as_ref()
+                .and_then(|state| state.replication.as_ref());
+            let part = view
+                .entry
+                .as_ref()
+                .and_then(|entry| entry.replication.as_ref());
+            matches!((held, part), (Some(held), Some(part))
+                if held.held_by.as_deref().is_some_and(|order| !ordered(order))
+                    && part.operation == held.operation
+                    && part.epoch > held.epoch
+                    && matches!(part.role, Role::Primary { turn: false, .. }))
+        };
+        if free {
+            let _ = self.save_state(db, |state| {
+                if let Some(held) = &mut state.replication {
+                    held.held_by = None;
+                }
+            });
+        }
+    }
 
     async fn lead(
         self: &Arc<Self>,
@@ -207,6 +251,7 @@ impl<M: Machine> Core<M> {
                         epoch,
                         synchronous,
                         refused: None,
+                        held_by: None,
                     };
                     // The first part waits for a gateway that knows replication: an older one ends
                     // its channel over the table that names it, and has no writer of any database.
@@ -453,6 +498,7 @@ impl<M: Machine> Core<M> {
                 "synchronous": established,
                 "restart_pending": pending.restart,
                 "gateway_pending": pending.gateway,
+                "durable_hold": true,
                 "held_by": null,
                 "stream": match stream {
                     Some((true, _)) => "streaming",
@@ -579,6 +625,7 @@ impl<M: Machine> Core<M> {
                 epoch: part.epoch,
                 synchronous: false,
                 refused: None,
+                held_by: None,
             });
         })
         .map_err(|_| "build_failed")?;

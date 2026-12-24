@@ -64,6 +64,8 @@ pub enum Role {
     /// The database serves here; `synchronous`: every commit waits for the standby.
     Primary {
         synchronous: bool,
+        /// A switchover or a failover of the database is open in D1.
+        turn: bool,
     },
     Standby(Box<Standby>),
 }
@@ -129,6 +131,7 @@ fn replication(value: &Value) -> Option<Replication> {
         role: match value["role"].as_str()? {
             "primary" => Role::Primary {
                 synchronous: value["synchronous"].as_bool()?,
+                turn: value.get("turn").is_some_and(|turn| !turn.is_null()),
             },
             "standby" => Role::Standby(Box::new(Standby {
                 source: source(&value["source"])?,

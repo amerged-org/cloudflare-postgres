@@ -1049,6 +1049,11 @@ export const DatabaseReplication = z.discriminatedUnion("role", [
     operation: OperationId,
     epoch: Positive,
     synchronous: z.boolean(),
+    /**
+     * The switchover or failover that is open. A primary that proved its sleep for one stays down
+     * until a page of a later epoch names none. Absent: none is open.
+     */
+    turn: OperationId.optional(),
   }),
   z.strictObject({
     role: z.literal("standby"),
@@ -1517,6 +1522,12 @@ export const NodeReplicationObservation = z.discriminatedUnion("role", [
      * proof counts for that order alone. Null while the database serves.
      */
     held_by: OperationId.nullable(),
+    /**
+     * The agent keeps that hold on disk before it reports the proof, so that neither its restart
+     * nor an older page starts the primary beside a promoted standby. Absent: it does not, and
+     * Cloudflare starts no switchover by itself.
+     */
+    durable_hold: z.boolean().optional(),
     stream: z.enum(["streaming", "catching_up", "absent"]),
     /** Since when the standby is away, once that is ten seconds; `stream` says so at once. */
     absent_since: Timestamp.nullable(),
