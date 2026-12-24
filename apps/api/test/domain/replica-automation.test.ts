@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: Apache-2.0
+// The switchovers Cloudflare starts itself (ULTRA plan 9.11), on real D1. Each guard is switched off
+// and on again around the same run, so that a guard that is missing starts a switchover and fails.
+import { env } from "cloudflare:workers";
+import { newDatabaseId, newOperationId } from "@pgcf/contracts";
+import { afterEach, expect, it } from "vitest";
+import {
+  removeReplica,
+  runReplicas,
+  turnReplica,
+} from "../../src/domain/database-replicas.ts";
+import { startNodeMaintenance } from "../../src/domain/lifecycle-orders.ts";
+import { configureNodeRegionPolicy } from "../../src/domain/node-state.ts";
+import {
+  cancelNodeHandover,
+  readNodeHandover,
+  runReplicaAutomation,
+  scheduleNodeHandover,
+  setReplicaAutomation,
+} from "../../src/domain/replica-automation.ts";
+import { refusal, request } from "./fixtures.ts";
+import { cleanup, done, failed } from "./lifecycle-fixture.ts";
+import { forgetSamples, seedSamples, steady } from "./node-samples.ts";
+import { asleep, pair } from "./replica-fixture.ts";
+
+afterEach(async () => {
+  await env.DB.prepare("DELETE FROM node_handovers").run();
+  await cleanup();
+});
+const MINUTE = 60_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+type Pair = Awaited<ReturnType<typeof pair>>;
+
+const run = (sql: string, ...values: (string | number | null)[]) =>
+  env.DB.prepare(sql)
+    .bind(...values)
+    .run();
+/** The replica has been synchronous for a while. */
+const settle = (id: string) =>
+  run(
+    "UPDATE database_replicas SET status_since=? WHERE database_id=? AND completed_at IS NULL",
+    iso(Date.now() - 6 * MINUTE),
+    id,
+  );
+async function consenting(consent = { maintenance: true, pressure: false }) {
+  const f = await pair();
+  await f.synchronous();
+  await settle(f.id);
+  await setReplicaAutomation(f.configured, f.id, consent);
+  const uid = (await env.DB.prepare("SELECT node_uid FROM nodes WHERE id=?")
+    .bind(f.node)
+    .first<string>("node_uid"))!;
+  const window = (from = -MINUTE, until = 60 * MINUTE) =>
+    scheduleNodeHandover(f.configured, {
+      nodeId: f.node,
+      nodeUid: uid,
+      notBefore: iso(Date.now() + from),
+      notAfter: iso(Date.now() + until),
+    });
+  const automate = (now = Date.now()) =>
+    runReplicaAutomation(f.configured, now);
+  const handover = async () => (await readNodeHandover(env.DB, f.node))!;
+  return { ...f, uid, window, automate, handover };
+}
+/** The primary proves its sleep for the open order, and the standby takes over. */
+async function complete(f: Pair) {
+  const [order] = await f.orders(f.node);
+  await f.primary({ held_by: order!.operation }, asleep, [
+    done(order!.operation),
+  ]);
+  expect(await f.status()).toBe("promoting");
+  await f.standby(
+    {},
+    {
+      state: "ready",
+      instance: "0f6a9c52-5f0e-4c3a-9a52-0d1f6d2b7c11",
+      replication: undefined,
+    },
+  );
+}
+/** Another replicated database on the same two nodes, a copy of the first. */
+async function twin(f: Pair): Promise<string> {
+  const id = newDatabaseId(),
+    operation = newOperationId();
+  const copy = async (table: string, change: Record<string, unknown>) => {
+    const row = {
+      ...(await env.DB.prepare(
+        `SELECT * FROM ${table} WHERE ${table === "databases" ? "id" : "database_id"}=?`,
+      )
+        .bind(f.id)
+        .first<Record<string, unknown>>())!,
+      ...change,
+    };
+    await env.DB.prepare(
+      `INSERT INTO ${table}(${Object.keys(row).join(",")}) VALUES(${Object.keys(
+        row,
+      )
+        .map(() => "?")
+        .join(",")})`,
+    )
+      .bind(...Object.values(row))
+      .run();
+  };
+  const archive = `s3://fixture-archive/${id}`;
+  await copy("databases", { id, name: id, archive_path: archive });
+  const replaced = (json: string) =>
+    json.replaceAll(f.id, id).replaceAll(first.operation, operation);
+  const first = (await env.DB.prepare(
+    "SELECT operation,primary_json,standby_json FROM database_replicas WHERE database_id=?",
+  )
+    .bind(f.id)
+    .first<{
+      operation: string;
+      primary_json: string;
+      standby_json: string;
+    }>())!;
+  await copy("database_replicas", {
+    operation,
+    database_id: id,
+    primary_archive_path: archive,
+    archive_path: `${archive}-standby`,
+    primary_json: replaced(first.primary_json),
+    standby_json: replaced(first.standby_json),
+  });
+  return id;
+}
+
+it("hands over nothing without a consent, a window and its beginning", async () => {
+  const f = await consenting({ maintenance: false, pressure: true });
+  await expect(f.window()).rejects.toMatchObject({ code: "conflict" });
+  await f.automate();
+  expect(await f.status()).toBe("synchronous");
+
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: true,
+    pressure: false,
+  });
+  // The consent alone starts nothing.
+  await f.automate();
+  expect(await f.status()).toBe("synchronous");
+  for (const [from, until] of [
+    [0, 19 * MINUTE],
+    [0, 25 * 60 * MINUTE],
+    [-60 * MINUTE, 10 * MINUTE],
+    [31 * 24 * 60 * MINUTE, 31 * 24 * 60 * MINUTE + 60 * MINUTE],
+  ])
+    await expect(f.window(from, until)).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  await expect(
+    scheduleNodeHandover(f.configured, {
+      nodeId: f.node,
+      nodeUid: crypto.randomUUID(),
+      notBefore: iso(Date.now()),
+      notAfter: iso(Date.now() + 60 * MINUTE),
+    }),
+  ).rejects.toMatchObject({ code: "conflict" });
+
+  const open = await f.window(10 * MINUTE, 60 * MINUTE);
+  expect(open).toMatchObject({
+    status: "scheduled",
+    waiting: [{ database_id: f.id, status: "synchronous", waits_for: null }],
+  });
+  await f.automate();
+  expect(await f.status()).toBe("synchronous");
+  expect(await f.orders(f.node)).toEqual([]);
+});
+
+it("hands the node's consenting databases over one at a time, and repeats nothing", async () => {
+  const f = await consenting();
+  const second = await twin(f);
+  await run(
+    "UPDATE database_replicas SET status_since=? WHERE database_id=?",
+    iso(Date.now() - 7 * MINUTE),
+    f.id,
+  );
+  const { operation } = await f.window();
+  // Two crons at once, and one more: one switchover, one order.
+  await Promise.all([f.automate(), f.automate()]);
+  await f.automate();
+  const turning = async () =>
+    (
+      await env.DB.prepare(
+        "SELECT database_id FROM database_replicas WHERE status='switching' AND primary_node_id=?",
+      )
+        .bind(f.node)
+        .all<{ database_id: string }>()
+    ).results.map((row) => row.database_id);
+  expect(await turning()).toEqual([f.id]);
+  expect(await f.orders(f.node)).toHaveLength(1);
+  const replica = await f.replica();
+  expect(replica.turn).toMatchObject({ kind: "switchover", cause: "handover" });
+  // The primary's page names the open turn, which holds it down.
+  expect((await f.page(f.node))!.replication).toMatchObject({
+    turn: replica.turn!.operation,
+  });
+  expect(await f.handover()).toMatchObject({ status: "running" });
+  await complete(f);
+  expect(await f.replica()).toMatchObject({ status: "promoted" });
+  expect(await f.row()).toMatchObject({ node_id: f.other });
+  expect(await f.handover()).toMatchObject({
+    operation,
+    status: "running",
+    handed_over: [f.id],
+    waiting: [{ database_id: second }],
+  });
+
+  // The window ends before the other one had its turn.
+  await f.automate(Date.now() + 55 * MINUTE);
+  expect(await f.handover()).toMatchObject({
+    status: "expired",
+    reason: null,
+    remaining: {
+      primaries_without_consent: 0,
+      standbys: 0,
+      databases_without_replica: 0,
+    },
+  });
+});
+
+it("ends once every consenting database has moved, and leaves the maintenance to the operator", async () => {
+  const f = await consenting();
+  await f.window();
+  await f.automate();
+  await complete(f);
+  await f.automate();
+  expect(await f.handover()).toMatchObject({
+    status: "done",
+    handed_over: [f.id],
+    waiting: [],
+  });
+  const maintenance = await env.DB.prepare(
+    "SELECT COUNT(*) n FROM lifecycle_orders WHERE type='maintenance'",
+  ).first<number>("n");
+  expect(maintenance).toBe(0);
+  const placement = await env.DB.prepare(
+    "SELECT database_placement_closed_at FROM nodes WHERE id=?",
+  )
+    .bind(f.node)
+    .first("database_placement_closed_at");
+  expect(placement).toBeNull();
+});
+
+/** Every fact a switchover of its own needs, taken away and given back around the same run. */
+const json = (side: string, path: string, value: string) =>
+  `UPDATE database_replicas SET ${side}_json=json_set(${side}_json,'$.${path}',json('${value}')) WHERE database_id=?`;
+const OLD = "2026-01-01T00:00:00.000Z";
+const GUARDS: [string, (f: Pair) => [string, string, string]][] = [
+  [
+    "primary_release_too_old",
+    (f) => [
+      json("primary", "replication.durable_hold", "false"),
+      json("primary", "replication.durable_hold", "true"),
+      f.id,
+    ],
+  ],
+  [
+    "stream_absent",
+    (f) => [
+      json("primary", "replication.stream", '"absent"'),
+      json("primary", "replication.stream", '"streaming"'),
+      f.id,
+    ],
+  ],
+  [
+    "stream_absent",
+    (f) => [
+      json("standby", "replication.streaming", "false"),
+      json("standby", "replication.streaming", "true"),
+      f.id,
+    ],
+  ],
+  [
+    "archive_failing",
+    (f) => [
+      json("primary", "archive_failing_since", `"${OLD}"`),
+      json("primary", "archive_failing_since", "null"),
+      f.id,
+    ],
+  ],
+  [
+    "primary_not_ready",
+    (f) => [
+      json("primary", "replication.synchronous", "false"),
+      json("primary", "replication.synchronous", "true"),
+      f.id,
+    ],
+  ],
+  [
+    "primary_not_heard",
+    (f) => [
+      `UPDATE database_replicas SET primary_at='${OLD}' WHERE database_id=?`,
+      `UPDATE database_replicas SET primary_at='${iso(Date.now())}' WHERE database_id=?`,
+      f.id,
+    ],
+  ],
+  [
+    "standby_not_heard",
+    (f) => [
+      `UPDATE database_replicas SET standby_at='${OLD}' WHERE database_id=?`,
+      `UPDATE database_replicas SET standby_at='${iso(Date.now())}' WHERE database_id=?`,
+      f.id,
+    ],
+  ],
+  [
+    "settling",
+    (f) => [
+      `UPDATE database_replicas SET status_since='${iso(Date.now())}' WHERE database_id=?`,
+      `UPDATE database_replicas SET status_since='${iso(Date.now() - 6 * MINUTE)}' WHERE database_id=?`,
+      f.id,
+    ],
+  ],
+];
+it("starts none while any fact that it rests on is missing at the write", async () => {
+  const f = await consenting();
+  await f.window();
+  for (const [reason, change] of GUARDS) {
+    const [take, give, of] = change(f);
+    await run(take, of);
+    await f.automate();
+    expect(await f.status(), take).toBe("synchronous");
+    expect((await f.handover()).waiting, take).toMatchObject([
+      { waits_for: reason },
+    ]);
+    await run(give, of);
+  }
+  // Another switchover of the region runs, whoever started it.
+  const other = await twin(f);
+  await setReplicaAutomation(f.configured, other, {
+    maintenance: false,
+    pressure: false,
+  });
+  await turnReplica(f.configured, other, "switchover");
+  await f.automate();
+  expect(await f.status()).toBe("synchronous");
+  await run(
+    "UPDATE database_replicas SET status='synchronous',epoch=epoch+1 WHERE database_id=?",
+    other,
+  );
+  await f.automate();
+  expect(await f.status()).toBe("switching");
+});
+
+it("does not start what was cancelled, withdrawn or ended between its look and its write", async () => {
+  for (const meanwhile of [
+    (f: Awaited<ReturnType<typeof consenting>>) =>
+      cancelNodeHandover(f.configured, f.node),
+    (f: Awaited<ReturnType<typeof consenting>>) =>
+      setReplicaAutomation(f.configured, f.id, {
+        maintenance: false,
+        pressure: false,
+      }),
+    (f: Awaited<ReturnType<typeof consenting>>) =>
+      f.primary({
+        synchronous: true,
+        stream: "absent",
+        absent_since: iso(Date.now()),
+      }),
+  ]) {
+    const f = await consenting();
+    await f.window();
+    let raced = false;
+    // `turn` writes in a batch, which has no `run`: the look before it is overtaken instead.
+    const DB = new Proxy(env.DB, {
+      get(target, key) {
+        if (key === "batch")
+          return async (statements: D1PreparedStatement[]) => {
+            if (!raced) {
+              raced = true;
+              await meanwhile(f);
+            }
+            return target.batch(statements);
+          };
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await runReplicaAutomation({ ...f.configured, DB }, Date.now());
+    expect(raced).toBe(true);
+    expect(await f.status()).not.toBe("switching");
+    expect(await f.orders(f.node)).toEqual([]);
+    await run("DELETE FROM node_handovers");
+  }
+});
+
+it("tries a busy database again and stops at any other refusal, until an administrator looks", async () => {
+  const f = await consenting();
+  await f.window();
+  await f.automate();
+  const [busy] = await f.orders(f.node);
+  await f.primary({ synchronous: true }, {}, [
+    failed(busy!.operation, "power_busy"),
+  ]);
+  expect(await f.replica()).toMatchObject({
+    status: "synchronous",
+    epoch: 3,
+    automation: { maintenance: true, halted: null },
+    turn: { cause: null },
+  });
+  await f.primary({ synchronous: true });
+  await f.automate();
+  expect(await f.status()).toBe("synchronous");
+  await settle(f.id);
+  await f.automate();
+  expect(await f.status()).toBe("switching");
+
+  // The archive did not drain: clients waited for it, so it is not simply tried again.
+  const [archive] = await f.orders(f.node);
+  await f.primary({ synchronous: true }, {}, [
+    failed(archive!.operation, "power_archive"),
+  ]);
+  expect((await f.replica()).automation.halted).toBe("power_archive");
+  await f.primary({ synchronous: true });
+  await settle(f.id);
+  await expect(f.automate()).rejects.toThrow("replica_automation_halted");
+  expect(await f.status()).toBe("synchronous");
+  expect(await f.handover()).toMatchObject({
+    status: "stopped",
+    reason: "power_archive",
+  });
+  await expect(f.window()).rejects.toMatchObject({ code: "conflict" });
+
+  // An administrator still may, and their switchover halts nothing.
+  await turnReplica(f.configured, f.id, "switchover");
+  expect((await f.replica()).turn).toMatchObject({ cause: null });
+  const [mine] = await f.orders(f.node);
+  await f.primary({ synchronous: true }, {}, [
+    failed(mine!.operation, "power_archive"),
+  ]);
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: true,
+    pressure: false,
+  });
+  expect((await f.replica()).automation.halted).toBeNull();
+  await f.primary({ synchronous: true });
+  await settle(f.id);
+  await f.window();
+  await f.automate();
+  expect(await f.status()).toBe("switching");
+});
+
+it("halts when the primary gives no proof in time or the standby refuses it", async () => {
+  const f = await consenting();
+  await f.window();
+  await f.automate();
+  // The primary's node goes silent: no answer is no proof, however long it lasts.
+  await runReplicas(f.configured, Date.now() + 9 * MINUTE);
+  expect(await f.status()).toBe("switching");
+  await runReplicas(f.configured, Date.now() + 11 * MINUTE);
+  expect(await f.replica()).toMatchObject({
+    status: "synchronous",
+    automation: { halted: "switchover_timeout" },
+  });
+  expect(await f.row()).toMatchObject({ node_id: f.node });
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: true,
+    pressure: false,
+  });
+
+  const g = await consenting();
+  await g.window();
+  await g.automate();
+  const [order] = await g.orders(g.node);
+  await g.primary({ held_by: order!.operation }, asleep, [
+    done(order!.operation),
+  ]);
+  await g.standby({ refusal: "wal_incomplete" });
+  expect(await g.replica()).toMatchObject({
+    status: "degraded",
+    automation: { halted: "wal_incomplete" },
+  });
+  await expect(g.automate()).rejects.toThrow("replica_automation_halted");
+  expect(await g.handover()).toMatchObject({
+    status: "stopped",
+    reason: "wal_incomplete",
+  });
+});
+
+it("stops the handover when a replica is removed or the node is lost under it", async () => {
+  const f = await consenting();
+  await f.window();
+  await f.automate();
+  await removeReplica(f.configured, f.id);
+  await f.automate();
+  expect(await f.handover()).toMatchObject({
+    status: "stopped",
+    reason: "switchover_failed",
+  });
+
+  const g = await consenting();
+  await g.window();
+  await run("UPDATE nodes SET lost_at=? WHERE id=?", iso(Date.now()), g.node);
+  await g.automate();
+  expect(await g.handover()).toMatchObject({
+    status: "stopped",
+    reason: "node_lost",
+  });
+  // It is never failed over for it.
+  expect(await g.status()).toBe("synchronous");
+  await runReplicas(g.configured, Date.now());
+  expect(await g.status()).toBe("synchronous");
+});
+
+it("refuses in D1 itself an automatic failover and a switchover without its consent", async () => {
+  const f = await consenting({ maintenance: false, pressure: true });
+  const start = (
+    status: string,
+    kind: string,
+    cause: string,
+    handover: string | null = null,
+  ) =>
+    run(
+      "UPDATE database_replicas SET status=?,turn=?,turn_kind=?,turn_cause=?,handover=? WHERE database_id=?",
+      status,
+      newOperationId(),
+      kind,
+      cause,
+      handover,
+      f.id,
+    );
+  await expect(start("fencing", "failover", "pressure")).rejects.toThrow(
+    "database_replica_automatic",
+  );
+  await expect(start("switching", "failover", "pressure")).rejects.toThrow(
+    "database_replica_automatic",
+  );
+  await expect(start("switching", "switchover", "handover")).rejects.toThrow(
+    "database_replica_automatic",
+  );
+  await run(
+    "UPDATE database_replicas SET automation_halted='power_archive' WHERE database_id=?",
+    f.id,
+  );
+  await expect(start("switching", "switchover", "pressure")).rejects.toThrow(
+    "database_replica_automatic",
+  );
+  await run(
+    "UPDATE database_replicas SET automation_halted=NULL WHERE database_id=?",
+    f.id,
+  );
+  await start("switching", "switchover", "pressure");
+  // Nobody relabels a turn that runs.
+  await expect(
+    run(
+      "UPDATE database_replicas SET turn_cause='handover' WHERE database_id=?",
+      f.id,
+    ),
+  ).rejects.toThrow("database_replica_automatic");
+});
+
+it("moves a consenting database off a node under sustained pressure, to one that is not", async () => {
+  const f = await consenting({ maintenance: false, pressure: true });
+  const at = Date.now();
+  const high = { ramPpm: 900_000 },
+    low = { ramPpm: 200_000, cpuPpm: 200_000 };
+  const samples = async (
+    primary: Parameters<typeof steady>[2] | null,
+    standby: Parameters<typeof steady>[2] | null,
+    minutes = 32,
+  ) => {
+    for (const [node, load] of [
+      [f.node, primary],
+      [f.other, standby],
+    ] as const) {
+      await forgetSamples(node);
+      if (load) await seedSamples(node, steady(at, minutes, load));
+      else
+        await run(
+          "UPDATE nodes SET last_observed_at=? WHERE id=?",
+          iso(at),
+          node,
+        );
+    }
+  };
+  const stays = async (why: string) => {
+    await f.automate(at);
+    expect(await f.status(), why).toBe("synchronous");
+  };
+  await samples(high, low);
+  await stays("no policy of the region says what pressure is");
+  await configureNodeRegionPolicy(env.DB, {
+    region_id: f.region,
+    capacity_alert_policy: {},
+  });
+  await samples(high, low, 10);
+  await stays("ten minutes are not the window");
+  await samples(low, low);
+  await stays("no pressure");
+  await samples(high, high);
+  await stays("the standby's node is under pressure too");
+  await samples(high, null);
+  await stays("nothing is known of the standby's node");
+  await samples(null, low);
+  await stays("nothing is known of the primary's node");
+  await samples(high, low);
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: true,
+    pressure: false,
+  });
+  await stays("no consent for this cause");
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: false,
+    pressure: true,
+  });
+  const second = await twin(f);
+  await run(
+    "UPDATE database_replicas SET status_since=? WHERE database_id=?",
+    iso(at - 7 * MINUTE),
+    f.id,
+  );
+  await f.automate(at);
+  expect(await f.replica()).toMatchObject({
+    status: "switching",
+    turn: { kind: "switchover", cause: "pressure" },
+  });
+  await complete(f);
+  expect(await f.row()).toMatchObject({ node_id: f.other });
+  // The samples that remain are from before it: they are no evidence for the next one.
+  const waits = async () =>
+    env.DB.prepare("SELECT status FROM database_replicas WHERE database_id=?")
+      .bind(second)
+      .first("status");
+  await f.automate(at);
+  expect(await waits()).toBe("synchronous");
+  // Its whole window has passed once more, and the pressure lasted.
+  const later = at + 33 * MINUTE;
+  for (const [node, load] of [
+    [f.node, high],
+    [f.other, low],
+  ] as const)
+    await seedSamples(node, steady(later, 32, load));
+  await run(
+    "UPDATE database_replicas SET primary_at=?1,standby_at=?1 WHERE database_id=?2",
+    iso(later),
+    second,
+  );
+  await f.automate(later);
+  expect(await waits()).toBe("switching");
+});
+
+it("runs one statement a minute while nobody consented", async () => {
+  await pair();
+  let statements = 0;
+  const DB = new Proxy(env.DB, {
+    get(target, key) {
+      if (key === "prepare" || key === "batch") statements++;
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await runReplicaAutomation({ ...env, DB }, Date.now());
+  expect(statements).toBe(1);
+});
+
+it("keeps a node with a replica from its maintenance until the handover is through", async () => {
+  const f = await consenting();
+  const maintain = () =>
+    startNodeMaintenance(f.configured, { nodeId: f.node, nodeUid: f.uid }, () =>
+      env.DB.prepare("SELECT 1"),
+    );
+  await expect(maintain()).rejects.toMatchObject({ code: "conflict" });
+  await f.window();
+  await f.automate();
+  await expect(maintain()).rejects.toMatchObject({ code: "conflict" });
+  await complete(f);
+  expect(await maintain()).toMatchObject({ status: "open" });
+});
+
+it("serves the automation and the handover to administrators only", async () => {
+  const f = await consenting({ maintenance: false, pressure: false });
+  const automation = `/v1/databases/${f.id}/replica/automation`,
+    handover = `/v1/nodes/${f.node}/handover`,
+    consent = { maintenance: true, pressure: false },
+    window = {
+      expected_node_uid: f.uid,
+      not_before: iso(Date.now()),
+      not_after: iso(Date.now() + 60 * MINUTE),
+    };
+  for (const [method, path, body] of [
+    ["PUT", automation, consent],
+    ["POST", handover, window],
+    ["GET", handover, undefined],
+    ["DELETE", handover, undefined],
+  ] as const)
+    expect(
+      (await refusal(await request(path, f.integrator, method, body))).code,
+      `${method} ${path}`,
+    ).toBe("forbidden");
+  expect((await request(handover, f.admin)).status).toBe(404);
+  expect((await request(handover, f.admin, "POST", window)).status).toBe(409);
+  expect(
+    (await request(automation, f.admin, "PUT", { maintenance: true })).status,
+  ).toBe(400);
+  const set = await request(automation, f.admin, "PUT", consent);
+  expect(await set.json()).toMatchObject({
+    automation: { maintenance: true, pressure: false, halted: null },
+  });
+  const first = await request(handover, f.admin, "POST", window);
+  expect(first.status).toBe(202);
+  const open = await first.json();
+  // The answer was lost, and the request comes again.
+  const again = await request(handover, f.admin, "POST", window);
+  expect(await again.json()).toEqual(open);
+  expect(
+    (
+      await request(handover, f.admin, "POST", {
+        ...window,
+        not_after: iso(Date.now() + 90 * MINUTE),
+      })
+    ).status,
+  ).toBe(409);
+  for (let i = 0; i < 2; i++)
+    expect(
+      await (await request(handover, f.admin, "DELETE")).json(),
+    ).toMatchObject({ status: "cancelled" });
+});

@@ -41,8 +41,9 @@ import {
 
 /**
  * Replication inside a region (ULTRA plan 9.11): a standby of one database on another node, which
- * takes over when D1 says so. An administrator turns it on for one database, and an administrator
- * starts each switchover and each failover; Cloudflare starts neither.
+ * takes over when D1 says so. An administrator turns it on for one database, and starts each
+ * failover. A switchover is started by an administrator, or by Cloudflare where one consented to it
+ * (`replica-automation.ts`): it is the same switchover, with the same proof.
  *
  * D1 alone decides who may be promoted. The row's status and epoch are that decision, each step is
  * a compare-and-set on both, and the triggers of migration 0105 refuse any other order of them:
@@ -88,8 +89,10 @@ interface Said {
   replication: NodeDatabaseObservation["replication"] | null;
   proven_sleep: NodeDatabaseObservation["proven_sleep"];
   backup: NodeDatabaseObservation["backup"];
+  /** Absent from what was stored before Cloudflare started any switchover itself. */
+  archive_failing_since?: string | null;
 }
-interface ReplicaRow {
+export interface ReplicaRow {
   operation: string;
   database_id: string;
   project_id: string;
@@ -115,22 +118,27 @@ interface ReplicaRow {
   created_at: string;
   completed_at: string | null;
   source_removed_at: string | null;
+  automatic_maintenance: number;
+  automatic_pressure: number;
+  automation_halted: string | null;
+  turn_cause: "handover" | "pressure" | null;
+  handover: string | null;
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
-const said = (json: string | null): Said | null =>
+export const said = (json: string | null): Said | null =>
   json === null ? null : (JSON.parse(json) as Said);
 /** A switchover whose primary has not proven its sleep by then is given up. */
-const SWITCH_BOUND_MS = 10 * 60_000;
+export const SWITCH_BOUND_MS = 10 * 60_000;
 /** A replica that is not `synchronous`, or a turn that does not end, is reported after this long. */
 const STUCK_MS = 10 * 60_000;
 /** A grant keeps for a quarter of its lifetime, so that a page does not change with every pull. */
 const GRANT_STEP_MS = (REPLICATION_GRANT_LIFETIME_SECONDS * 1000) / 4;
 
-const live = (node: string) =>
+export const live = (node: string) =>
   `(${node}.lost_at IS NULL AND NOT EXISTS(SELECT 1 FROM node_losses nl WHERE nl.node_id=${node}.id))`;
 
-const activeReplica = (db: D1Database, databaseId: string) =>
+export const activeReplica = (db: D1Database, databaseId: string) =>
   db
     .prepare(
       "SELECT * FROM database_replicas WHERE database_id=? AND completed_at IS NULL",
@@ -167,6 +175,17 @@ export interface DatabaseReplica {
     last_backup_at: string | null;
     received_at: string;
   } | null;
+  /** The newest switchover or failover; `cause` is null when an administrator started it. */
+  turn: {
+    operation: string;
+    kind: "switchover" | "failover";
+    cause: "handover" | "pressure" | null;
+  } | null;
+  automation: {
+    maintenance: boolean;
+    pressure: boolean;
+    halted: string | null;
+  };
   status_since: string;
   created_at: string;
   completed_at: string | null;
@@ -211,6 +230,19 @@ function view(row: ReplicaRow): DatabaseReplica {
             last_backup_at: standby.backup?.completed_at ?? null,
             received_at: row.standby_at!,
           },
+    turn:
+      row.turn === null
+        ? null
+        : {
+            operation: row.turn,
+            kind: row.turn_kind!,
+            cause: row.turn_cause,
+          },
+    automation: {
+      maintenance: row.automatic_maintenance === 1,
+      pressure: row.automatic_pressure === 1,
+      halted: row.automation_halted,
+    },
     status_since: row.status_since,
     created_at: row.created_at,
     completed_at: row.completed_at,
@@ -485,11 +517,22 @@ const primaryReady = `json_extract(primary_json,'$.state')='ready' AND json_extr
   AND json_extract(primary_json,'$.replication.epoch')=epoch AND json_extract(primary_json,'$.replication.synchronous')=1
   AND EXISTS(SELECT 1 FROM databases d WHERE d.id=database_replicas.database_id AND d.observed_state='ready' AND d.observed_power='awake' AND d.observed_generation=d.generation)
   AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=database_replicas.primary_node_id AND ${live("n")} AND n.last_observed_at>=?)`;
-async function turn(
+/** Why Cloudflare starts a switchover itself, and what has to hold for it at the write. */
+export interface AutomaticTurn {
+  cause: "handover" | "pressure";
+  handover: string | null;
+  guard: Guard;
+}
+/**
+ * Starts a turn, if the replica and both nodes are ready for it at the write. An `automatic` one is
+ * a switchover and never a failover, which migration 0106 refuses too.
+ */
+export async function turn(
   env: Env,
   row: ReplicaRow,
   kind: "switchover" | "failover",
   now: number,
+  automatic?: AutomaticTurn,
 ): Promise<boolean> {
   const operation = newOperationId(),
     at = iso(now),
@@ -501,19 +544,22 @@ async function turn(
   };
   const results = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE database_replicas SET status=?,turn=?,turn_kind=?,end_json=NULL,status_since=?
+      `UPDATE database_replicas SET status=?,turn=?,turn_kind=?,turn_cause=?,handover=?,end_json=NULL,status_since=?
       WHERE operation=? AND status='synchronous' AND epoch=?
         AND EXISTS(SELECT 1 FROM databases d WHERE d.id=database_replicas.database_id AND d.desired_state='running' AND d.deleted_at IS NULL
           AND d.node_id=database_replicas.primary_node_id AND d.storage_generation=database_replicas.primary_storage_generation)
-        AND ${standbyReady}${kind === "switchover" ? ` AND ${primaryReady}` : ""}`,
+        AND ${standbyReady}${kind === "switchover" ? ` AND ${primaryReady}` : ""} AND ${automatic?.guard.sql ?? "1=1"}`,
     ).bind(
       status,
       operation,
       kind,
+      automatic?.cause ?? null,
+      automatic?.handover ?? null,
       at,
       row.operation,
       row.epoch,
       ...(kind === "switchover" ? [fresh, fresh] : [fresh]),
+      ...(automatic?.guard.bindings ?? []),
     ),
     kind === "switchover"
       ? env.DB.prepare(
@@ -595,6 +641,11 @@ export async function replicaParts(
         operation,
         epoch,
         synchronous: !["building", "degraded", "removing"].includes(row.status),
+        ...(["switching", "fencing", "promoting", "withdrawing"].includes(
+          row.status,
+        )
+          ? { turn: row.turn! }
+          : {}),
       });
       continue;
     }
@@ -666,7 +717,7 @@ export async function standbyObserved(
 
 // ---- the steps
 
-interface Guard {
+export interface Guard {
   sql: string;
   bindings: (string | number | null)[];
 }
@@ -725,6 +776,13 @@ async function step(
   return true;
 }
 
+/**
+ * A turn that was given up leaves its replica as it is. If Cloudflare started it, it starts no
+ * other until an administrator sets the consents again: `reason` says why, and is null for a turn
+ * that found the database busy and stopped nothing.
+ */
+const GIVEN_UP =
+  "automation_halted=CASE WHEN turn_cause IS NULL THEN automation_halted ELSE ? END,turn_cause=NULL,handover=NULL";
 const closeTurn = (db: D1Database, row: ReplicaRow, at: string) =>
   db
     .prepare(
@@ -1006,10 +1064,13 @@ async function advance(
     }
     case "switching": {
       const order = await env.DB.prepare(
-        "SELECT result_status FROM lifecycle_orders WHERE operation=?",
+        "SELECT result_status,result_reason FROM lifecycle_orders WHERE operation=?",
       )
         .bind(row.turn)
-        .first<{ result_status: string | null }>();
+        .first<{
+          result_status: string | null;
+          result_reason: string | null;
+        }>();
       const lost = !alive(row.primary_node_id) || !alive(row.standby_node_id);
       // The sleep of this turn and no earlier one: the primary names the order that holds it.
       if (
@@ -1049,10 +1110,17 @@ async function advance(
       ) {
         // Nothing was promoted: the order ends, and the primary serves again. Its commits waited all
         // along, so the replica is still synchronous, at a new epoch that no word of this turn has.
+        const reason = lost
+          ? "node_lost"
+          : order?.result_status !== "failed"
+            ? "switchover_timeout"
+            : order.result_reason === "power_busy"
+              ? null
+              : (order.result_reason ?? "unproven");
         const results = await env.DB.batch([
           env.DB.prepare(
-            "UPDATE database_replicas SET status='synchronous',epoch=epoch+1,status_since=? WHERE operation=? AND status='switching' AND epoch=? AND turn=?",
-          ).bind(iso(now), row.operation, row.epoch, row.turn),
+            `UPDATE database_replicas SET status='synchronous',epoch=epoch+1,status_since=?,${GIVEN_UP} WHERE operation=? AND status='switching' AND epoch=? AND turn=?`,
+          ).bind(iso(now), reason, row.operation, row.epoch, row.turn),
           closeTurn(env.DB, row, iso(now)),
         ]);
         await hintBoth(env, row);
@@ -1085,8 +1153,8 @@ async function advance(
         const at = iso(now);
         const results = await env.DB.batch([
           env.DB.prepare(
-            "UPDATE database_replicas SET status='degraded',epoch=epoch+1,status_since=? WHERE operation=? AND status='promoting' AND epoch=?",
-          ).bind(at, row.operation, row.epoch),
+            `UPDATE database_replicas SET status='degraded',epoch=epoch+1,status_since=?,${GIVEN_UP} WHERE operation=? AND status='promoting' AND epoch=?`,
+          ).bind(at, follows.refusal, row.operation, row.epoch),
           closeTurn(env.DB, row, at),
         ]);
         await hintBoth(env, row);
@@ -1163,6 +1231,7 @@ export async function progressReplicas(
           replication: observed.replication ?? null,
           proven_sleep: observed.proven_sleep,
           backup: observed.backup,
+          archive_failing_since: observed.archive.failing_since,
         },
         side = leads ? "primary" : "standby";
       await env.DB.prepare(

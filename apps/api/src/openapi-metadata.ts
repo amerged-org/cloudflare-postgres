@@ -343,6 +343,26 @@ export const routeMetadata: Readonly<Record<string, RouteMetadata>> = {
     "Fail a database over to its standby",
     "admin",
   ),
+  "PUT /v1/databases/{id}/replica/automation": route(
+    "setDatabaseReplicaAutomation",
+    "Set which causes may hand a database over by themselves",
+    "admin",
+  ),
+  "POST /v1/nodes/{id}/handover": route(
+    "scheduleNodeHandover",
+    "Schedule the handover of a node's replicated databases",
+    "admin",
+  ),
+  "GET /v1/nodes/{id}/handover": route(
+    "getNodeHandover",
+    "Read the handover of a node",
+    "admin_read",
+  ),
+  "DELETE /v1/nodes/{id}/handover": route(
+    "cancelNodeHandover",
+    "Cancel the handover of a node",
+    "admin",
+  ),
   "POST /v1/nodes/additions": route(
     "proposeNodeAddition",
     "Propose a provider node addition",

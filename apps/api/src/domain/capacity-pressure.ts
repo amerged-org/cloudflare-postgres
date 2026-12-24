@@ -39,22 +39,12 @@ interface Pressure {
 const ratio = (used: string, total: string) =>
   `CAST(1000000.0*(${used})/NULLIF((${total}),0) AS INTEGER)`;
 
-/**
- * Warnings and clearing use the latest fresh sample, including a new node's first sample.
- * An action needs every minute's measured value above the threshold for
- * the entire persistence window. Gaps or unknown samples cannot establish sustained pressure.
- * Old three-day peaks never enter this query. Existing episodes clear only below their lower
- * threshold, and unknown measurements neither start nor clear one.
- */
-export async function capacityPressureObservations(
+async function pressureReadings(
   db: D1Database,
   regionId: string,
-  raw: string | null,
+  policy: CapacityAlertPolicy,
   now: number,
-): Promise<[Kind, Observation][]> {
-  if (raw === null)
-    return CAPACITY_PRESSURE_KINDS.map((kind) => [kind, { state: "resolved" }]);
-  const policy = CapacityAlertPolicy.parse(JSON.parse(raw));
+): Promise<Pressure[]> {
   const minutes = policy.persistence_seconds / 60;
   const readings = await db
     .prepare(
@@ -92,13 +82,83 @@ export async function capacityPressureObservations(
       minutes,
     )
     .all<Pressure>();
+  return readings.results;
+}
+const RESOURCES = ["ram", "cpu", "data", "metadata"] as const;
+const actionThreshold = (
+  policy: CapacityAlertPolicy,
+  resource: (typeof RESOURCES)[number],
+) =>
+  resource === "metadata"
+    ? policy.metadata_action_threshold_ppm
+    : policy.action_threshold_ppm;
+/** Measured at or above the action threshold in every minute of the window, and now. */
+const sustained = (
+  node: Pressure,
+  resource: (typeof RESOURCES)[number],
+  policy: CapacityAlertPolicy,
+) => {
+  const threshold = actionThreshold(policy, resource),
+    lowest = node[`${resource}_min`],
+    latest = node[resource];
+  return (
+    lowest !== null &&
+    lowest >= threshold &&
+    latest !== null &&
+    latest >= threshold &&
+    node[`${resource}_count`] >= policy.persistence_seconds / 60 + 1
+  );
+};
+
+/**
+ * The nodes of a region that are under sustained pressure by the operator's action thresholds, and
+ * the ones that are known to be below all of them now. A node without a fresh sample is neither.
+ */
+export async function pressuredNodes(
+  db: D1Database,
+  regionId: string,
+  policy: CapacityAlertPolicy,
+  now: number,
+): Promise<{ pressured: string[]; relaxed: string[] }> {
+  const nodes = await pressureReadings(db, regionId, policy, now);
+  return {
+    pressured: nodes
+      .filter((node) => RESOURCES.some((r) => sustained(node, r, policy)))
+      .map((node) => node.id),
+    relaxed: nodes
+      .filter((node) =>
+        RESOURCES.every(
+          (r) => node[r] !== null && node[r] < actionThreshold(policy, r),
+        ),
+      )
+      .map((node) => node.id),
+  };
+}
+
+/**
+ * Warnings and clearing use the latest fresh sample, including a new node's first sample.
+ * An action needs every minute's measured value above the threshold for
+ * the entire persistence window. Gaps or unknown samples cannot establish sustained pressure.
+ * Old three-day peaks never enter this query. Existing episodes clear only below their lower
+ * threshold, and unknown measurements neither start nor clear one.
+ */
+export async function capacityPressureObservations(
+  db: D1Database,
+  regionId: string,
+  raw: string | null,
+  now: number,
+): Promise<[Kind, Observation][]> {
+  if (raw === null)
+    return CAPACITY_PRESSURE_KINDS.map((kind) => [kind, { state: "resolved" }]);
+  const policy = CapacityAlertPolicy.parse(JSON.parse(raw));
+  const readings = await pressureReadings(db, regionId, policy, now);
   const current = await db
     .prepare(
       "SELECT kind,active,payload FROM infrastructure_alerts WHERE region_id=? AND kind IN('regional_node_capacity_warning','regional_node_capacity_action')",
     )
     .bind(regionId)
     .all<{ kind: Kind; active: number; payload: string }>();
-  const nodes = new Map(readings.results.map((node) => [node.id, node]));
+  const nodes = new Map(readings.map((node) => [node.id, node]));
   const lost = new Set(
     (
       await db
@@ -112,24 +172,18 @@ export async function capacityPressureObservations(
   return CAPACITY_PRESSURE_KINDS.map((kind) => {
     const action = kind === "regional_node_capacity_action";
     const pressure: NonNullable<InfraAlert["capacity"]> = [];
-    for (const node of readings.results)
-      for (const resource of ["ram", "cpu", "data", "metadata"] as const) {
-        const threshold =
-          resource === "metadata"
-            ? action
-              ? policy.metadata_action_threshold_ppm
-              : policy.metadata_warning_threshold_ppm
-            : action
-              ? policy.action_threshold_ppm
-              : policy.warning_threshold_ppm;
-        const value = action ? node[`${resource}_min`] : node[resource];
+    for (const node of readings)
+      for (const resource of RESOURCES) {
+        const threshold = action
+            ? actionThreshold(policy, resource)
+            : resource === "metadata"
+              ? policy.metadata_warning_threshold_ppm
+              : policy.warning_threshold_ppm,
+          value = action ? node[`${resource}_min`] : node[resource];
         if (
           value !== null &&
           value >= threshold &&
-          (!action ||
-            (node[resource] !== null &&
-              node[resource]! >= threshold &&
-              node[`${resource}_count`] >= minutes + 1))
+          (!action || sustained(node, resource, policy))
         )
           pressure.push({
             node_id: node.id,
