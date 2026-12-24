@@ -1797,6 +1797,9 @@ mod tests {
             .into_iter()
             .filter(|call| call == &format!("start {id}"))
             .count();
+        // The build holds the database for a moment after `Ready`, and the watch passes over a
+        // database that is held: the service looks again, this test looks once.
+        drop(db.lock.lock().await);
         rig.machine.crash(&id);
         rig.core.watch_pass().await;
         eventually(30, "uncertain cold attempt refused", || {
