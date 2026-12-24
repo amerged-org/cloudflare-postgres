@@ -6,11 +6,15 @@ import {
   FleetRelease,
   FleetReleaseRegistration,
   FleetReleaseSpec,
+  FleetReleaseVersion,
+  ImageVersion,
   RELEASE_FILES,
+  commitReleaseId,
   type HostFile,
   fleetReleaseSpec,
   packagesSha256,
   releaseFileUrl,
+  releaseIsOfCommit,
   releaseObjectKey,
 } from "../src/releases.ts";
 
@@ -357,4 +361,27 @@ it("a release's files are stored under one prefix and served at one path, and th
   expect(() =>
     fleetReleaseSpec("https://api.example.org/path", "v1", registration()),
   ).toThrow();
+});
+
+it("a commit names its release, and the one with a retained package lock for that lock", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567",
+    lock = "fedcba9876543210".repeat(4);
+  expect(commitReleaseId(commit)).toBe("sha-0123456789ab");
+  const retained = commitReleaseId(commit, lock);
+  expect(retained).toBe("sha-0123456789ab-os-fedcba987654");
+  // The name is also a node's image version and the directory of its binaries.
+  expect(FleetReleaseVersion.safeParse(retained).success).toBe(true);
+  expect(ImageVersion.safeParse(retained).success).toBe(true);
+  const release = (id: string) => ({
+    id,
+    os: { package_lock: { sha256: lock } },
+  });
+  expect(releaseIsOfCommit(release("sha-0123456789ab"), commit)).toBe(true);
+  expect(releaseIsOfCommit(release(retained), commit)).toBe(true);
+  expect(
+    releaseIsOfCommit(release("sha-0123456789ab-os-000000000000"), commit),
+  ).toBe(false);
+  expect(releaseIsOfCommit(release(retained), "f".repeat(40))).toBe(false);
+  expect(() => commitReleaseId(commit.slice(1))).toThrow();
+  expect(() => commitReleaseId(commit, "x".repeat(64))).toThrow();
 });

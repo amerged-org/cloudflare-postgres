@@ -231,6 +231,8 @@ struct State {
     loaded: BTreeMap<String, Option<Vec<u8>>>,
     /// The definition each unit runs with: that of its last restart.
     running: BTreeMap<String, Vec<u8>>,
+    /// The digest of the binary the gateway's process runs, once a test has started one.
+    gateway_binary: Option<String>,
     /// `daemon_reload` fails once.
     reload_fails: bool,
     /// `restart_service` fails once, as a job that ends with `failed`.
@@ -512,6 +514,11 @@ impl Local {
     /// Every restart of `unit` fails, as a unit does that cannot start.
     pub fn fail_restarts_of(&self, unit: &str) {
         self.state().restart_fails_for.insert(unit.to_string());
+    }
+    /// The gateway runs the binary that is current now, as systemd started it.
+    pub fn gateway_started(&self) {
+        let digest = crate::update::current_gateway(&self.layout.bin());
+        self.state().gateway_binary = digest;
     }
     /// Restarts of `unit` work again.
     pub fn mend_restarts_of(&self, unit: &str) {
@@ -1610,6 +1617,10 @@ impl Machine for Local {
         Ok(())
     }
 
+    async fn gateway_binary(&self) -> Option<String> {
+        self.state().gateway_binary.clone()
+    }
+
     /// `systemctl start`: a unit that runs stays as it is, and one that cannot start fails.
     async fn start_service(&self, unit: &str) -> Result<(), units::Error> {
         let mut state = self.state();
@@ -1646,6 +1657,9 @@ impl Machine for Local {
         match state.loaded.get(unit).cloned() {
             Some(Some(definition)) => {
                 state.running.insert(unit.to_string(), definition);
+                if unit == crate::service::GATEWAY_UNIT {
+                    state.gateway_binary = crate::update::current_gateway(&self.layout.bin());
+                }
                 Ok(())
             }
             Some(None) => Err(job("masked")),

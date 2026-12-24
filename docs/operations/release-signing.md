@@ -96,8 +96,9 @@ key still does not protect is under "What is and is not protected".
   signature byte for byte, so asking twice with the same facts changes nothing. It does **not** limit
   what one token can have signed: the same token gets a valid signature for different digests under the
   same release id, and the signer cannot tell whether the digests are the build of that commit. What it
-  ties together is the release id and the commit: a token can have `sha-<its own commit>` signed and no
-  other name, with whatever digests it posts, until its `exp` plus the minute of skew. Which content a
+  ties together is the release id and the commit: a token can have `sha-<its own commit>` signed, or that
+  with `-os-` and the first 12 digits of the sha256 of the package lock it posts, and no other name, with
+  whatever digests it posts, until its `exp` plus the minute of skew. Which content a
   release id has is decided where it is registered: the API refuses a second, different spec for a
   registered version (409 for whoever registers second), R2 never overwrites a file of one, and every
   node checks each digest of its release against the signed text. So a leaked token, or any code that
@@ -107,17 +108,20 @@ key still does not protect is under "What is and is not protected".
   registration of a release id stands, the API answers 409 to any later, different one, and the run's
   artifacts stay downloadable for 7 days) keeps such a release from being installable. Trusting the digests is trusting the workflow file on `main`,
   which is the next point.
-- **Who asks.** The job `sign-release` of `.github/workflows/ci.yml`. It `needs: [check, node-image]`,
+- **Who asks.** The job `sign-release` of `.github/workflows/ci.yml`. It `needs: [changes, check, node-image]`,
   so a commit whose tests failed (`check` is the gate of the jobs that test the code: `static`,
   `rust`, which runs `cargo test` and with it the agent's verification tests, `edge-tests`,
   `api-tests`, `other-tests` and `kernel`; a push to `main` runs all of them, only a pull request may
   leave some out, `scripts/ci/scope.ts`) or whose image did not build and boot is never signed; it runs only on a push to `main` of this
   repository (not of a fork), has `id-token: write` and holds no secret and no environment, downloads
-  the artifact of the release that `node-image` built, and runs `scripts/operations/sign-release.ts
-  sign`: it asks GitHub for an identity token for the signer's address (the repository variable
+  the artifact of every release that `node-image` built, one for each package lock, and runs
+  `scripts/operations/sign-release.ts sign-commit`. That fails before anything is signed when a lock has no
+  build, the lock in a build has another sha256 than the lock file of the checked-out commit (the one of
+  `main` too), a build bears another name than its commit and lock, or two builds differ in a binary or a
+  host file. For each release it asks GitHub for an identity token for the signer's address (the repository variable
   `RELEASE_SIGNER_URL`, an origin) as its audience, posts the manifest's facts to the signer and keeps
-  the answer as `release.sig` in the artifact `pgcf-node-signature-<commit sha>-<run attempt>`. It
-  installs dependencies with `--ignore-scripts` and restores no cache that another job wrote. **That
+  the answer in the artifact `pgcf-node-signature-<commit sha>-<run attempt>`, as `release.sig` or, for a
+  retained lock, `os-<lock>/release.sig`. It installs dependencies with `--ignore-scripts` and restores no cache that another job wrote. **That
   does not keep other code away from the token's credential:** with `id-token: write`, the runner's
   `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are in the environment of every
   step of the job (the actions it uses, `toolchain.mjs`, pnpm, the registration script's dry run and
@@ -248,8 +252,8 @@ no step prints one.
    would be signed with a key that its agent does not trust, and every push to `main` is then red at the
    job `sign-release` and nothing reaches a node. The same is true while `RELEASE_SIGNER_URL` is unset
    or the signer is not deployed. Once the cause is fixed, re-run the failed jobs of the run of the
-   commit that carries the real key: the signing job downloads the artifact of the build job by id and
-   does not build again.
+   commit that carries the real key: the signing job downloads the artifacts of the build jobs and does
+   not build again.
 
 5. **Deploy the API of that commit.** Its migrations remove the releases that were registered before
    they were signed as the current manifest version (`0077` without a signature, `0079` before the host
@@ -295,7 +299,7 @@ that has not taken the first release is the case that needs the hand replacement
    (`manifest_invalid`), so do the next two steps without a pause.
 2. Merge. The job `sign-release` signs the new manifest. If the merge came before the deploy of the
    signer, the job is red; deploy the signer and re-run the failed jobs of that run (the job downloads the
-   build's artifact by id and does not build again).
+   builds' artifacts and does not build again).
 3. Deploy the API of the merge commit with its migrations, the migrations and the Worker one after the
    other without a pause. The reason in step 5 of "Setting it up" (the Worker that runs before the
    deploy accepts a registration without checking its signature) holds for the first transition only:

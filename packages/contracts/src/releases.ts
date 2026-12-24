@@ -9,6 +9,37 @@ const Positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 /** An Ed25519 signature of a release manifest: 64 bytes as 128 lowercase hex digits. */
 export const ReleaseSignature = z.string().regex(/^[0-9a-f]{128}$/);
 export const FleetReleaseId = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,95}$/);
+
+/**
+ * The names CI gives the releases of one commit (plan 9.3). `sha-<12 digits of the commit>` is the
+ * commit with the package lock of `main`. `sha-<commit>-os-<12 digits of the lock's sha256>` is the
+ * same software, byte for byte, with a retained package lock: the operating system that nodes
+ * installed earlier still run. Both are whole releases, each built, booted and signed.
+ */
+export function commitReleaseId(
+  commit: string,
+  retainedLockSha256?: string,
+): string {
+  const digits = (value: string, length: number) => {
+    if (!new RegExp(`^[0-9a-f]{${length}}$`).test(value))
+      throw new Error("A release is named by hex digests");
+    return value.slice(0, 12);
+  };
+  const id = `sha-${digits(commit, 40)}`;
+  return retainedLockSha256 === undefined
+    ? id
+    : `${id}-os-${digits(retainedLockSha256, 64)}`;
+}
+/**
+ * Whether `release` bears a name of `commit`, and a name that states a retained lock states the
+ * lock the release pins. The signer signs nothing else for a run of that commit.
+ */
+export const releaseIsOfCommit = (
+  release: { id: string; os: { package_lock: { sha256: string } } },
+  commit: string,
+): boolean =>
+  release.id === commitReleaseId(commit) ||
+  release.id === commitReleaseId(commit, release.os.package_lock.sha256);
 /** The pattern carries the scheme into the JSON Schema, which drops the URL check. */
 const Https = HttpsUrl.regex(/^https:\/\//);
 
@@ -577,9 +608,16 @@ export const FleetRelease = z.strictObject({
   approved_at: z.iso.datetime(),
 });
 export type FleetRelease = z.infer<typeof FleetRelease>;
+/**
+ * Consent to a release whose kernel or packages are not the ones a node runs. Without it such an
+ * assignment is refused: until the maintenance cycle that follows it, the node does not count as
+ * converged and the region refuses what needs a qualified node.
+ */
+const OsChange = z.literal(true).optional();
 export const FleetRegionReleaseUpdate = z.strictObject({
   expected_revision: z.number().int().min(0).max(2147483646),
   release_id: FleetReleaseId,
+  os_change: OsChange,
 });
 export type FleetRegionReleaseUpdate = z.infer<typeof FleetRegionReleaseUpdate>;
 export const FleetRegionReleaseStatus = z.strictObject({
@@ -589,7 +627,45 @@ export const FleetRegionReleaseStatus = z.strictObject({
   updated_at: z.iso.datetime().nullable(),
 });
 /**
- * Where a node stands against its region's release: `converged` when its last hello named the
+ * The release of one node, which takes precedence over its region's (plan 9.3): `release_id` null
+ * is a node that follows its region again, and `expected_region_release_id` the release that is to
+ * mean: a region that has moved on since refuses it. `during_maintenance` admits the assignment while a
+ * maintenance cycle of the node is open, which is only safe when no apt runs on it: the agent
+ * restarts for a release.
+ */
+export const FleetNodeReleaseUpdate = z
+  .strictObject({
+    expected_node_uid: z.uuid(),
+    expected_revision: z.number().int().min(0).max(2147483646),
+    release_id: FleetReleaseId.nullable(),
+    expected_region_release_id: FleetReleaseId.optional(),
+    os_change: OsChange,
+    during_maintenance: z.literal(true).optional(),
+  })
+  .refine(
+    (update) =>
+      (update.release_id === null) ===
+      (update.expected_region_release_id !== undefined),
+    {
+      path: ["expected_region_release_id"],
+      message: "states the region's release exactly when release_id is null",
+    },
+  );
+export type FleetNodeReleaseUpdate = z.infer<typeof FleetNodeReleaseUpdate>;
+/** Revision 0 is a node that never had a release of its own. */
+export const FleetNodeReleaseAssignment = z.strictObject({
+  node_id: NodeId,
+  region_id: RegionId,
+  revision: z.number().int().min(0),
+  release_id: FleetReleaseId.nullable(),
+  region_release_id: FleetReleaseId.nullable(),
+  updated_at: z.iso.datetime().nullable(),
+});
+export type FleetNodeReleaseAssignment = z.infer<
+  typeof FleetNodeReleaseAssignment
+>;
+/**
+ * Where a node stands against its release, its own or its region's: `converged` when its last hello named the
  * release and its link is fresh, `stale` when the link has been silent too long, `pending` when
  * it has not yet reported the release, `fenced` when it was declared lost. It speaks of the
  * binaries; the operating system, which is the kernel, the packages and the host files, is told

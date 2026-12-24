@@ -8,6 +8,7 @@ import {
 import {
   FleetRelease,
   FleetReleaseId,
+  FleetNodeReleaseAssignment,
   FleetNodeReleaseStatus,
   FleetRegionReleaseStatus,
   RELEASE_BINARY_FILES,
@@ -17,6 +18,7 @@ import {
   hostFileObjectKey,
   hostFilesSha256,
   releaseObjectKey,
+  type FleetNodeReleaseUpdate,
   type FleetPinnedFile,
   type FleetRegionReleaseUpdate,
   type FleetReleaseRegistration,
@@ -32,8 +34,12 @@ import { releaseIsSigned } from "./release-signature.ts";
 import {
   coldStorageNativeReleaseIds,
   combineNativeGuard,
+  desiredReleaseSql,
   extendedReleaseAssignmentGuard,
   managedExtensionsAssignmentGuard,
+  nodeRunsOsSql,
+  sameOsSql,
+  type NativeGuard,
 } from "./native-capabilities.ts";
 
 function canonical(value: unknown): string {
@@ -237,6 +243,78 @@ export async function getFleetRegionRelease(
   await requireAdminRead(c);
   return c.json(await readFleetRegionRelease(c.env.DB, regionId), 200);
 }
+/** The formats a region has used, which a release assigned in it has to be qualified for. */
+async function requireAssignableFormats(
+  c: ApiContext,
+  regionId: string,
+  releaseId: string,
+): Promise<NativeGuard> {
+  const native = combineNativeGuard(
+    combineNativeGuard(
+      extendedReleaseAssignmentGuard(c.env, regionId, releaseId),
+      coldStorageNativeReleaseIds(c.env).includes(releaseId)
+        ? { sql: "1=1", bindings: [] }
+        : {
+            sql: "EXISTS(SELECT 1 FROM regions WHERE id=? AND native_cold_storage_required=0)",
+            bindings: [regionId],
+          },
+    ),
+    managedExtensionsAssignmentGuard(c.env, regionId, releaseId),
+  );
+  if (!(await holds(c.env.DB, native)))
+    throw new ApiError(
+      "conflict",
+      "This region has used formats requiring a qualified native release; downgrade is refused",
+      { reason: "not_ready" },
+    );
+  return native;
+}
+const holds = async (db: D1Database, guard: NativeGuard) =>
+  (await db
+    .prepare(`SELECT 1 WHERE ${guard.sql}`)
+    .bind(...guard.bindings)
+    .first()) !== null;
+/** The nodes that a release of the region reaches: alive, and without a release of their own. */
+const followsRegion = `n.region_id=? AND n.lost_at IS NULL AND n.node_uid IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id)
+  AND NOT EXISTS(SELECT 1 FROM fleet_node_releases own WHERE own.node_id=n.id AND own.release_id IS NOT NULL)`;
+/**
+ * Every node that follows the region runs the kernel and the packages of `releaseId`, as it last
+ * said itself: which release the region holds, and whether the node has reached it, does not matter.
+ * A node that has never said hello is being installed from the release the region holds.
+ */
+const regionKeepsOs = (regionId: string, releaseId: string): NativeGuard => ({
+  sql: `NOT EXISTS(SELECT 1 FROM nodes n JOIN fleet_releases next ON next.id=?
+      LEFT JOIN fleet_region_releases f ON f.region_id=n.region_id LEFT JOIN fleet_releases held ON held.id=f.release_id
+    WHERE ${followsRegion} AND CASE WHEN n.os_boot_id IS NOT NULL OR n.reported_release_id IS NOT NULL THEN NOT (${nodeRunsOsSql("n", "next")})
+      ELSE held.id IS NOT NULL AND NOT (${sameOsSql("held", "next")}) END)`,
+  bindings: [releaseId, regionId],
+});
+const inMaintenance = `EXISTS(SELECT 1 FROM lifecycle_orders o
+  WHERE o.node_id=n.id AND o.type='maintenance' AND o.closed_at IS NULL)`;
+/** No node that follows the region has a maintenance cycle open. */
+const regionIsNotInMaintenance = (regionId: string): NativeGuard => ({
+  sql: `NOT EXISTS(SELECT 1 FROM nodes n WHERE ${followsRegion} AND ${inMaintenance})`,
+  bindings: [regionId],
+});
+/** Requires every condition now, with its reason, and returns the guard that repeats them all in the write. */
+async function requireAll(
+  db: D1Database,
+  refusals: readonly [NativeGuard, string][],
+  formats: NativeGuard,
+): Promise<NativeGuard> {
+  let guard = formats;
+  for (const [condition, message] of refusals) {
+    if (!(await holds(db, condition))) return conflict(message);
+    guard = combineNativeGuard(guard, condition);
+  }
+  return guard;
+}
+/**
+ * Gives the region a release, and with it every node that has none of its own. Refused with 409
+ * when such a node runs another kernel or other packages unless the caller states `os_change`, and
+ * while such a node has a maintenance cycle open. Every condition is part of the write.
+ */
 export async function assignFleetRegionRelease(
   c: ApiContext,
   regionId: string,
@@ -257,28 +335,22 @@ export async function assignFleetRegionRelease(
   return withIdempotency(c, {
     replay: read,
     execute: async (lease) => {
-      const native = combineNativeGuard(
-        combineNativeGuard(
-          extendedReleaseAssignmentGuard(c.env, regionId, input.release_id),
-          coldStorageNativeReleaseIds(c.env).includes(input.release_id)
-            ? { sql: "1=1", bindings: [] }
-            : {
-                sql: "EXISTS(SELECT 1 FROM regions WHERE id=? AND native_cold_storage_required=0)",
-                bindings: [regionId],
-              },
-        ),
-        managedExtensionsAssignmentGuard(c.env, regionId, input.release_id),
+      const refusals: [NativeGuard, string][] = [
+        [
+          regionIsNotInMaintenance(regionId),
+          "A maintenance cycle of a node that follows this region is open: its agent restarts for a release, which ends a running package install",
+        ],
+      ];
+      if (input.os_change !== true)
+        refusals.push([
+          regionKeepsOs(regionId, input.release_id),
+          "A node of this region runs another kernel or other packages than this release. Give such a node a release of its own with the lock it runs (PUT /v1/nodes/{id}/release-assignment), or state os_change when its maintenance cycle follows",
+        ]);
+      const native = await requireAll(
+        c.env.DB,
+        refusals,
+        await requireAssignableFormats(c, regionId, input.release_id),
       );
-      if (
-        !(await c.env.DB.prepare(`SELECT 1 WHERE ${native.sql}`)
-          .bind(...native.bindings)
-          .first())
-      )
-        throw new ApiError(
-          "conflict",
-          "This region has used formats requiring a qualified native release; downgrade is refused",
-          { reason: "not_ready" },
-        );
       // Persist qualification and the assignment under the same revision, native controls and
       // idempotent write lease. A refused assignment must leave no new approval behind.
       const assign = {
@@ -335,6 +407,142 @@ export async function assignFleetRegionRelease(
     },
   });
 }
+const nodeAssignmentSelect = `SELECT n.id node_id,n.region_id,n.node_uid,COALESCE(own.revision,0) revision,own.release_id,
+    f.release_id region_release_id,own.updated_at
+  FROM nodes n LEFT JOIN fleet_node_releases own ON own.node_id=n.id
+  LEFT JOIN fleet_region_releases f ON f.region_id=n.region_id WHERE n.id=?`;
+async function readNodeAssignment(db: D1Database, nodeId: string) {
+  const row = await db
+    .prepare(nodeAssignmentSelect)
+    .bind(nodeId)
+    .first<Record<string, unknown>>();
+  if (!row) throw new ApiError("not_found", "Node not found");
+  const { node_uid, ...assignment } = row;
+  return {
+    nodeUid: node_uid as string | null,
+    assignment: FleetNodeReleaseAssignment.parse(assignment),
+  };
+}
+export async function getFleetNodeReleaseAssignment(
+  c: ApiContext,
+  nodeId: string,
+): Promise<Response> {
+  await requireAdminRead(c);
+  return c.json((await readNodeAssignment(c.env.DB, nodeId)).assignment, 200);
+}
+/**
+ * Gives one node a release of its own, or lets it follow its region again. Refused with 409 for a
+ * node that is lost or another one than the caller verified, for a release the region's formats are
+ * not qualified for, for one whose kernel or packages the node does not run unless the caller
+ * states `os_change`, and while a maintenance cycle of the node is open: the agent restarts for a
+ * release, which would end a running apt. Every condition is part of the write.
+ */
+export async function assignFleetNodeRelease(
+  c: ApiContext,
+  nodeId: string,
+  input: FleetNodeReleaseUpdate,
+): Promise<Response> {
+  await requireScope(c, "admin");
+  if (input.release_id !== null) await release(c.env.DB, input.release_id);
+  await readNodeAssignment(c.env.DB, nodeId);
+  const read = async () => {
+    const { assignment } = await readNodeAssignment(c.env.DB, nodeId);
+    if (
+      assignment.revision !== input.expected_revision + 1 ||
+      assignment.release_id !== input.release_id
+    )
+      return conflict("Node release assignment changed");
+    return c.json(assignment, 200);
+  };
+  return withIdempotency(c, {
+    replay: read,
+    execute: async (lease) => {
+      const { nodeUid, assignment } = await readNodeAssignment(
+          c.env.DB,
+          nodeId,
+        ),
+        target = input.release_id ?? assignment.region_release_id;
+      if (target === null)
+        return conflict("The region has no release for the node to follow");
+      if (
+        input.release_id === null &&
+        target !== input.expected_region_release_id
+      )
+        return conflict(
+          "The region has another release than the one the node was to follow",
+        );
+      if (nodeUid !== input.expected_node_uid)
+        return conflict(
+          "An assignment requires the current physical node identity",
+        );
+      const formats = await requireAssignableFormats(
+        c,
+        assignment.region_id,
+        target,
+      );
+      const refusals: [NativeGuard, string][] = [
+        [
+          {
+            sql: `EXISTS(SELECT 1 FROM nodes n WHERE n.id=? AND n.node_uid=? AND n.lost_at IS NULL
+              AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id))`,
+            bindings: [nodeId, input.expected_node_uid],
+          },
+          "A lost or fenced node takes no release",
+        ],
+      ];
+      if (input.during_maintenance !== true)
+        refusals.push([
+          {
+            sql: `NOT EXISTS(SELECT 1 FROM nodes n WHERE n.id=? AND ${inMaintenance})`,
+            bindings: [nodeId],
+          },
+          "A maintenance cycle of the node is open: its agent restarts for a release, which ends a running package install",
+        ]);
+      if (input.os_change !== true)
+        refusals.push([
+          {
+            sql: `EXISTS(SELECT 1 FROM nodes n JOIN fleet_releases next ON next.id=? WHERE n.id=? AND ${nodeRunsOsSql("n", "next")})`,
+            bindings: [target, nodeId],
+          },
+          "The node runs another kernel or other packages than this release. Assign the release of the same commit with the lock the node runs, or state os_change when its maintenance cycle follows",
+        ]);
+      let guard = await requireAll(c.env.DB, refusals, formats);
+      // The region's release can change under a node that is about to follow it.
+      if (input.release_id === null)
+        guard = combineNativeGuard(guard, {
+          sql: "EXISTS(SELECT 1 FROM fleet_region_releases WHERE region_id=? AND release_id=?)",
+          bindings: [assignment.region_id, target],
+        });
+      const [result] = await c.env.DB.batch([
+        c.env.DB.prepare(
+          `INSERT INTO fleet_node_releases(node_id,release_id,revision,updated_at)
+          SELECT ?,?,?,? WHERE COALESCE((SELECT revision FROM fleet_node_releases WHERE node_id=?),0)=?
+            AND (${lease.guard.sql}) AND (${guard.sql})
+          ON CONFLICT(node_id) DO UPDATE SET release_id=excluded.release_id,
+            revision=excluded.revision,updated_at=excluded.updated_at WHERE fleet_node_releases.revision=?`,
+        ).bind(
+          nodeId,
+          input.release_id,
+          input.expected_revision + 1,
+          new Date().toISOString(),
+          nodeId,
+          input.expected_revision,
+          ...lease.guard.bindings,
+          ...guard.bindings,
+          input.expected_revision,
+        ),
+        lease.completeStatement(nodeId, 200, {
+          sql: "changes()=1",
+          bindings: [],
+        }),
+      ]);
+      if (result!.meta.changes !== 1)
+        return conflict("Node release assignment changed");
+      c.executionCtx.waitUntil(hintNode(c.env, nodeId).catch(() => 0));
+      return read();
+    },
+  });
+}
 interface NodeReleaseRow {
   node_id: string;
   region_id: string;
@@ -356,18 +564,18 @@ interface NodeReleaseRow {
 }
 const nodeReleaseSelect = `SELECT n.id node_id,n.region_id,n.node_uid,n.lost_at,n.last_observed_at,n.reported_release_id,n.agent_version,
     n.os_boot_id,n.os_booted_at,n.os_kernel_release,n.os_packages_sha256,n.os_host_files_sha256,
-    f.release_id desired_release_id,r.spec_sha256 desired_spec_sha256,
+    r.id desired_release_id,r.spec_sha256 desired_spec_sha256,
     json_extract(r.spec_json,'$.os.kernel_release') desired_kernel_release,
     json_extract(r.spec_json,'$.os.packages_sha256') desired_packages_sha256,
     json_extract(r.spec_json,'$.os.host_files_sha256') desired_host_files_sha256
-    FROM nodes n LEFT JOIN fleet_region_releases f ON f.region_id=n.region_id LEFT JOIN fleet_releases r ON r.id=f.release_id`;
+    FROM nodes n LEFT JOIN fleet_releases r ON r.id=${desiredReleaseSql("n")}`;
 /** What the fleet knows of a node beyond its row: its release status and what its link reported. */
 export type NodeFleet = {
   status: FleetNodeReleaseStatus;
 } & Pick<NodeInventory, "observation" | "os" | "os_converged">;
 /**
- * Where a node stands against its region's release. A node follows the release of its region:
- * its page names it, and the agent's hello names the release it runs and the operating system
+ * Where a node stands against its release: its own, or its region's when it has none. Its page
+ * names it, and the agent's hello names the release it runs and the operating system
  * it boots. The OS is the release's when the kernel, the installed packages and the host files
  * are: while systemd has still to be told of a host file (a reload, a run of its tool or a
  * restart that failed or is still to come), the node does not report the release's digest, so

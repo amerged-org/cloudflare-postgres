@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { NODE_STALE_MS } from "@pgcf/contracts";
-import { FleetReleaseId } from "@pgcf/contracts/releases";
+import { FleetReleaseId, RELEASE_BINARY_FILES } from "@pgcf/contracts/releases";
 import { ApiError } from "../api-error.ts";
 import type { Env } from "../env.ts";
 
@@ -34,6 +34,34 @@ export function extendedNativeReleaseIds(env: CapabilityEnv): string[] {
 export const needsExtendedStorage = (storageMib: number) =>
   storageMib % 1024 !== 0;
 
+/**
+ * The release a node is to run: the one it was given (`fleet_node_releases`), or else its region's.
+ * Whatever asks what a node should run asks this.
+ */
+export const desiredReleaseSql = (node: string): string =>
+  `COALESCE((SELECT own.release_id FROM fleet_node_releases own WHERE own.node_id=${node}.id),
+    (SELECT region.release_id FROM fleet_region_releases region WHERE region.region_id=${node}.region_id))`;
+/** The node reported the kernel and the packages of the release: no maintenance cycle lies between them. */
+export const nodeRunsOsSql = (node: string, release: string): string =>
+  `COALESCE(${node}.os_kernel_release=json_extract(${release}.spec_json,'$.os.kernel_release')
+    AND ${node}.os_packages_sha256=json_extract(${release}.spec_json,'$.os.packages_sha256'),0)`;
+const sameSql = (a: string, b: string, paths: readonly string[]): string =>
+  paths
+    .map(
+      (path) =>
+        `json_extract(${a}.spec_json,'${path}')=json_extract(${b}.spec_json,'${path}')`,
+    )
+    .join(" AND ");
+/** Two releases of the same kernel and packages. */
+export const sameOsSql = (a: string, b: string): string =>
+  sameSql(a, b, ["$.os.kernel_release", "$.os.packages_sha256"]);
+/** Two releases of the same software: the four binaries and the host files are the same bytes. */
+const sameSoftwareSql = (a: string, b: string): string =>
+  sameSql(a, b, [
+    ...RELEASE_BINARY_FILES.map((file) => `$.binaries."${file}".sha256`),
+    "$.os.host_files_sha256",
+  ]);
+
 /** The effective values are what the node consumes, including a class's inherited storage. */
 export function databaseNeedsExtendedSql(alias: string): string {
   if (!/^[a-z][a-z0-9_]*$/.test(alias))
@@ -56,6 +84,14 @@ export async function databaseNeedsExtended(
 /** Admission uses the signed-hello, freshness and OS facts of fleet status against the immutable
  * signed release. Delivery requires qualified current/assigned binaries but does not require OS
  * convergence: binaries restart before OS maintenance, which itself needs the desired page.
+ *
+ * A node that was given a release goes on reporting the one before until its agent has restarted.
+ * It serves the whole time, so it keeps its capability when both releases are qualified and fit the
+ * operating system it runs. One of them alone proves nothing for the other.
+ *
+ * Between a release with another package lock and the maintenance cycle that installs it, a node
+ * runs the new software on the packages it had. That is a supported combination exactly when a
+ * qualified release of the same software states those packages: CI booted and the key signed it.
  */
 export function extendedNativeGuard(
   env: CapabilityEnv,
@@ -73,24 +109,31 @@ export function extendedNativeGuard(
   // Include every possible placement candidate, even a malformed ready row without enrollment.
   // A never-enrolled, not-ready installation has no serving process to qualify yet.
   const serving = `${live} AND (n.node_uid IS NOT NULL OR n.ready=1)`;
+  // A release fits the node when the node runs its kernel and packages, or those of a qualified
+  // release of the same software.
+  const fits = (release: string) =>
+    `(${nodeRunsOsSql("n", release)} OR EXISTS(SELECT 1 FROM json_each(?) q JOIN fleet_releases s ON s.id=q.value
+        WHERE ${nodeRunsOsSql("n", "s")} AND ${sameSoftwareSql(release, "s")}))`;
   const capable = `(${live} AND n.node_uid IS NOT NULL AND n.public_key IS NOT NULL AND n.os_boot_id IS NOT NULL
-    ${delivery ? "AND EXISTS(SELECT 1 FROM fleet_region_releases f WHERE f.region_id=n.region_id AND f.release_id IN(SELECT value FROM json_each(?)))" : "AND n.ready=1 AND n.last_observed_at>=? AND n.last_observed_at<=? AND EXISTS(SELECT 1 FROM fleet_region_releases f WHERE f.region_id=n.region_id AND f.release_id=n.reported_release_id)"}
+    ${delivery ? "" : "AND n.ready=1 AND n.last_observed_at>=? AND n.last_observed_at<=?"}
+    AND ${desiredReleaseSql("n")} IN(SELECT value FROM json_each(?))
     AND EXISTS(SELECT 1 FROM fleet_releases r WHERE r.id=n.reported_release_id AND r.id IN(SELECT value FROM json_each(?))
       ${
         delivery
           ? ""
-          : `AND n.os_kernel_release=json_extract(r.spec_json,'$.os.kernel_release')
-      AND n.os_packages_sha256=json_extract(r.spec_json,'$.os.packages_sha256')
-      AND n.os_host_files_sha256=json_extract(r.spec_json,'$.os.host_files_sha256')`
+          : `AND n.os_host_files_sha256=json_extract(r.spec_json,'$.os.host_files_sha256')
+      AND ${fits("r")} AND EXISTS(SELECT 1 FROM fleet_releases d WHERE d.id=${desiredReleaseSql("n")} AND ${fits("d")})`
       }))`;
   const bindings = [
     ...(delivery
-      ? [releases]
+      ? []
       : [
           new Date(now - NODE_STALE_MS).toISOString(),
           new Date(now + 5000).toISOString(),
         ]),
     releases,
+    releases,
+    ...(delivery ? [] : [releases, releases]),
   ];
   if (scope.nodeId !== undefined)
     return {

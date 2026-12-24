@@ -206,7 +206,12 @@ it("refuses unsafe downgrades and whole unsafe desired pages while compatible up
     NATIVE_EXTENDED_RESOURCES_RELEASE_IDS: JSON.stringify([qualified.id, next]),
   };
   expect((await assign(bindings)).status).toBe(200);
-  expect((await createSmall(f, bindings)).status).toBe(409);
+  // The release the node still runs has to be qualified beside the assigned one.
+  const assignedOnly = {
+    NATIVE_EXTENDED_RESOURCES_RELEASE_IDS: JSON.stringify([next]),
+  };
+  expect((await createSmall(f, assignedOnly)).status).toBe(409);
+  expect((await createSmall(f, bindings)).status).toBe(202);
   // The currently running qualified release can receive the update even before reporting again.
   await setNodePolicy(f);
   await env.DB.prepare(
@@ -218,7 +223,9 @@ it("refuses unsafe downgrades and whole unsafe desired pages while compatible up
   expect(upgrade.status).toBe(200);
   expect(await upgrade.json()).toMatchObject({
     release: { id: next },
-    databases: [expect.objectContaining({ id })],
+    databases: expect.arrayContaining([
+      expect.objectContaining({ id }),
+    ]) as unknown,
   });
   // An unexpected incompatible process cannot receive a list with restrictions silently dropped.
   await env.DB.prepare(

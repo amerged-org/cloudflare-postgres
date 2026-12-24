@@ -38,13 +38,13 @@ test("the signing job holds no secret: it proves itself to the signer with its r
   assert.doesNotMatch(job, /GH_TOKEN|github\.token/);
   // A commit whose `check` job failed (cargo test runs the agent's signature tests there) is not
   // signed, and neither is one whose image did not build and boot.
-  assert.match(job, /^ {4}needs: \[check, node-image\]$/m);
+  assert.match(job, /^ {4}needs: \[changes, check, node-image\]$/m);
   assert.match(
     job,
     /^ {4}if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' && !github\.event\.repository\.fork$/m,
   );
-  // The checkout and the identity token, and nothing else: the download of this run's artifact by
-  // id takes no token of the job (the step names no `github-token`), so it needs no `actions: read`.
+  // The checkout and the identity token, and nothing else: the download of this run's artifacts
+  // takes no token of the job (the step names no `github-token`), so it needs no `actions: read`.
   assert.match(
     job,
     /^ {4}permissions:\n {6}contents: read\n {6}id-token: write\n {4}steps:/m,
@@ -59,9 +59,9 @@ test("the signing job holds no secret: it proves itself to the signer with its r
   const step = job.slice(job.indexOf("- name: Sign the release"));
   assert.match(
     step,
-    /^ {8}env:\n {10}RELEASE_SIGNER_URL: \$\{\{ vars\.RELEASE_SIGNER_URL \}\}\n {8}run: \|\n/m,
+    /^ {8}env:\n {10}RELEASE_SIGNER_URL: \$\{\{ vars\.RELEASE_SIGNER_URL \}\}\n {10}PACKAGE_LOCKS: \$\{\{ needs\.changes\.outputs\.package_locks \}\}\n {8}run: \|\n/m,
   );
-  assert.match(step, /node scripts\/operations\/sign-release\.ts sign /);
+  assert.match(step, /node scripts\/operations\/sign-release\.ts sign-commit /);
   // No dependency runs a script while the job holds the credential for the token, and the install
   // is before the step that signs.
   assert.match(job, /pnpm install --frozen-lockfile --ignore-scripts$/m);
@@ -107,13 +107,18 @@ test("only two jobs may request an identity token, and the one that is not the s
   const build = code(jobs["node-image"]!);
   assert.doesNotMatch(build, /sign-release\.ts sign|RELEASE_SIGNER_URL/);
   assert.doesNotMatch(build, /^ {4}environment:/m);
-  // The signing job takes the release files from the build job's artifact by id, which survives a
-  // re-run of the signing job alone (the artifact's name carries the run attempt).
-  assert.match(build, /^ {4}outputs:\n {6}release_artifact_id: .*artifact-id/m);
+  // The signing job takes the release files of this commit from this run by name, which survives a
+  // re-run of the signing job alone or of one lock's build; sign-release.ts takes each lock's last
+  // attempt and refuses a lock without a build.
+  assert.match(
+    build,
+    /name: pgcf-node-release-\$\{\{ github\.sha \}\}\$\{\{ env\.PGCF_RELEASE_SUFFIX \}\}-\$\{\{ github\.run_attempt \}\}/,
+  );
   assert.match(
     jobs["sign-release"]!,
-    /artifact-ids: \$\{\{ needs\.node-image\.outputs\.release_artifact_id \}\}/,
+    /pattern: pgcf-node-release-\$\{\{ github\.sha \}\}-\*/,
   );
+  assert.doesNotMatch(jobs["sign-release"]!, /run-id:/);
 });
 
 test("what the signer requires of a caller is what this workflow is: the one file, the ref, and the release name of its commit", () => {
@@ -125,8 +130,16 @@ test("what the signer requires of a caller is what this workflow is: the one fil
   assert.match(signer, /"SIGNER_REPOSITORY_ID": "[0-9]+"/);
   assert.match(signer, /"SIGNER_REPOSITORY_OWNER_ID": "[0-9]+"/);
   assert.match(jobs["sign-release"]!, /github\.ref == 'refs\/heads\/main'/);
-  // The signer signs only `sha-<first 12 digits of the commit>`, the name this job's build gives its release.
-  assert.match(jobs["node-image"]!, /--release "sha-\$\{GITHUB_SHA::12\}"/);
+  // The signer signs only `sha-<first 12 digits of the commit>`, with `-os-<first 12 digits of the
+  // lock's sha256>` for a retained package lock: the names this job's builds give their releases.
+  assert.match(
+    jobs["node-image"]!,
+    /--release "sha-\$\{GITHUB_SHA::12\}\$PGCF_RELEASE_SUFFIX"/,
+  );
+  assert.match(
+    jobs["node-image"]!,
+    /PGCF_RELEASE_SUFFIX: \$\{\{ matrix\.package_lock != 'main' && format\('-os-\{0\}', matrix\.package_lock\) \|\| '' \}\}/,
+  );
   // The configuration is tracked, so it holds nothing private: no account, no secret, no zone.
   assert.doesNotMatch(
     signer.replace(/\/\/.*$/gm, ""),
@@ -138,7 +151,7 @@ test("the image that is signed is the image the build kept: its bytes and its su
   // The manifest names the image's compressed and raw sha256 and size. `sign-release.ts` takes the
   // compressed ones from the file it hashes and the raw ones from the build summary, and refuses a
   // summary that does not describe that file, so both have to be in the artifact that
-  // `node-image` keeps and `sign-release` downloads by id, and the build that wrote them is the
+  // `node-image` keeps and `sign-release` downloads, and the build that wrote them is the
   // one whose name the signer ties to the commit.
   const collect = code(jobs["node-image"]!).slice(
     code(jobs["node-image"]!).indexOf("- name: Collect the files"),
@@ -154,7 +167,28 @@ test("the image that is signed is the image the build kept: its bytes and its su
   const signing = code(jobs["sign-release"]!);
   assert.match(
     signing,
-    /sign-release\.ts sign --image-dir "\$release" --binaries "\$release" \\\n\s+--lock "\$release\/packages\.lock\.json"/,
+    /sign-release\.ts sign-commit --commit "\$GITHUB_SHA" --locks "\$PACKAGE_LOCKS" \\\n\s+--artifacts "\$RUNNER_TEMP\/releases" --out "\$RUNNER_TEMP\/signatures"/,
   );
-  assert.match(signing, /path: \$\{\{ runner\.temp \}\}\/release\n/);
+  assert.match(signing, /path: \$\{\{ runner\.temp \}\}\/releases\n/);
+});
+
+test("a commit's software is compiled once and every package lock's image holds those bytes", () => {
+  assert.equal(code(workflow).match(/--bin pgcf-agent --bin/g)?.length, 1);
+  assert.match(code(jobs["node-binaries"]!), /cargo build --release --locked/);
+  const build = code(jobs["node-image"]!);
+  assert.match(build, /^ {4}needs: \[changes, node-binaries\]$/m);
+  assert.match(
+    build,
+    /artifact-ids: \$\{\{ needs\.node-binaries\.outputs\.artifact_id \}\}/,
+  );
+  // Every lock is booted, not only built, and the list is the repository's own.
+  assert.match(
+    build,
+    /package_lock: \$\{\{ fromJSON\(needs\.changes\.outputs\.package_locks\) \}\}/,
+  );
+  assert.match(build, /boot-test\.ts --image/);
+  assert.match(
+    code(jobs["changes"]!),
+    /retained-locks\.ts matrix >> "\$GITHUB_OUTPUT"/,
+  );
 });

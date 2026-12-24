@@ -164,7 +164,9 @@ describe("the link of a node", () => {
     // is not either, nor are the release's with other host files (a file that failed to be
     // written, or one that systemd has not been told of yet); the release's kernel, packages and host files
     // together are.
-    releases.push(await assignRelease(f));
+    releases.push(
+      await assignRelease(f, undefined, undefined, { os_change: true }),
+    );
     expect(await inventory()).toEqual({ os: old, os_converged: false });
     for (const [os, converged] of [
       [nodeOs({ packages_sha256: "e".repeat(64) }), false],

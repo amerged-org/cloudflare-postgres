@@ -18,7 +18,9 @@ import {
   ReleaseSignature,
   FleetRegionReleaseUpdate,
   FleetRegionReleaseStatus,
+  FleetNodeReleaseAssignment,
   FleetNodeReleaseStatus,
+  FleetNodeReleaseUpdate,
 } from "@pgcf/contracts/releases";
 import type { ApiApp } from "../app.ts";
 import type { ApiContext } from "../env.ts";
@@ -29,6 +31,8 @@ import {
   getFleetRegionRelease,
   assignFleetRegionRelease,
   getFleetNodeRelease,
+  getFleetNodeReleaseAssignment,
+  assignFleetNodeRelease,
 } from "../domain/fleet-releases.ts";
 import {
   serveHostFile,
@@ -134,6 +138,8 @@ export function registerFleetReleases(app: ApiApp): void {
       ...common,
       method: "put",
       path: "/v1/regions/{id}/release",
+      description:
+        "Assigns the release of a region: what a node installed from now on runs, and what every node without a release of its own updates to. Refused with 409 when a node that follows the region runs another kernel or other packages than the release, unless `os_change` is true. State it only when the maintenance cycle of that node follows: until then the region refuses what needs a qualified node.",
       request: {
         headers,
         params: z.object({ id: RegionId }),
@@ -166,11 +172,47 @@ export function registerFleetReleases(app: ApiApp): void {
       method: "get",
       path: "/v1/nodes/{id}/release",
       description:
-        "Reports how the node stands against its region's release: whether its last hello named the release (its binaries) and its link is fresh. The operating system, which is the kernel, the packages and the host files, is `os_converged` of the node: a maintenance cycle that installs the packages needs a node that runs the release's binaries, so the two are told apart.",
+        "Reports how the node stands against its release, its own or its region's: whether its last hello named the release (its binaries) and its link is fresh. The operating system, which is the kernel, the packages and the host files, is `os_converged` of the node: a maintenance cycle that installs the packages needs a node that runs the release's binaries, so the two are told apart.",
       request: { params: z.object({ id: NodeId }) },
       responses: responses(FleetNodeReleaseStatus),
     },
     async (c) => getFleetNodeRelease(c, NodeId.parse(c.req.param("id"))),
+  );
+  register(
+    app,
+    {
+      ...common,
+      method: "get",
+      path: "/v1/nodes/{id}/release-assignment",
+      description:
+        "Reads the release the node was given for itself, which is null while it follows its region, and the revision its next assignment has to expect.",
+      request: { params: z.object({ id: NodeId }) },
+      responses: responses(FleetNodeReleaseAssignment),
+    },
+    async (c) =>
+      getFleetNodeReleaseAssignment(c, NodeId.parse(c.req.param("id"))),
+  );
+  register(
+    app,
+    {
+      ...common,
+      method: "put",
+      path: "/v1/nodes/{id}/release-assignment",
+      description:
+        "Gives one node a release of its own, which takes precedence over its region's, or lets it follow the region again (`release_id` null). The other nodes keep theirs. Refused with 409 when the node runs another kernel or other packages than the release: assign the release of the same commit that carries the package lock the node runs, or state `os_change` when the maintenance cycle follows. Also refused while a maintenance cycle of the node is open, unless `during_maintenance` states that no package install runs.",
+      request: {
+        headers,
+        params: z.object({ id: NodeId }),
+        body: body(FleetNodeReleaseUpdate),
+      },
+      responses: responses(FleetNodeReleaseAssignment),
+    },
+    async (c) =>
+      assignFleetNodeRelease(
+        c,
+        NodeId.parse(c.req.param("id")),
+        FleetNodeReleaseUpdate.parse(await c.req.json()),
+      ),
   );
   const octets = {
     "application/octet-stream": {

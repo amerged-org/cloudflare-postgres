@@ -208,6 +208,18 @@ export function raisePins(conf: string, newer: { name: string; version: string }
   });
 }
 
+// mkosi.conf with every pin at the version `lock` holds, which is how the image of a retained lock is
+// asked for: apart from the versions, the definition is the commit's own. A pinned package that the
+// lock does not hold means that the commit needs a package the nodes on that lock do not have.
+export function pinsOfLock(conf: string, lock: PackageLock): string {
+  const locked = new Map([...lock.extra, ...lock.packages].map((entry) => [entry.name, entry.version]));
+  return conf.replace(pinPattern, (_line, indent: string, name: string) => {
+    const version = locked.get(name);
+    if (version === undefined) throw new Error(`the lock holds no ${name}, which mkosi.conf pins`);
+    return `${indent}${name}=${version}`;
+  });
+}
+
 // What GitHub's API says of a release.
 export interface UpstreamRelease {
   tag_name: string;
