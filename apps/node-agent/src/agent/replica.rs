@@ -73,6 +73,8 @@ pub(crate) struct Replica {
     absent_since_ms: Option<i64>,
     /// When a restart (primary) or a start (standby) was last tried and did not succeed.
     tried_ms: Option<i64>,
+    /// When the gateway was last found to be of an earlier release.
+    gateway_ms: Option<i64>,
     switched_ms: i64,
     backing_up: bool,
 }
@@ -99,6 +101,13 @@ fn text(value: &tokio_postgres::Row, index: usize) -> Option<String> {
 async fn scalar(session: &Session, sql: &str) -> Option<String> {
     let rows = session.query(sql, &[]).await.ok()?;
     text(rows.first()?, 0)
+}
+
+/// What a primary waits for before its standby can stream.
+#[derive(Clone, Copy, Default)]
+struct Pending {
+    restart: bool,
+    gateway: bool,
 }
 
 impl<M: Machine> Core<M> {
@@ -191,7 +200,7 @@ impl<M: Machine> Core<M> {
             (None, Some(held)) => held,
             (Some((operation, epoch, synchronous)), held) => match held {
                 Some(held) if held.epoch >= epoch => held,
-                _ => {
+                held => {
                     let next = state::Replication {
                         standby: false,
                         operation,
@@ -199,6 +208,22 @@ impl<M: Machine> Core<M> {
                         synchronous,
                         refused: None,
                     };
+                    // The first part waits for a gateway that knows replication: an older one ends
+                    // its channel over the table that names it, and has no writer of any database.
+                    // Every later gateway of the node is of a release that D1 allowed beside a
+                    // replica, so the part is not asked again.
+                    if held.is_none_or(|held| held.standby) && !self.gateway_is_current(db).await {
+                        return self.observe_primary(
+                            db,
+                            &next,
+                            Pending {
+                                gateway: true,
+                                ..Pending::default()
+                            },
+                            None,
+                            false,
+                        );
+                    }
                     // On disk before PostgreSQL has it, so that a restart in between starts with it.
                     if self
                         .save_state(db, |state| state.replication = Some(next.clone()))
@@ -238,7 +263,11 @@ impl<M: Machine> Core<M> {
             Some("true") => {}
             Some(_) => {
                 drop(session);
-                self.observe_primary(db, &held, true, None, false);
+                let pending = Pending {
+                    restart: true,
+                    ..Pending::default()
+                };
+                self.observe_primary(db, &held, pending, None, false);
                 return self.restart(db, entry).await;
             }
             None => return,
@@ -292,7 +321,7 @@ impl<M: Machine> Core<M> {
         self.observe_primary(
             db,
             &held,
-            false,
+            Pending::default(),
             stream.map(|(streaming, _, _, lag)| (streaming, lag)),
             established,
         );
@@ -380,11 +409,28 @@ impl<M: Machine> Core<M> {
         change(&mut db.view().replica);
     }
 
+    /// Whether the node's gateway is known to run the binary of the agent's release. It is looked
+    /// at again after a while, because the look reads both binaries.
+    async fn gateway_is_current(&self, db: &Db) -> bool {
+        let now = now_ms();
+        let looked = db.view().replica.gateway_ms;
+        if looked.is_some_and(|looked| now - looked < RETRY_MS) {
+            return false;
+        }
+        let running = self.machine.gateway_binary().await;
+        let current = crate::update::current_gateway(&self.layout().bin());
+        let is_current = running.is_some() && running == current;
+        self.set_quietly(db, |replica| {
+            replica.gateway_ms = (!is_current).then_some(now);
+        });
+        is_current
+    }
+
     fn observe_primary(
         &self,
         db: &Db,
         held: &state::Replication,
-        restart_pending: bool,
+        pending: Pending,
         stream: Option<(bool, Option<i64>)>,
         established: bool,
     ) {
@@ -405,7 +451,8 @@ impl<M: Machine> Core<M> {
                 "operation": held.operation,
                 "epoch": held.epoch,
                 "synchronous": established,
-                "restart_pending": restart_pending,
+                "restart_pending": pending.restart,
+                "gateway_pending": pending.gateway,
                 "stream": match stream {
                     Some((true, _)) => "streaming",
                     Some((false, _)) => "catching_up",

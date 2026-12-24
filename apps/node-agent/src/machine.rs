@@ -458,6 +458,10 @@ pub trait Machine: Send + Sync + 'static {
     // ---- updates (plan 9.3)
     /// Restarts one of the image's own services and waits for the job.
     fn restart_service(&self, unit: &str) -> impl Future<Output = Result<(), units::Error>> + Send;
+    /// The sha256 of the binary that the gateway's process runs, which is not the `current` one
+    /// after a release switched the link and the gateway still serves its sessions. `None` while
+    /// no gateway runs: one that starts takes the current binary.
+    fn gateway_binary(&self) -> impl Future<Output = Option<String>> + Send;
     /// Starts one of the image's own services and waits for the job, which one that is up ends at
     /// once.
     fn start_service(&self, unit: &str) -> impl Future<Output = Result<(), units::Error>> + Send;

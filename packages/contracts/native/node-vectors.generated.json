@@ -19947,6 +19947,7 @@
               "epoch": 2,
               "synchronous": true,
               "restart_pending": false,
+              "gateway_pending": false,
               "stream": "absent",
               "absent_since": "2026-10-17T12:00:00.000Z",
               "lag_bytes": null

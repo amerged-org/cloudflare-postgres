@@ -11,7 +11,8 @@
 //
 // The signer keeps no state. Ed25519 signatures are deterministic: the same facts give the same
 // signature byte for byte, and there is nothing to count. That also means that a valid token gets
-// ANY digests signed as the release `sha-<12 digits of its own commit>` until it expires: the
+// ANY digests signed as a release `sha-<12 digits of its own commit>` until it expires (with
+// `-os-<12 digits>` behind it for the package lock among those digests): the
 // signer ties the release id to the commit and cannot know whether the digests are the build of
 // that commit. Which content a release id has is decided where it is registered: the API refuses
 // a second spec for a registered version (409 for whoever registers second) and R2 never
@@ -22,6 +23,7 @@ import {
   RELEASE_SIGN_PATH,
   ReleaseManifestFields,
   bytesToHex,
+  releaseIsOfCommit,
   signedReleaseManifest,
 } from "@pgcf/contracts";
 import {
@@ -203,8 +205,9 @@ export function createSigner(runtime: Runtime) {
     }
     const fields = ReleaseManifestFields.safeParse(value);
     if (!fields.success) throw new Refusal(400, "manifest_invalid");
-    // The build of a commit is named for it: a run signs the release of its own commit only.
-    if (fields.data.id !== `sha-${sha.slice(0, 12)}`)
+    // The builds of a commit are named for it, and one with a retained package lock for that lock
+    // too: a run signs the releases of its own commit only.
+    if (!releaseIsOfCommit(fields.data, sha))
       throw new Refusal(403, "release_not_of_commit");
 
     const key = await signingKey(env);

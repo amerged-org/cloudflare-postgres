@@ -616,6 +616,7 @@ export const NODE_REQUIRED: Record<string, string[]> = {
   "NodeObservationReport.databases[].replication|role=primary": [
     "absent_since",
     "epoch",
+    "gateway_pending",
     "lag_bytes",
     "operation",
     "restart_pending",

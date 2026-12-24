@@ -1506,6 +1506,11 @@ export const NodeReplicationObservation = z.discriminatedUnion("role", [
     synchronous: z.boolean(),
     /** The database must be restarted before it can send WAL (its class runs no WAL sender). */
     restart_pending: z.boolean(),
+    /**
+     * The node's gateway still runs the binary of an earlier release, which may not know
+     * replication. The database has no part in it until a maintenance cycle replaces that gateway.
+     */
+    gateway_pending: z.boolean(),
     stream: z.enum(["streaming", "catching_up", "absent"]),
     /** Since when the standby is away, once that is ten seconds; `stream` says so at once. */
     absent_since: Timestamp.nullable(),

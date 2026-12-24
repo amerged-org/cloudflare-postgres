@@ -84,13 +84,15 @@ node infra/node-image/boot-test.ts --image .local/node-image/out/pgcf-node.raw -
   image across architectures through binfmt (Rosetta or QEMU user mode). An emulated amd64 builder
   does not work: Rosetta lacks `mount_setattr`, which mkosi's sandbox needs.
 
-The CI job `node-image` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml) runs the unit
-tests, builds the four binaries with the pinned Rust toolchain, builds the image and runs the boot
-test with KVM. Compression and checksums are part of the build. After the boot test it collects the
+The CI job `node-binaries` in [.github/workflows/ci.yml](../../.github/workflows/ci.yml) builds the four
+binaries once with the pinned Rust toolchain. The job `node-image` runs once for each package lock, the
+one of the next image and those in `retained-locks` ([software
+releases](../../docs/operations/recovery.md#software-releases)): it builds the image with those binaries
+and runs the boot test with KVM. Compression and checksums are part of the build. After the boot test it collects the
 files a registration takes and runs the registration script's `--dry-run` on them, so a missing file
 or a binary that is not the one in the image fails the job; on a push to `main` it then keeps them for
-7 days as the workflow artifact `pgcf-node-release-<commit sha>-<run attempt>`. The job holds no
-secret, so it uploads nothing to R2 and registers nothing: that is the operator's step
+7 days as the workflow artifact `pgcf-node-release-<commit sha>-<run attempt>`, with `-os-<lock>`
+after the commit for a retained lock. The job holds no secret, so it uploads nothing to R2 and registers nothing: that is the operator's step
 ([Registering a release](#registering-a-release)).
 
 The CI job `advisories` runs `advisories` every day at 05:23 UTC (the workflow's `schedule`) and on a
@@ -102,10 +104,11 @@ report, and a red audit is a notice, not a release gate. Read the step that is r
 
 The job `refresh` runs `refresh` at the same time. When it changed the lock on `main`, `propose-refresh`
 replaces the branch `automation/node-image-refresh`, starts this workflow on it, which builds the image, boots it and
-updates it in place, and opens one issue that the merge closes. Nothing reaches a node by itself: merge the
-branch when its run is green, register the release, and assign it in the same window as each node's
-[maintenance cycle](../../docs/operations/recovery.md#node-maintenance-cycle): until the node has the
-packages, its region refuses new databases of the 500 MB class.
+updates it in place, and opens one issue that the merge closes. The lock it replaces moves to
+`retained-locks`, so software goes on reaching the nodes that run it. Nothing reaches a node by itself: merge
+the branch when its run is green, register the commit's releases, and give each node the new lock in its
+[maintenance cycle](../../docs/operations/recovery.md#node-maintenance-cycle). Remove a retained lock when
+no node runs it.
 
 ## Registering a release
 
@@ -113,7 +116,8 @@ A node installs from, and updates to, a release the operator registered (plan 9.
 is one image build with the four binaries it was built with and the package lock; it is the same for
 every node and every region. Its name is the `--release` of the build, which is also the image
 version of the nodes installed from it: lower-case letters, digits, `.`, `_` and `-`, at most 64
-characters (CI uses `sha-<12 hex digits of the commit>`).
+characters (CI uses `sha-<12 hex digits of the commit>`, with `-os-<12 hex digits of the lock's sha256>`
+for a retained lock).
 
 ### From the CI artifact
 
@@ -122,8 +126,8 @@ release files for 7 days as the workflow artifact `pgcf-node-release-<commit sha
 `pgcf-node.json`, `packages.lock.json`, the four binaries and a `SHA256SUMS` of these seven files.
 The uncompressed image (about 1.7 GB) is not part of it, and no credential is. The job `sign-release`
 (which holds no key and runs only when `check` and `node-image` both passed: it has the signer Worker sign
-that release with the identity token of its run) keeps the signature as the artifact `pgcf-node-signature-<commit sha>-<run attempt>`, one file,
-`release.sig`: [release-signing.md](../../docs/operations/release-signing.md). The release is named
+each release of the commit with the identity token of its run) keeps the signatures as the artifact `pgcf-node-signature-<commit sha>-<run attempt>`:
+`release.sig`, and `os-<lock>/release.sig` for a retained lock: [release-signing.md](../../docs/operations/release-signing.md). The release is named
 `sha-<first 12 hex digits of the commit>`. The artifact belongs to the commit that built it, so the
 package lock comes from the artifact, not from the checkout, and the registration runs from a checkout
 of exactly that commit: it checks the signature with the release key of its checkout
@@ -137,11 +141,14 @@ git switch --detach "$sha"                                   # the registration 
 run=$(gh run list --workflow ci.yml --branch main --event push --commit "$sha" --status success --json databaseId --jq '.[0].databaseId')
 # --pattern extracts each artifact into a directory named after it; a re-run adds one per attempt.
 gh run download "$run" --pattern "pgcf-node-release-$sha-*" --pattern "pgcf-node-signature-$sha-*" --dir .local/node-release
-release=$(ls -d .local/node-release/pgcf-node-release-"$sha"-* | tail -n 1)
+release=$(ls -d .local/node-release/pgcf-node-release-"$sha"-[0-9]* | tail -n 1)
 signature=$(ls -d .local/node-release/pgcf-node-signature-"$sha"-* | tail -n 1)
 (cd "$release" && sha256sum --check SHA256SUMS)   # shasum -a 256 -c SHA256SUMS on macOS
 node scripts/operations/register-node-image.ts --image-dir "$release" --binaries "$release" --lock "$release/packages.lock.json" --signature "$signature/release.sig"
 ```
+
+A retained lock's release is registered the same way from its own artifact: `release` is
+`pgcf-node-release-$sha-os-<lock>-<run attempt>` and the signature `$signature/os-<lock>/release.sig`.
 
 The artifact expires after 7 days. Register within that time, or re-run all jobs of that CI run to
 get a new one. The attempts of one commit are separate builds, and a registered release is never
@@ -876,16 +883,15 @@ and does not start the unit.
   `PGCF_GATEWAY_RESERVE_BYTES` (half of it), `PGCF_GATEWAY_TOTAL_SESSIONS` (the sessions those buffers
   hold at 144 KiB, 2,000 to 24,000) and `PGCF_GATEWAY_HANDSHAKES` (32 for each core, 128 to 1,024);
   it writes the file again with every start of the agent, but the gateway reads it only when it
-  starts, and a release installs its binaries and restarts the gateway before the new agent has
-  rewritten the file: a bigger node's caps are live from the gateway's next restart after that, for
-  example the following release; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
+  starts: a bigger node's caps are live from the gateway's next restart after that; mode 0600) and the encrypted `/var/lib/pgcf/credentials/tunnel-token.cred`,
   then starts `pgcf-gateway` and `pgcf-cloudflared`. It deletes the enrollment seed
   `/var/lib/pgcf/enrollment/seed.json` afterwards.
 - A release the page names (plan 9.3) changes the binaries without a reboot: the agent downloads
   the four into `/var/lib/pgcf/bin/<release>/`, checks their size and sha256, and only then moves
-  `current`. It restarts `pgcf-gateway` if the gateway's binary changed (the gateway is not drained
-  first yet) and exits if its own changed, so that `Restart=always` starts the new one; the
-  databases keep running. The previous release's directory stays, older ones go.
+  `current`, and exits so that `Restart=always` starts the agent of the release; the databases keep
+  running. A gateway whose binary changed goes on serving its sessions until a maintenance cycle has put
+  every database to sleep: then the agent compares the binary of its process with `current` and
+  restarts `pgcf-gateway`. The previous release's directory stays, older ones go.
 - **The units and the agent's binary go together, in one order.** The units and the masks
   (`pgcf-pg@.service`, `pgcf-agent.service`, the `modprobe@` masks) reach a node as host files of a
   release (see above), after the binaries and by the agent that runs the release's own binary, so

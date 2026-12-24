@@ -10,6 +10,7 @@ import { ApiError } from "../api-error.ts";
 import type { Env } from "../env.ts";
 import { hintNode } from "./node-hints.ts";
 import type { AdmissionSqlGuard } from "./admission-mutations.ts";
+import { desiredReleaseSql } from "./native-capabilities.ts";
 
 /**
  * The explicit orders that Cloudflare gives a node for moves, retired generations and maintenance
@@ -170,8 +171,9 @@ async function openNodeMaintenance(
  * (`recordOrderResults`). A cycle that follows a failed one takes over the closure the failed one
  * left. The node is then hinted to pull its page. A cycle that is open is the answer to a repeat.
  * Refused with 409 for a node that is lost or fenced, and for one that does not run the release
- * of its region: the cycle installs that release's packages with the agent the node runs. Refused
- * too while the node has a part in a replica: the reboot of a standby stops its primary's commits.
+ * assigned to it, or to its region if it has none of its own: the cycle installs that release's
+ * packages with the agent the node runs. Refused too while the node has a part in a replica: the
+ * reboot of a standby stops its primary's commits.
  * `complete` ends the caller's idempotency reservation for the operation that answers; its
  * statement joins the batch that writes the cycle.
  */
@@ -184,10 +186,10 @@ export async function startNodeMaintenance(
 ): Promise<NodeMaintenance> {
   const { nodeId } = request;
   const node = await env.DB.prepare(
-    `SELECT n.node_uid,n.lost_at,n.reported_release_id,f.release_id desired_release_id,
+    `SELECT n.node_uid,n.lost_at,n.reported_release_id,${desiredReleaseSql("n")} desired_release_id,
       EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id) fenced,
       EXISTS(${replicatedOn("n")}) replicated
-    FROM nodes n LEFT JOIN fleet_region_releases f ON f.region_id=n.region_id WHERE n.id=?`,
+    FROM nodes n WHERE n.id=?`,
   )
     .bind(nodeId)
     .first<{
@@ -217,7 +219,7 @@ export async function startNodeMaintenance(
   )
     throw new ApiError(
       "conflict",
-      "The node must run the release of its region first: its binaries converge before its packages change",
+      "The node must run the release assigned to it first: its binaries converge before its packages change",
     );
   if (node.replicated === 1)
     throw new ApiError(
@@ -233,8 +235,8 @@ export async function startNodeMaintenance(
         CASE WHEN n.database_placement_closed_at IS NULL THEN ?
           WHEN EXISTS(SELECT 1 FROM lifecycle_orders p WHERE p.node_id=n.id AND p.type='maintenance' AND p.result_status='failed'
             AND p.placement_closed_at=n.database_placement_closed_at) THEN n.database_placement_closed_at END,?
-      FROM nodes n JOIN fleet_region_releases f ON f.region_id=n.region_id
-      WHERE n.id=? AND n.node_uid=? AND n.lost_at IS NULL AND n.reported_release_id=f.release_id
+      FROM nodes n
+      WHERE n.id=? AND n.node_uid=? AND n.lost_at IS NULL AND n.reported_release_id=${desiredReleaseSql("n")}
         AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id)
         AND NOT EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.node_id=n.id AND o.type='maintenance' AND o.closed_at IS NULL)
         AND NOT EXISTS(${replicatedOn("n")}) AND (${authority.sql})`,

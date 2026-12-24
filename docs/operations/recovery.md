@@ -352,7 +352,12 @@ A database that never sleeps can have a standby on another node of its region
 Everything here needs an `admin` API key; `admin_read` reads.
 
 **Before the first one:** the region has two nodes with room for the database, both run a release
-listed in `NATIVE_REPLICATION_RELEASE_IDS`, and the database is awake and has a base backup.
+listed in `NATIVE_REPLICATION_RELEASE_IDS`, and the database is awake and has a base backup. Each node
+has had a [maintenance cycle](#node-maintenance-cycle) since it took its first such release: a gateway
+serves on over a release, and one from before replication carries no stream. If the primary's node still
+runs one, `primary.gateway_pending` is true and the replica stays `building`, without harm to the
+database: remove the replica, run the cycle and start it again.
+
 Starting one restarts the database once, so sessions end and reconnect. From `arming` on, every
 commit waits for the other node.
 
@@ -655,32 +660,118 @@ operator's decision.
    uploads (2026-10-23: 68 databases, until about 13:30), and a wake of a database that is not
    proven yet is refused with `unproven` until then.
 
+## Software releases
+
+Two things on a node change apart from each other (plan 9.3). **Software** is the four binaries and the
+host files: a release brings them to a running node without a reboot, and databases and client sessions
+stay. **The operating system** is the kernel and the Debian packages of the release's package lock: only
+a [maintenance cycle](#node-maintenance-cycle) changes them.
+
+Every push to `main` therefore builds, boots and signs one release for each supported package lock. They
+hold the same binaries and host files:
+
+| Lock | Release | For |
+| --- | --- | --- |
+| `infra/node-image/packages.lock.json` | `sha-<commit>` | New nodes, and nodes that run this lock |
+| `infra/node-image/retained-locks/<lock>.json` | `sha-<commit>-os-<lock>` | Nodes that still run that lock |
+
+`<commit>` and `<lock>` are the first 12 hex digits of the commit and of the lock file's sha256. The
+refresh of the lock keeps the lock it replaces in `retained-locks`. Remove a retained lock as soon as no
+node runs it (`GET /v1/nodes`, `os.packages_sha256`): each one is another image build and boot test of
+every commit, and CI refuses more than four.
+
+**Roll a commit out.** The API key is an `admin` key; the tool reads it from `PGCF_API_KEY` and the API's
+address from `PGCF_API_URL`.
+
+1. Register every release of the commit ([node image README](../../infra/node-image/README.md#registering-a-release)),
+   and add each id to the three `NATIVE_*_RELEASE_IDS` variables of the API Worker, the ones with `-os-`
+   too. The API refuses the assignment of a release that is not listed in a region that uses those formats.
+2. `node scripts/operations/rollout-release.ts plan --commit <40 digits>` reads each node and says which
+   release fits it and what it changes there. It changes nothing.
+3. `node scripts/operations/rollout-release.ts apply --commit <40 digits> --node <id>` gives one node its
+   release (`PUT /v1/nodes/{id}/release-assignment`), waits until the node runs it with its host files,
+   and watches it for a minute. A node that does not come to run it within 10 minutes, or that rebooted
+   or has another kernel or other packages, gets its former release again and the tool stops. Name more
+   nodes to do them one after the other.
+4. `node scripts/operations/rollout-release.ts follow --commit <40 digits> --region <id>` when every node
+   of the region runs the commit: the region's release, which a new node installs, becomes
+   `sha-<commit>`, and the nodes that were given exactly that release follow the region again. A node on
+   a retained lock keeps its own release until its maintenance cycle.
+
+**What the API refuses with 409.** Each condition is part of the write, so nothing slips in between a
+check and the assignment.
+
+- A release whose kernel or packages are not the ones the node runs, unless the request states
+  `"os_change": true`. For a region that is asked of every node that follows it, by what the node last
+  reported, whatever the region held before.
+- Any release for a node whose maintenance cycle is open, unless the request for that node states
+  `"during_maintenance": true`. A region with such a node takes no release at all until the cycle ends;
+  a node with a release of its own does not count.
+- A return to the region (`release_id` null) when the region's release is not the
+  `expected_region_release_id` that the request has to state.
+
+The tool never states a consent. So a release with another package lock cannot take the qualification
+for the 500 MB class from a healthy node by accident. While a node changes from one release to the next,
+the region stays open to that class if both are listed and both fit the kernel and packages it runs.
+
+**What the tool does about surprises.** It checks every node before the first write, and each node again
+right before its own. If the assignment, the release, the boot, the kernel or the packages differ from
+the first check, it stops without a write. When the answer to a write is lost, it sends the same request
+with the same idempotency key again, up to four times, and then reads the assignment: the next revision
+with the release asked for means that the write was done. If it cannot tell, it says so and stops, also
+without going back, because the request may still arrive. Read `GET
+/v1/nodes/{id}/release-assignment` after a minute and decide from its `revision` and `release_id`.
+
+**Client sessions.** The agent restarts for every release; sessions, databases and WAL archiving go on. A
+gateway whose binary changed goes on serving, for as long as it takes: the agent cannot know for certain
+that no client is connected at the moment of a restart, so it never restarts the gateway for a release.
+The node's journal has `gateway_switch_waits`. The next maintenance cycle restarts the gateway once every
+database sleeps (`gateway_switched`), and so does a boot. The agents of releases before this one restarted
+the gateway at once, which closes idle sessions with 1012 and gives busy ones ten seconds. The tool stops
+at a release with another gateway unless `--allow-gateway-change` is given: give it only for a node whose
+agent already has this behaviour. It also stops at a changed host file that restarts a unit unless
+`--allow-unit-restarts` is given: such a unit (the Tunnel, the gateway) restarts at once.
+
+**Go back.** A node that fails its trial is given the release it ran before by its name, also when it
+followed its region, because the region may have moved on; `follow` lets it follow the region again. Later,
+run `plan` and `apply` with the commit the node ran before; its release is still registered and the node
+still has its binaries. By hand: `GET /v1/nodes/{id}/release-assignment`, then `PUT` it with
+`expected_node_uid`, the `revision` it answered as `expected_revision`, and the former `release_id`. The
+limits of an older agent are in the [agent's README](../../apps/node-agent/README.md) ("Rolling back to an
+earlier release").
+
+**Before the API goes back.** An API Worker from before migration `0104` does not know the releases of
+single nodes and serves every node its region's release. Before such a rollback, `GET
+/v1/nodes/{id}/release-assignment` of every node must say `release_id` null, or its region's release must
+be the one the node runs. Otherwise the node changes its software at its next page, and a region with a
+release of another package lock is closed to the 500 MB class.
+
 ## Node maintenance cycle
 
 The cycle installs the packages that a release pins (a newer Debian snapshot, a kernel update) on
 one node and reboots it if needed (plan 9.3). Run it one node at a time, in an announced window,
 with the owner's go for a reboot. Starting a cycle requires an `admin` API key; an `admin_read` key reads its state.
 
-Assign a release whose package lock or kernel differs from what the node runs only when the cycle
-follows at once. From the assignment until the cycle is done, `GET /v1/nodes/{id}` says
-`os_converged` false, and the API refuses with 409 (`not_ready`) in that region what needs a
-qualified node: a new database, a resize or a restore with a volume that is not a whole number of
-GiB (the 500 MB class), a role with `membership_options`, a managed extension and a move to cold
-storage. Databases that exist keep working. If the cycle cannot follow, assign the previous release
-again. A release with the same lock and kernel has no such window.
+Software does not need the cycle: it reaches the node ahead of it in the release of the lock the node
+runs ([software releases](#software-releases)). Bring the node to the commit's software that way first,
+so that the cycle changes the packages alone.
 
-A fix of the node agent can therefore reach a node ahead of its cycle: put `packages.lock.json` and
-`mkosi.conf` of the node's release back on `main`, let that push sign its release, and restore the
-refreshed lock with the next pull request (a push to `main` cancels a running one). Before the
-assignment compare the release's `spec.os.kernel_release` and `spec.os.packages_sha256` with the
-node's `os`, and add the release to the `NATIVE_*_RELEASE_IDS` of the API.
+A release whose package lock or kernel differs from what the node runs needs `"os_change": true` in its
+assignment. State it only when the cycle follows. From the assignment until the cycle is done, `GET
+/v1/nodes/{id}` says `os_converged` false. New databases of the 500 MB class and whatever else needs a
+qualified node keep working in this time when the API's `NATIVE_*_RELEASE_IDS` also list the release of
+the same commit with the lock the node still runs. Without one the region refuses them with 409
+(`not_ready`): a new database, a resize or a restore with a volume that is not a whole number of GiB, a
+role with `membership_options`, a managed extension and a move to cold storage. Databases that exist
+keep working. If the cycle cannot follow, assign the previous release again.
 
 The current agent stages the release's verified `.deb` files under their canonical APT cache
 names in its private maintenance directory. It uses that directory as the archive cache and
 keeps `--no-download` enabled for installation.
 
-1. Register the release (`PUT /v1/fleet/releases/{id}`) and assign it to the node's region
-   (`PUT /v1/regions/{id}/release`). Wait until `GET /v1/nodes/{id}/release` says `converged`:
+1. Register the release (`PUT /v1/fleet/releases/{id}`) and assign it to the node (`PUT
+   /v1/nodes/{id}/release-assignment` with `"os_change": true`), or to its region (`PUT
+   /v1/regions/{id}/release`) when no other node of the region follows it. Wait until `GET /v1/nodes/{id}/release` says `converged`:
    the node installs the packages with the agent of the release, and the route refuses a node
    that runs another release with 409.
 2. Verify the node's UID, then submit `POST /v1/nodes/{id}/maintenance` with a persistent
@@ -734,8 +825,8 @@ credentials: the agent applies them before it takes the order, and that includes
 come up. Such a node still answers [probes](#looking-at-a-node) and takes a release with its host
 files, both over the agent's own link and not through the Tunnel, each within a few minutes. Read the
 lines of `pgcf-cloudflared.service` in the journal and repair its unit with a release that has the
-same package lock; no apt is running in this state, so step 2 does not forbid the assignment (read
-in the code, not exercised). Debian keeps the previous kernel; a bad kernel is recovered from the
+same package lock; no apt is running in this state, so step 2 does not forbid the assignment, which
+has to state `"during_maintenance": true` (read in the code, not exercised). Debian keeps the previous kernel; a bad kernel is recovered from the
 boot menu over VNC or with a one-shot GRUB entry (plan 9.3).
 
 ## The agent does not come back after a release
@@ -760,9 +851,9 @@ that the maintenance cycle has not installed yet), or the new binary needs a uni
    `systemctl daemon-reload`, `systemctl restart pgcf-agent`.
 3. Without a shell, restart the instance from the Contabo panel or its API: a restart, never a
    reinstall (the volumes stay). A boot empties `/run`, so the node runs the unit of the image.
-4. The restarted agent reads the page of the region's release, which is the one that broke the
-   node, and writes the new unit to `/run` again. Before the restart, assign the region the
-   release it had before (`PUT /v1/regions/{id}/release`), so that the page the agent reads is
+4. The restarted agent reads the page of its release, which is the one that broke the
+   node, and writes the new unit to `/run` again. Before the restart, assign the node the
+   release it had before (`PUT /v1/nodes/{id}/release-assignment`), so that the page the agent reads is
    that release's: the agent installs its binaries and writes its files, and the node is back on
    what it had. A release that could not start must not stay assigned.
 5. Fix the release (a unit that starts under the previous one, or two releases) and register it

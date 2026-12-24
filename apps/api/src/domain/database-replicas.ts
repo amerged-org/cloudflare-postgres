@@ -155,6 +155,7 @@ export interface DatabaseReplica {
     absent_since: string | null;
     lag_bytes: number | null;
     restart_pending: boolean | null;
+    gateway_pending: boolean | null;
     received_at: string;
   } | null;
   standby: {
@@ -197,6 +198,7 @@ function view(row: ReplicaRow): DatabaseReplica {
             absent_since: leads?.absent_since ?? null,
             lag_bytes: leads?.lag_bytes ?? null,
             restart_pending: leads?.restart_pending ?? null,
+            gateway_pending: leads?.gateway_pending ?? null,
             received_at: row.primary_at!,
           },
     standby:

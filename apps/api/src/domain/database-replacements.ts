@@ -15,6 +15,7 @@ import { deleteUnpinnedArchiveKeys } from "./archive-retention-claims.ts";
 import {
   combineNativeGuard,
   databaseNeedsExtended,
+  desiredReleaseSql,
   requireExtendedNative,
   requireManagedExtensionsNative,
 } from "./native-capabilities.ts";
@@ -96,8 +97,8 @@ export async function replacementCapable(
 ) {
   return !!(await db
     .prepare(
-      `SELECT 1 FROM nodes n JOIN fleet_region_releases f ON f.region_id=n.region_id
- WHERE n.id=? AND n.reported_release_id=f.release_id AND n.lost_at IS NULL
+      `SELECT 1 FROM nodes n
+ WHERE n.id=? AND n.reported_release_id=${desiredReleaseSql("n")} AND n.lost_at IS NULL
  ${requireFreshSample ? "AND n.ready=1 AND n.last_observed_at>=? AND n.last_observed_at<=?" : ""}
  AND n.restore_in_place_capable=1
  AND NOT EXISTS(SELECT 1 FROM node_losses WHERE node_id=n.id)`,

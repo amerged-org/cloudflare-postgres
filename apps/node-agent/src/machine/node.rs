@@ -693,6 +693,14 @@ impl Machine for Node {
         self.units.start_service(unit, true).await
     }
 
+    async fn gateway_binary(&self) -> Option<String> {
+        let pid = self.units.raw(crate::service::GATEWAY_UNIT).await.ok()?;
+        let process = std::path::PathBuf::from(format!("/proc/{}", pid.main_pid?));
+        tokio::task::spawn_blocking(move || crate::update::running_gateway(&process))
+            .await
+            .ok()?
+    }
+
     async fn start_service(&self, unit: &str) -> Result<(), units::Error> {
         self.units.start_service(unit, false).await
     }

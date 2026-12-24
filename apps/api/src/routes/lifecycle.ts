@@ -125,6 +125,12 @@ const DatabaseReplica = z
         absent_since: Timestamp.nullable(),
         lag_bytes: z.number().int().min(0).nullable(),
         restart_pending: z.boolean().nullable(),
+        gateway_pending: z
+          .boolean()
+          .nullable()
+          .describe(
+            "The primary's node still runs the gateway of an earlier release, and the standby cannot stream: remove the replica, run a maintenance cycle of the node and start it again.",
+          ),
         received_at: Timestamp,
       })
       .nullable()

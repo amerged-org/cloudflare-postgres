@@ -405,8 +405,18 @@ export const routeMetadata: Readonly<Record<string, RouteMetadata>> = {
   ),
   "GET /v1/nodes/{id}/release": route(
     "getNodeFleetRelease",
-    "Read how a node stands against its region's release",
+    "Read how a node stands against its release",
     "admin_read",
+  ),
+  "GET /v1/nodes/{id}/release-assignment": route(
+    "getNodeReleaseAssignment",
+    "Read the release assigned to one node",
+    "admin_read",
+  ),
+  "PUT /v1/nodes/{id}/release-assignment": route(
+    "assignNodeRelease",
+    "Assign a release to one node",
+    "admin",
   ),
   "GET /v1/resource-profiles/{id}/rollout": route(
     "getResourceProfileRollout",

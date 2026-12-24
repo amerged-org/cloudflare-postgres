@@ -1889,6 +1889,7 @@ const cases: Record<keyof typeof nodeSchemas, Case[]> = {
         replication: {
           ...primaryPart,
           restart_pending: false,
+          gateway_pending: false,
           stream: "absent",
           absent_since: now,
           lag_bytes: null,

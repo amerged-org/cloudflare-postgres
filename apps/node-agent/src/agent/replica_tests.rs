@@ -102,11 +102,24 @@ async fn count(rig: &Rig, id: &str) -> i64 {
         .get(0)
 }
 
+/// The node's current release, whose gateway only runs once it is started.
+fn release(rig: &Rig, id: &str) {
+    let bin = rig.machine.layout().bin();
+    std::fs::create_dir_all(bin.join(id)).unwrap();
+    std::fs::write(bin.join(id).join(crate::update::GATEWAY), id).unwrap();
+    let _ = std::fs::remove_file(bin.join("current"));
+    std::os::unix::fs::symlink(bin.join(id), bin.join("current")).unwrap();
+}
+
 impl Pair {
     /// Two nodes that reach the same archive, and a database on the first.
     async fn new(label: &str) -> Option<Self> {
         let a = Rig::new(&format!("{label}-a")).await?;
         let b = Rig::new(&format!("{label}-b")).await?;
+        for rig in [&a, &b] {
+            release(rig, "r1");
+            rig.machine.gateway_started();
+        }
         let objects = a.fixture.store_directory().join("objects");
         std::fs::create_dir_all(&objects).unwrap();
         std::os::unix::fs::symlink(&objects, b.fixture.store_directory().join("objects")).unwrap();
@@ -580,6 +593,43 @@ async fn a_standby_streams_through_the_real_gateway_and_over_its_restart() {
     ready(&pair.b.core.db(&id), "the promotion").await;
     assert_eq!(count(&pair.b, &id).await, 20_003);
     edge.abort();
+}
+
+/// A gateway serves on over a release, and one from before replication would end its channel over a
+/// table that names a part: every database of the node would lose its writer. So the first part
+/// waits for the release's own gateway, and says so. A gateway that a later release leaves running
+/// knows replication and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_takes_no_part_while_the_gateway_of_an_earlier_release_runs() {
+    let Some(pair) = Pair::new("ha-old-gateway").await else {
+        return;
+    };
+    let (rig, id) = (&pair.a, &pair.id);
+    release(rig, "r2");
+    let mut primary = pair.primary.clone();
+    primary["replication"] = primary_part(1, false);
+    apply(rig, &primary, vec![]).await;
+    let told = || rig.core.gateway.get(id).unwrap().replication.is_some();
+    eventually(30, "the primary to say what it waits for", || {
+        part(rig, id)["gateway_pending"] == true
+    })
+    .await;
+    assert!(!told());
+    assert!(rig.core.db(id).state().unwrap().replication.is_none());
+    assert_eq!(rig.core.db(id).phase(), Phase::Ready);
+
+    rig.machine.gateway_started();
+    eventually(90, "the part once the gateway is replaced", || {
+        part(rig, id)["gateway_pending"] == false && told()
+    })
+    .await;
+    release(rig, "r3");
+    primary["replication"] = primary_part(2, false);
+    apply(rig, &primary, vec![]).await;
+    eventually(30, "the next epoch beside the gateway of r2", || {
+        part(rig, id)["epoch"] == 2 && part(rig, id)["gateway_pending"] == false && told()
+    })
+    .await;
 }
 
 /// Each release restarts the agent. Both parts are taken up as they run, neither is served, slept

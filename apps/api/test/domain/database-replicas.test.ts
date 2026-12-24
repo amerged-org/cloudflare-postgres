@@ -130,6 +130,7 @@ async function pair() {
             lag_bytes: 0,
             absent_since: null,
             restart_pending: false,
+            gateway_pending: false,
             ...part,
           },
           ...(extra.state === undefined ? READY : {}),

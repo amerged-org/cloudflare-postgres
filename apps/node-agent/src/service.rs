@@ -53,6 +53,8 @@ const DATA_EVENT_POSTS_AT_ONCE: usize = 8;
 
 /// The node's Tunnel, the only way in for clients and the operator shell.
 const TUNNEL_UNIT: &str = "pgcf-cloudflared.service";
+/// The gateway, whose process holds the clients' sessions.
+pub(crate) const GATEWAY_UNIT: &str = "pgcf-gateway.service";
 
 /// How often each loop runs. The defaults are the plan's (4.3, 4.9); tests shorten them.
 #[derive(Clone, Debug)]
@@ -1187,10 +1189,13 @@ impl<M: Machine> Service<M> {
         }
     }
 
-    /// Installs the release's binaries and restarts the gateway if its binary changed. The switch
-    /// facts let the caller order the host files and agent restart. The databases keep running:
-    /// they are units of their own. A release that the key did not sign is not touched: the node
-    /// keeps what it runs.
+    /// Installs the release's binaries. The switch facts let the caller order the host files and the
+    /// agent's restart. The databases keep running: they are units of their own. So does the
+    /// gateway when its binary changed, with every session it holds: the agent cannot tell that it
+    /// holds none, because a client can come between a count and the restart, so it does not try.
+    /// The current binary is taken by the next gateway that starts, at the latest by the one of a
+    /// maintenance cycle (`maintenance`). A release that the key did not sign is not touched: the
+    /// node keeps what it runs.
     async fn install(
         &self,
         release: &update::Release,
@@ -1219,14 +1224,20 @@ impl<M: Machine> Service<M> {
             }
         };
         crate::timing::emit_event(json!({"event": "release_installed", "release": release.id}));
-        if switched.gateway
-            && let Err(error) = self.machine.restart_service("pgcf-gateway.service").await
-        {
+        if switched.gateway && self.gateway_is_old().await == Some(true) {
             crate::timing::emit_event(json!({
-                "event": "gateway_not_restarted", "class": crate::diagnostics::error_code(&error.into()),
+                "event": "gateway_switch_waits", "release": release.id,
             }));
         }
         Some(switched)
+    }
+
+    /// Whether the gateway that runs was started from another binary than the current one; `None`
+    /// when none runs or it cannot be told.
+    async fn gateway_is_old(&self) -> Option<bool> {
+        let running = self.machine.gateway_binary().await?;
+        let current = update::current_gateway(&self.machine.layout().bin())?;
+        Some(current != running)
     }
 
     /// Writes the release's host files (`hostfiles`, plan 9.3) once the binaries are in place and
@@ -1486,6 +1497,19 @@ impl<M: Machine> Service<M> {
         loop {
             self.core.slept_signal.notified().await;
             for operation in self.core.take_slept() {
+                // The operator asked for this interruption, placement is closed and every database
+                // sleeps: the one moment at which the agent itself replaces an old gateway. Its
+                // socket is systemd's, so a client that comes meanwhile waits in it.
+                if self.gateway_is_old().await == Some(true) {
+                    crate::timing::emit_event(
+                        match self.machine.restart_service(GATEWAY_UNIT).await {
+                            Ok(()) => json!({"event": "gateway_switched"}),
+                            Err(error) => json!({
+                                "event": "gateway_not_restarted", "class": crate::diagnostics::error_code(&error.into()),
+                            }),
+                        },
+                    );
+                }
                 let outcome = self.cycle().await;
                 // A cycle that failed may have installed part of the set or all of it before the
                 // reboot failed: only the boot of a node that reboots says what it holds.
@@ -3472,6 +3496,7 @@ mod tests {
         }
         let _ = std::fs::remove_file(bin.join("current"));
         std::os::unix::fs::symlink(bin.join(id), bin.join("current")).unwrap();
+        machine.gateway_started();
     }
     /// A key pair for the signatures of a test; nothing of the private half is kept.
     fn throwaway_key() -> ring::signature::Ed25519KeyPair {
@@ -3947,13 +3972,7 @@ mod tests {
                 bytes
             );
         }
-        // The gateway restarts, the agent asks for its own restart, and the old release stays.
-        eventually(10, "the gateway to restart", || {
-            machine
-                .calls()
-                .contains(&"restart pgcf-gateway.service".to_string())
-        })
-        .await;
+        // The agent asks for its own restart, and the old release stays. The gateway goes on.
         tokio::time::timeout(Duration::from_secs(10), service.restart_requested())
             .await
             .expect("the agent asks to be restarted");
@@ -3962,10 +3981,80 @@ mod tests {
             machine
                 .calls()
                 .iter()
-                .all(|call| !call.contains("cloudflared")),
+                .all(|call| !call.contains("cloudflared") && !call.contains("gateway")),
             "{:?}",
             machine.calls()
         );
+        service.stop();
+    }
+
+    /// A release with another gateway ends no session. Whether the gateway holds one cannot be known
+    /// in time (it may not answer its agent, its table may still be empty, a client can come after
+    /// the count), so it goes on with a client, without one and while it is silent, across the
+    /// agent's own restart. The maintenance cycle restarts it, once, when every database sleeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_gateway_of_an_earlier_release_serves_on_until_a_maintenance_cycle_replaces_it() {
+        let Some((machine, _fixture, _root)) =
+            site("switch", &|root| root.join("r/agent/archive.sock"))
+        else {
+            return;
+        };
+        runs(&machine, "r0", &same(b"old"));
+        machine.set_packages(&[("bash", "5.2")]);
+        let cloud = Cloud::start().await;
+        cloud.with(|inner| inner.release = None);
+        let base = tempdir();
+        let restarts = || {
+            machine
+                .calls()
+                .iter()
+                .filter(|call| *call == "restart pgcf-gateway.service")
+                .count()
+        };
+        let service = serve(&machine, &cloud, &base).await;
+        let gateway = FakeGateway::connect(&machine.layout().gateway_socket()).await;
+        gateway.sessions.lock().unwrap().connections = 1;
+        let mut files = same(b"old");
+        files[0].1 = b"new agent";
+        files[1].1 = b"new gateway";
+        let release = release_of(&cloud, "r1", &files, BASH_LOCK.as_bytes());
+        cloud.with(|inner| inner.release = Some(release));
+        cloud.push(json!({"type": "desired"}));
+        within(
+            30,
+            "the agent to ask for its restart",
+            service.restart_requested(),
+        )
+        .await;
+        service.stop();
+        drop((service, gateway));
+
+        // The agent of the release finds the gateway silent, then without a client.
+        let service = serve(&machine, &cloud, &base).await;
+        cloud.push(json!({"type": "desired"}));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let gateway = FakeGateway::connect(&machine.layout().gateway_socket()).await;
+        cloud.push(json!({"type": "desired"}));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(service.gateway_is_old().await, Some(true));
+        assert_eq!(restarts(), 0);
+
+        let operation = "op_gggggggggggggggggggg";
+        cloud.with(|inner| {
+            inner.orders = vec![json!({"type": "maintenance", "operation": operation})]
+        });
+        cloud.push(json!({"type": "desired"}));
+        eventually(60, "the order to be done", || {
+            cloud
+                .acknowledged("/node/v1/observations")
+                .iter()
+                .flat_map(|report| report["orders"].as_array().cloned().unwrap_or_default())
+                .any(|order| order["operation"] == operation && order["status"] == "done")
+        })
+        .await;
+        assert_eq!(service.gateway_is_old().await, Some(false));
+        assert_eq!(restarts(), 1);
+        drop(gateway);
         service.stop();
     }
 
@@ -3974,7 +4063,7 @@ mod tests {
     const MASK: &str = "/etc/systemd/system/modprobe@loop.service";
     const AGENT_UNIT: &str = "/usr/lib/systemd/system/pgcf-agent.service";
     const RUNTIME_AGENT_UNIT: &str = "/run/systemd/system/pgcf-agent.service";
-    const GATEWAY_UNIT: &str = "/usr/lib/systemd/system/pgcf-gateway.service";
+    const GATEWAY_FILE: &str = "/usr/lib/systemd/system/pgcf-gateway.service";
     const DATABASE_UNIT: &str = "/usr/lib/systemd/system/pgcf-pg@.service";
     const SYSUSERS: &str = "/usr/lib/sysusers.d/pgcf.conf";
     const TMPFILES: &str = "/usr/lib/tmpfiles.d/pgcf.conf";
@@ -3990,7 +4079,7 @@ mod tests {
             "restart_unit:pgcf-agent.service",
         ),
         (
-            GATEWAY_UNIT,
+            GATEWAY_FILE,
             Some("[Service]\n# gateway 2\n"),
             "0644",
             "restart_unit:pgcf-gateway.service",
@@ -4074,7 +4163,7 @@ mod tests {
             .expect("the agent asks to be restarted");
         // The old agent has installed the binaries and left: it wrote no file of a release whose
         // agent it does not run, and told systemd nothing about them.
-        let before = std::fs::read_to_string(on_disk(&machine, GATEWAY_UNIT)).unwrap();
+        let before = std::fs::read_to_string(on_disk(&machine, GATEWAY_FILE)).unwrap();
         assert_eq!(before, "[Service]\n# pgcf-gateway.service of the image\n");
         assert!(!on_disk(&machine, DATABASE_UNIT).exists());
         assert!(std::fs::symlink_metadata(on_disk(&machine, MASK)).is_err());
@@ -4101,7 +4190,7 @@ mod tests {
             ["daemon-reload", "restart pgcf-gateway.service"]
         );
         for (path, content, mode) in [
-            (GATEWAY_UNIT, "[Service]\n# gateway 2\n", 0o644),
+            (GATEWAY_FILE, "[Service]\n# gateway 2\n", 0o644),
             (DATABASE_UNIT, "[Service]\n# database 2\n", 0o755),
         ] {
             use std::os::unix::fs::PermissionsExt;
@@ -4377,7 +4466,7 @@ mod tests {
         assert_eq!(count("release_signature_invalid"), 0);
         assert!(!machine.layout().host_files().exists());
         assert_eq!(
-            std::fs::read_to_string(on_disk(&machine, GATEWAY_UNIT)).unwrap(),
+            std::fs::read_to_string(on_disk(&machine, GATEWAY_FILE)).unwrap(),
             "[Service]\n# pgcf-gateway.service of the image\n"
         );
         assert!(!systemd_calls(&machine).contains(&"daemon-reload".to_string()));
@@ -4479,7 +4568,7 @@ mod tests {
         assert_eq!(state.restarts, ["pgcf-gateway.service"]);
         assert!(!state.reload);
         assert_eq!(
-            std::fs::read_to_string(on_disk(&machine, GATEWAY_UNIT)).unwrap(),
+            std::fs::read_to_string(on_disk(&machine, GATEWAY_FILE)).unwrap(),
             "[Service]\n# gateway 2\n"
         );
         // Pages that come at once do not repeat it: the wait after a failure has not passed.

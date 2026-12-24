@@ -306,6 +306,14 @@ pub(crate) enum Reconcile {
     Again,
 }
 impl View {
+    /// The node has taken on the part of a primary (`Core::lead`). Only then is the gateway told
+    /// of it: one of a release before replication would end its channel over it.
+    fn leads(&self) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.replication.as_ref())
+            .is_some_and(|part| !part.standby)
+    }
     /// Physical readiness is not a serving grant for a staged cold target. Keep the gateway,
     /// event drains and serving-usage accounting on this same durable boundary.
     pub(super) fn ungranted_cold(&self) -> bool {
@@ -827,7 +835,7 @@ fn table_entry(id: &str, view: &View) -> Option<protocol::Database> {
                 operation,
                 role: Role::Primary { .. },
                 ..
-            }) if writer.is_some() => Some(protocol::Replication {
+            }) if writer.is_some() && view.leads() => Some(protocol::Replication {
                 operation: operation.clone(),
                 storage_generation: entry.storage_generation,
             }),

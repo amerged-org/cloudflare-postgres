@@ -2690,6 +2690,7 @@
                       },
                       "synchronous": { "type": "boolean" },
                       "restart_pending": { "type": "boolean" },
+                      "gateway_pending": { "type": "boolean" },
                       "stream": {
                         "type": "string",
                         "enum": ["streaming", "catching_up", "absent"]
@@ -2717,6 +2718,7 @@
                       "epoch",
                       "synchronous",
                       "restart_pending",
+                      "gateway_pending",
                       "stream",
                       "absent_since",
                       "lag_bytes"
