@@ -410,7 +410,6 @@ async function runHandover(
     });
   if (now > Date.parse(row.not_after) - SWITCH_BOUND_MS)
     return finish(env.DB, row, "expired", null, now);
-  if (now < Date.parse(row.not_before)) return;
   await handOver(
     env,
     {

@@ -19,7 +19,7 @@ import {
   setReplicaAutomation,
 } from "../../src/domain/replica-automation.ts";
 import { refusal, request } from "./fixtures.ts";
-import { cleanup, done, failed } from "./lifecycle-fixture.ts";
+import { addNode, cleanup, done, failed } from "./lifecycle-fixture.ts";
 import { forgetSamples, seedSamples, steady } from "./node-samples.ts";
 import { asleep, pair } from "./replica-fixture.ts";
 
@@ -527,6 +527,18 @@ it("refuses in D1 itself an automatic failover and a switchover without its cons
   await expect(start("switching", "switchover", "handover")).rejects.toThrow(
     "database_replica_automatic",
   );
+  await setReplicaAutomation(f.configured, f.id, {
+    maintenance: true,
+    pressure: true,
+  });
+  const { operation } = await f.window();
+  await run(
+    "UPDATE database_replicas SET automatic_maintenance=0 WHERE database_id=?",
+    f.id,
+  );
+  await expect(
+    start("switching", "switchover", "handover", operation),
+  ).rejects.toThrow("database_replica_automatic");
   await run(
     "UPDATE database_replicas SET automation_halted='power_archive' WHERE database_id=?",
     f.id,
@@ -592,23 +604,37 @@ it("moves a consenting database off a node under sustained pressure, to one that
   await stays("nothing is known of the standby's node");
   await samples(null, low);
   await stays("nothing is known of the primary's node");
+  // A third node of the region is under pressure, or is the only one that is not.
+  const third = await addNode(f.region);
+  await samples(low, low);
+  await seedSamples(third, steady(at, 32, high));
+  await stays("the pressure is on another node");
+  await forgetSamples(third);
+  await samples(high, high);
+  await seedSamples(third, steady(at, 32, low));
+  await stays("only a node without the standby has room");
   await samples(high, low);
   await setReplicaAutomation(f.configured, f.id, {
     maintenance: true,
     pressure: false,
   });
   await stays("no consent for this cause");
+  // Beside one that consents and is halted, and one that is not ready, it is still left alone.
+  const second = await twin(f);
+  const neighbour = (change: string) =>
+    run(`UPDATE database_replicas SET ${change} WHERE database_id=?`, second);
+  await neighbour(`automatic_pressure=1,status_since='${iso(at)}'`);
+  await stays("only its neighbour consents");
   await setReplicaAutomation(f.configured, f.id, {
     maintenance: false,
     pressure: true,
   });
-  const second = await twin(f);
-  await run(
-    "UPDATE database_replicas SET status_since=? WHERE database_id=?",
-    iso(at - 7 * MINUTE),
-    f.id,
+  await neighbour(
+    `status_since='${iso(at - 8 * MINUTE)}',automation_halted='power_archive'`,
   );
-  await f.automate(at);
+  // The halted one is passed over, and still reported.
+  await expect(f.automate(at)).rejects.toThrow("replica_automation_halted");
+  await neighbour("automation_halted=NULL");
   expect(await f.replica()).toMatchObject({
     status: "switching",
     turn: { kind: "switchover", cause: "pressure" },
