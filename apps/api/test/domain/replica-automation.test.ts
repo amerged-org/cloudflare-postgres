@@ -682,47 +682,52 @@ it("stops the handover when a replica is removed or the node is lost under it", 
   expect(await g.status()).toBe("synchronous");
 });
 
-it("starts nothing in a cron whose replica step failed or did not end", async () => {
-  const f = await consenting();
-  await f.window();
-  const broken = (all: () => Promise<never>) => ({
-    ...f.configured,
-    DB: new Proxy(env.DB, {
-      get(target, key) {
-        if (key === "prepare")
-          return (sql: string) =>
-            sql.startsWith(
-              "SELECT operation,completed_at FROM database_replicas",
-            )
-              ? { all }
-              : target.prepare(sql);
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    }),
-  });
-  for (const [all, error_code] of [
-    [() => Promise.reject(new Error("d1_unavailable")), "d1_unavailable"],
-    [() => new Promise<never>(() => {}), "step_timeout"],
-  ] as const) {
-    const ran = await runCron(broken(all), Date.now(), 1500);
-    expect(ran.step_failures).toContainEqual({
-      step: "database_replicas",
-      error_code,
+it(
+  "starts nothing in a cron whose replica step failed or did not end",
+  // Three whole cron runs, one of which waits for a step that never ends.
+  { timeout: 60_000 },
+  async () => {
+    const f = await consenting();
+    await f.window();
+    const broken = (all: () => Promise<never>) => ({
+      ...f.configured,
+      DB: new Proxy(env.DB, {
+        get(target, key) {
+          if (key === "prepare")
+            return (sql: string) =>
+              sql.startsWith(
+                "SELECT operation,completed_at FROM database_replicas",
+              )
+                ? { all }
+                : target.prepare(sql);
+          const value: unknown = Reflect.get(target, key);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
     });
-    expect(ran.step_ms).toHaveProperty("replica_automation");
-    expect(await f.status()).toBe("synchronous");
-    expect(await f.orders(f.node)).toEqual([]);
-  }
-  // A handover that is over still ends, and the next whole run starts what is due.
-  await runReplicaAutomation(f.configured, { start: false });
-  expect((await f.handover()).status).toBe("running");
-  await runCron(f.configured);
-  expect(await f.status()).toBe("switching");
-  await complete(f);
-  await runReplicaAutomation(f.configured, { start: false });
-  expect((await f.handover()).status).toBe("done");
-});
+    for (const [all, error_code] of [
+      [() => Promise.reject(new Error("d1_unavailable")), "d1_unavailable"],
+      [() => new Promise<never>(() => {}), "step_timeout"],
+    ] as const) {
+      const ran = await runCron(broken(all), Date.now(), 1500);
+      expect(ran.step_failures).toContainEqual({
+        step: "database_replicas",
+        error_code,
+      });
+      expect(ran.step_ms).toHaveProperty("replica_automation");
+      expect(await f.status()).toBe("synchronous");
+      expect(await f.orders(f.node)).toEqual([]);
+    }
+    // A handover that is over still ends, and the next whole run starts what is due.
+    await runReplicaAutomation(f.configured, { start: false });
+    expect((await f.handover()).status).toBe("running");
+    await runCron(f.configured);
+    expect(await f.status()).toBe("switching");
+    await complete(f);
+    await runReplicaAutomation(f.configured, { start: false });
+    expect((await f.handover()).status).toBe("done");
+  },
+);
 
 it(
   "goes by the clock of the write, however late that comes",
