@@ -136,6 +136,10 @@ const maintenanceView = (row: MaintenanceRow): NodeMaintenance => ({
   closed_at: row.closed_at,
 });
 
+/** A replica that runs and has its primary or its standby on the node. */
+const replicatedOn = (node: string) =>
+  `SELECT 1 FROM database_replicas r WHERE r.completed_at IS NULL AND ${node}.id IN(r.primary_node_id,r.standby_node_id)`;
+
 /** One maintenance cycle of a node, whether it is open or has ended. */
 export async function readNodeMaintenance(
   db: D1Database,
@@ -166,7 +170,8 @@ async function openNodeMaintenance(
  * (`recordOrderResults`). A cycle that follows a failed one takes over the closure the failed one
  * left. The node is then hinted to pull its page. A cycle that is open is the answer to a repeat.
  * Refused with 409 for a node that is lost or fenced, and for one that does not run the release
- * of its region: the cycle installs that release's packages with the agent the node runs.
+ * of its region: the cycle installs that release's packages with the agent the node runs. Refused
+ * too while the node has a part in a replica: the reboot of a standby stops its primary's commits.
  * `complete` ends the caller's idempotency reservation for the operation that answers; its
  * statement joins the batch that writes the cycle.
  */
@@ -180,7 +185,8 @@ export async function startNodeMaintenance(
   const { nodeId } = request;
   const node = await env.DB.prepare(
     `SELECT n.node_uid,n.lost_at,n.reported_release_id,f.release_id desired_release_id,
-      EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id) fenced
+      EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id) fenced,
+      EXISTS(${replicatedOn("n")}) replicated
     FROM nodes n LEFT JOIN fleet_region_releases f ON f.region_id=n.region_id WHERE n.id=?`,
   )
     .bind(nodeId)
@@ -190,6 +196,7 @@ export async function startNodeMaintenance(
       reported_release_id: string | null;
       desired_release_id: string | null;
       fenced: number;
+      replicated: number;
     }>();
   if (!node) throw new ApiError("not_found", "Node not found");
   if (node.node_uid !== request.nodeUid)
@@ -212,6 +219,11 @@ export async function startNodeMaintenance(
       "conflict",
       "The node must run the release of its region first: its binaries converge before its packages change",
     );
+  if (node.replicated === 1)
+    throw new ApiError(
+      "conflict",
+      "The node has a part in a replica, whose commits its reboot would stop: switch the database over or remove the replica first",
+    );
   const operation = newOperationId(),
     at = new Date(now).toISOString();
   const results = await env.DB.batch([
@@ -224,7 +236,8 @@ export async function startNodeMaintenance(
       FROM nodes n JOIN fleet_region_releases f ON f.region_id=n.region_id
       WHERE n.id=? AND n.node_uid=? AND n.lost_at IS NULL AND n.reported_release_id=f.release_id
         AND NOT EXISTS(SELECT 1 FROM node_losses l WHERE l.node_id=n.id)
-        AND NOT EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.node_id=n.id AND o.type='maintenance' AND o.closed_at IS NULL) AND (${authority.sql})`,
+        AND NOT EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.node_id=n.id AND o.type='maintenance' AND o.closed_at IS NULL)
+        AND NOT EXISTS(${replicatedOn("n")}) AND (${authority.sql})`,
     ).bind(operation, at, at, nodeId, request.nodeUid, ...authority.bindings),
     env.DB.prepare(
       `UPDATE nodes SET database_placement_closed_at=(SELECT placement_closed_at FROM lifecycle_orders WHERE operation=?),updated_at=?

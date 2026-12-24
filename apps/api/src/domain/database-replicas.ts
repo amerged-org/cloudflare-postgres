@@ -383,6 +383,7 @@ export async function startReplica(
         AND NOT EXISTS(SELECT 1 FROM database_moves m WHERE m.database_id=d.id AND m.status IN('proving','restoring'))
         AND NOT EXISTS(SELECT 1 FROM database_replacements rp WHERE rp.database_id=d.id AND rp.phase IN('proving','restoring','rolling_back'))
         AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.database_id=d.id AND o.status IN('pending','running'))
+        AND NOT EXISTS(SELECT 1 FROM lifecycle_orders o WHERE o.type='maintenance' AND o.closed_at IS NULL AND o.node_id=d.node_id)
         AND (${capable.sql}) AND ${open.sql}`,
     )
       .bind(

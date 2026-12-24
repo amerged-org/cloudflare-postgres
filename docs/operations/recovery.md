@@ -3,8 +3,8 @@
 The operator deployment uses local PostgreSQL volumes and R2 archives. Loss of a VPS is recovered
 from R2. A database whose sleep was proven loses nothing. For an awake database on a lost disk,
 only committed WAL that actually reached R2 is recoverable. Healthy timeout plus upload time is
-an expectation, not a bound during archive backlog or an R2 outage. There is no synchronous
-replica or zero-loss promise. Record both
+an expectation, not a bound during archive backlog or an R2 outage. Only a database with a
+[replica](#replicas-inside-a-region) in the status `synchronous` has a zero-loss promise. Record both
 recovery duration and the last restored commit in the ULTRA plan after each real drill.
 
 The operator topology has EU1 in `eu-dev` and US1 in `us-dev`, one node per region, as recorded
@@ -344,6 +344,53 @@ request) and that the report-based operation timeout above holds, which has not 
 batch longer than 20 minutes. A batch of that length, on a release that has the timeout, measures
 the total, and a run of a whole population measures whether the batch bound above holds (the
 plan's 11.2).
+
+## Replicas inside a region
+
+A database that never sleeps can have a standby on another node of its region
+([plan 9.11](../architecture/cloudflare-convergence-and-serverless-plan.md#911-replication-inside-a-region)).
+Everything here needs an `admin` API key; `admin_read` reads.
+
+**Before the first one:** the region has two nodes with room for the database, both run a release
+listed in `NATIVE_REPLICATION_RELEASE_IDS`, and the database is awake and has a base backup.
+Starting one restarts the database once, so sessions end and reconnect. From `arming` on, every
+commit waits for the other node.
+
+- **Start:** `POST /v1/databases/{id}/replica` with `{"standby_node_id":"<node>"}`. Add
+  `"automatic_failover":true` only if Cloudflare may start a failover itself.
+- **Watch:** `GET /v1/databases/{id}/replica`. `protected` is true only in the status `synchronous`:
+  only then may the standby take over. `primary` and `standby` are what the nodes said last (the
+  lag, the timeline, since when the standby is missing).
+- **Remove:** `DELETE /v1/databases/{id}/replica`. The standby's volume goes; its archive goes after
+  the recovery window.
+
+**Maintenance of a node.** The API refuses the cycle while the node has a part in a replica.
+
+1. For each database whose primary is on the node: `POST …/replica/switchover`, and wait for
+   `promoted`. Sessions end once and reconnect.
+2. For each database whose standby is on the node: `DELETE …/replica`, and wait for `removed`.
+3. Run the [maintenance cycle](#node-maintenance-cycle), then start the replicas again. Until they are
+   `synchronous` these databases have no failover.
+
+**The primary's node fails.** Declare it lost as [above](#lost-node). Each of its databases with a
+`synchronous` replica fails over by itself once the provider confirms the power-off. A database whose
+replica has any other status is not failed over, because its standby may lack acknowledged writes:
+restore it from its archive. `POST …/replica/failover` is for a primary whose node still answers but
+cannot serve it.
+
+**`control_cron_step_failing` with `replica_<status>_stuck`** means that a replica has been in that
+status for more than 10 minutes:
+
+| Status | What it waits for |
+| --- | --- |
+| `arming`, `degraded` | the standby's stream or its base backup; the database runs without a failover |
+| `switching` | the primary's proven sleep; it is given up by itself |
+| `fencing` | proof that the primary is stopped: its node's report, or the power-off of a lost node. The database is down. If the node does not answer, declare it lost |
+| `promoting` | the standby. The database is down. After a switchover `DELETE` takes it back; after a failover look at the standby's node |
+| `withdrawing` | proof that the standby is stopped; then the primary serves again |
+
+Never start either PostgreSQL by hand, and never change the row in D1: it is what keeps two nodes from
+writing. Before a node goes back to a release from before replication, remove its replicas.
 
 ## Looking at a node
 

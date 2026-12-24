@@ -26,7 +26,11 @@ import {
   turnReplica,
 } from "../../src/domain/database-replicas.ts";
 import { applyLifecycleObservations } from "../../src/domain/lifecycle-observations.ts";
-import { openNodeOrders } from "../../src/domain/lifecycle-orders.ts";
+import {
+  openNodeOrders,
+  recordOrderResults,
+  startNodeMaintenance,
+} from "../../src/domain/lifecycle-orders.ts";
 import { nodeDesiredPage } from "../../src/domain/node-desired.ts";
 import { declareNodeLost } from "../../src/domain/node-loss.ts";
 import {
@@ -716,7 +720,27 @@ it("refuses a replica and what conflicts with one", async () => {
     .bind(f.id)
     .run();
 
+  // Neither a replica during a node's maintenance, nor maintenance of a node that has a part in one.
+  const maintain = (node: string) =>
+    env.DB.prepare("SELECT node_uid FROM nodes WHERE id=?")
+      .bind(node)
+      .first<string>("node_uid")
+      .then((uid) =>
+        startNodeMaintenance(env, { nodeId: node, nodeUid: uid! }, () =>
+          env.DB.prepare("SELECT 1"),
+        ),
+      );
+  const cycle = await maintain(f.node);
+  await refused(f.configured, f.other, { code: "conflict" });
+  await recordOrderResults(
+    env.DB,
+    f.node,
+    [done(cycle.operation)],
+    new Date().toISOString(),
+  );
   await f.start();
+  for (const node of [f.node, f.other])
+    await expect(maintain(node)).rejects.toMatchObject({ code: "conflict" });
   await expect(
     startDatabaseMove(f.configured, {
       databaseId: f.id,
