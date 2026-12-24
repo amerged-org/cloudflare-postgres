@@ -233,8 +233,6 @@ struct State {
     running: BTreeMap<String, Vec<u8>>,
     /// The digest of the binary the gateway's process runs, once a test has started one.
     gateway_binary: Option<String>,
-    /// systemd does not say which process the gateway is.
-    gateway_hidden: bool,
     /// `daemon_reload` fails once.
     reload_fails: bool,
     /// `restart_service` fails once, as a job that ends with `failed`.
@@ -516,10 +514,6 @@ impl Local {
     /// Every restart of `unit` fails, as a unit does that cannot start.
     pub fn fail_restarts_of(&self, unit: &str) {
         self.state().restart_fails_for.insert(unit.to_string());
-    }
-    /// Whether systemd can be asked about the gateway's process.
-    pub fn hide_gateway(&self, hidden: bool) {
-        self.state().gateway_hidden = hidden;
     }
     /// The gateway runs the binary that is current now, as systemd started it.
     pub fn gateway_started(&self) {
@@ -1624,10 +1618,7 @@ impl Machine for Local {
     }
 
     async fn gateway_binary(&self) -> Option<String> {
-        let state = self.state();
-        (!state.gateway_hidden)
-            .then(|| state.gateway_binary.clone())
-            .flatten()
+        self.state().gateway_binary.clone()
     }
 
     /// `systemctl start`: a unit that runs stays as it is, and one that cannot start fails.

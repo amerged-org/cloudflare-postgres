@@ -2,8 +2,8 @@
 //! Updates (plan 9.3). A release names the four binaries the node runs and the Debian package lock
 //! of its image. The binaries are downloaded into the release's own directory, checked against the
 //! digests the page pins, and only then does the `current` link move. A gateway whose binary
-//! changed goes on serving its sessions and restarts when there are none
-//! (`service::switch_gateway`); an existing agent restarts for every new release ID so its startup
+//! changed goes on serving: only a maintenance cycle restarts it, once every database sleeps
+//! (`Service::maintenance`). An existing agent restarts for every new release ID so its startup
 //! identity converges. A database never stops for an update. The packages change only in a
 //! maintenance cycle: the lock says which versions the image has, what differs from the node is
 //! installed through apt from the release's snapshot, and the node reboots if the kernel or a
