@@ -889,3 +889,61 @@ async fn a_primary_held_for_a_switchover_stays_down_until_a_later_decision_frees
             .is_some_and(|held| held.epoch >= 2)
     );
 }
+
+/// A held primary whose record no longer stands after a restart is not recovered beside a standby
+/// that may be promoted from the proof it gave, and takes the proof not back. Freed, it is
+/// recovered and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_primary_without_its_record_runs_nothing_until_it_is_freed() {
+    let Some(mut pair) = Pair::new("ha-held-unproven").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let turn = format!("op_{}", "v".repeat(20));
+    let order = || {
+        vec![Order::Move {
+            operation: turn.clone(),
+            database: id.clone(),
+            storage_generation: 1,
+        }]
+    };
+    let at = |epoch: u64, open: bool| {
+        let mut db = pair.primary.clone();
+        db["replication"] = primary_part(epoch, true);
+        if open {
+            db["replication"]["turn"] = json!(turn);
+        }
+        db
+    };
+    let (open, freed) = (at(2, true), at(3, false));
+    apply(&pair.a, &open, order()).await;
+    eventually(60, "the primary to sleep", || {
+        pair.a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    let db = pair.a.core.db(&id);
+    pair.a
+        .core
+        .save_state(&db, |state| state.record = None)
+        .unwrap();
+    let Pair { a, b, _looks, .. } = pair;
+    drop((_looks, db));
+    let a = a.restart().await;
+    a.deliver(open["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&a, &open, order()).await;
+    eventually(30, "the order to be answered again", || {
+        a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    assert_eq!(a.core.pending_order(&turn).unwrap()["status"], "done");
+    for _ in 0..30 {
+        assert_eq!(a.core.db(&id).phase(), Phase::Unproven);
+        assert!(!a.machine.unit(&id).await.unwrap().active.awake());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    apply(&a, &freed, vec![]).await;
+    ready(&a.core.db(&id), "the recovered primary").await;
+    assert_eq!(count(&a, &id).await, 1);
+}
