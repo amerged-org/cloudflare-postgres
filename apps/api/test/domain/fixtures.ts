@@ -886,6 +886,7 @@ export async function assignRelease(
   f: Pick<Fixture, "region" | "admin">,
   id = `release-${randomString("abcdefghijklmnopqrstuvwxyz0123456789", 8)}`,
   expectedRevision = 0,
+  consent: { os_change?: true } = {},
 ) {
   expect(
     (
@@ -902,6 +903,7 @@ export async function assignRelease(
       await request(`/v1/regions/${f.region}/release`, f.admin, "PUT", {
         expected_revision: expectedRevision,
         release_id: id,
+        ...consent,
       })
     ).status,
   ).toBe(200);

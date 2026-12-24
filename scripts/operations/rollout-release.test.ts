@@ -420,13 +420,14 @@ test("a write whose answer is lost is one write: the same key again, then what t
     return it;
   };
   const given = { own: newId, revision: 1, runs: newId, boot: BOOT, lock: "5" };
-  for (const [lose, requests] of [
+  const cases: [Parameters<typeof f>[0], number][] = [
     // The write was done and its answer lost, or the request never arrived.
     [(n: number) => (n === 1 ? "answer" : undefined), 2],
     [(n: number) => (n === 1 ? "request" : undefined), 2],
     // No answer ever comes: the assignment itself says that the write was done.
     [() => "answer", 4],
-  ] as const) {
+  ];
+  for (const [lose, requests] of cases) {
     const it = await f(lose);
     await rollOut(it.api, NEW, [node], options());
     assert.deepEqual(it.nodes.get(node), given);
