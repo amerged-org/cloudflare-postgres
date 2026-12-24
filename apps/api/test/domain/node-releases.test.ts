@@ -269,13 +269,37 @@ it("follows the region again, but not to packages the node does not run", async 
   const second = await registered(f, "second"),
     refreshed = await registered(f, "third", REFRESHED);
   expect((await assignNode(f, 0, { release_id: second })).status).toBe(200);
-  expect((await assignNode(f, 1, { release_id: null })).status).toBe(200);
+  // What following means is stated: the region may have moved on since the operator looked.
+  expect((await assignNode(f, 1, { release_id: null })).status).toBe(400);
+  expect(
+    (
+      await assignNode(f, 1, {
+        release_id: null,
+        expected_region_release_id: second,
+      })
+    ).status,
+  ).toBe(409);
+  expect(
+    (
+      await assignNode(f, 1, {
+        release_id: null,
+        expected_region_release_id: f.first,
+      })
+    ).status,
+  ).toBe(200);
   expect(await paged(f)).toBe(f.first);
   expect((await assignNode(f, 2, { release_id: second })).status).toBe(200);
   expect((await assignRegion(f, 1, { release_id: refreshed })).status).toBe(
     200,
   );
-  expect((await assignNode(f, 3, { release_id: null })).status).toBe(409);
+  expect(
+    (
+      await assignNode(f, 3, {
+        release_id: null,
+        expected_region_release_id: refreshed,
+      })
+    ).status,
+  ).toBe(409);
   expect(await paged(f)).toBe(second);
 });
 
@@ -344,7 +368,163 @@ it("one node's release leaves the other nodes of the region where they are, and 
     state: "converged",
   });
   expect((await createSmall(f)).status).toBe(202);
-  // A node that drifts from what it was given still holds the region back.
-  await reports(other, second);
+  // A node that runs what nobody qualified holds the region back.
+  await reports(other, "release-unknown");
   expect((await createSmall(f)).status).toBe(409);
 });
+
+/** Opens a maintenance cycle of the fixture's node, as the operator does. */
+const maintain = async (f: Fixture) =>
+  expect(
+    (
+      await request(
+        `/v1/nodes/${f.node}/maintenance`,
+        f.admin,
+        "POST",
+        { expected_node_uid: f.nodeUid },
+        crypto.randomUUID(),
+      )
+    ).status,
+  ).toBe(202);
+
+it("small databases are created while a node is between two qualified releases, and only then", async () => {
+  const f = await installed();
+  const second = await registered(f, "second");
+  expect((await assignNode(f, 0, { release_id: second })).status).toBe(200);
+  // The node has not said the new release yet.
+  expect((await status(f)).state).toBe("pending");
+  const except = (id: string) => ({
+    NATIVE_EXTENDED_RESOURCES_RELEASE_IDS: JSON.stringify(
+      releases.filter((other) => other !== id),
+    ),
+  });
+  // Both releases have to be qualified, and the node has to run the operating system and the host
+  // files of the one it reports.
+  expect((await createSmall(f, except(f.first))).status).toBe(409);
+  expect((await createSmall(f, except(second))).status).toBe(409);
+  await env.DB.prepare("UPDATE nodes SET os_host_files_sha256=? WHERE id=?")
+    .bind("9".repeat(64), f.node)
+    .run();
+  expect((await createSmall(f)).status).toBe(409);
+  await reports(f.node, f.first, REFRESHED);
+  expect((await createSmall(f)).status).toBe(409);
+  await reports(f.node, f.first);
+  expect((await status(f)).state).toBe("pending");
+  expect((await createSmall(f)).status).toBe(202);
+  // The page that carries the new release is delivered with the small database on it.
+  expect(await paged(f)).toBe(second);
+  await reports(f.node, second);
+  expect((await createSmall(f)).status).toBe(202);
+});
+
+it("a pending release with packages the node does not run closes the region to small databases, unless its software is qualified on the present ones", async () => {
+  const f = await installed();
+  const refreshed = await registered(f, "second", REFRESHED);
+  expect(
+    (await assignNode(f, 0, { release_id: refreshed, os_change: true })).status,
+  ).toBe(200);
+  expect((await status(f)).state).toBe("pending");
+  expect((await createSmall(f)).status).toBe(409);
+  await registered(f, "second");
+  expect((await createSmall(f)).status).toBe(202);
+});
+
+it("a region's release has to fit what each following node runs, also when that is not what the region held", async () => {
+  const f = await installed();
+  // The region already names other packages by consent; the node still runs the installed ones.
+  const refreshed = await registered(f, "second", REFRESHED),
+    next = await registered(f, "third", REFRESHED);
+  expect(
+    (await assignRegion(f, 1, { release_id: refreshed, os_change: true }))
+      .status,
+  ).toBe(200);
+  expect(
+    await refusal(await assignRegion(f, 2, { release_id: next })),
+  ).toMatchObject({ status: 409, code: "conflict" });
+  // What the node runs fits, so the way back needs no consent.
+  expect((await assignRegion(f, 2, { release_id: f.first })).status).toBe(200);
+  // A node whose operating system is not known is not assumed to fit.
+  const second = await registered(f, "second");
+  await env.DB.prepare("UPDATE nodes SET os_kernel_release=NULL WHERE id=?")
+    .bind(f.node)
+    .run();
+  expect((await assignRegion(f, 3, { release_id: second })).status).toBe(409);
+  // Nor is one that is being installed from the release the region holds.
+  await env.DB.prepare(
+    "UPDATE nodes SET reported_release_id=NULL,os_boot_id=NULL WHERE id=?",
+  )
+    .bind(f.node)
+    .run();
+  expect((await assignRegion(f, 3, { release_id: next })).status).toBe(409);
+  // A lost node is nobody's obstacle.
+  await env.DB.prepare("UPDATE nodes SET lost_at=? WHERE id=?")
+    .bind(new Date().toISOString(), f.node)
+    .run();
+  expect((await assignRegion(f, 3, { release_id: next })).status).toBe(200);
+});
+
+it("no region release reaches a node during its maintenance cycle, not even with consent to other packages", async () => {
+  const f = await installed();
+  const second = await registered(f, "second"),
+    third = await registered(f, "third"),
+    refreshed = await registered(f, "second", REFRESHED);
+  await maintain(f);
+  for (const body of [
+    { release_id: second },
+    { release_id: refreshed, os_change: true },
+  ])
+    expect(await refusal(await assignRegion(f, 1, body))).toMatchObject({
+      status: 409,
+      code: "conflict",
+    });
+  expect(await paged(f)).toBe(f.first);
+  // A node with a release of its own does not notice the region's.
+  expect(
+    (await assignNode(f, 0, { release_id: third, during_maintenance: true }))
+      .status,
+  ).toBe(200);
+  expect((await assignRegion(f, 1, { release_id: second })).status).toBe(200);
+  expect(await paged(f)).toBe(third);
+});
+
+it.each(["region", "node"])(
+  "a maintenance cycle that opens between the check and the write of a %s's release refuses the write",
+  async (scope) => {
+    const f = await installed();
+    const second = await registered(f, "second");
+    // The cycle opens when the write itself is reached, after every check has passed.
+    let opened = false;
+    const db = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "batch")
+          return async (statements: D1PreparedStatement[]) => {
+            if (!opened) {
+              opened = true;
+              await maintain(f);
+            }
+            return target.batch(statements);
+          };
+        const value = Reflect.get(target, property) as unknown;
+        return typeof value === "function"
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
+    const bindings = { ...qualified(), DB: db };
+    const response =
+      scope === "node"
+        ? await assignNode(f, 0, { release_id: second }, undefined, bindings)
+        : await request(
+            `/v1/regions/${f.region}/release`,
+            f.admin,
+            "PUT",
+            { expected_revision: 1, release_id: second },
+            undefined,
+            undefined,
+            bindings,
+          );
+    expect(opened).toBe(true);
+    expect(response.status).toBe(409);
+    expect(await paged(f)).toBe(f.first);
+  },
+);

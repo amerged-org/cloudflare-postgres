@@ -628,17 +628,29 @@ export const FleetRegionReleaseStatus = z.strictObject({
 });
 /**
  * The release of one node, which takes precedence over its region's (plan 9.3): `release_id` null
- * is a node that follows its region again. `during_maintenance` admits the assignment while a
+ * is a node that follows its region again, and `expected_region_release_id` the release that is to
+ * mean: a region that has moved on since refuses it. `during_maintenance` admits the assignment while a
  * maintenance cycle of the node is open, which is only safe when no apt runs on it: the agent
  * restarts for a release.
  */
-export const FleetNodeReleaseUpdate = z.strictObject({
-  expected_node_uid: z.uuid(),
-  expected_revision: z.number().int().min(0).max(2147483646),
-  release_id: FleetReleaseId.nullable(),
-  os_change: OsChange,
-  during_maintenance: z.literal(true).optional(),
-});
+export const FleetNodeReleaseUpdate = z
+  .strictObject({
+    expected_node_uid: z.uuid(),
+    expected_revision: z.number().int().min(0).max(2147483646),
+    release_id: FleetReleaseId.nullable(),
+    expected_region_release_id: FleetReleaseId.optional(),
+    os_change: OsChange,
+    during_maintenance: z.literal(true).optional(),
+  })
+  .refine(
+    (update) =>
+      (update.release_id === null) ===
+      (update.expected_region_release_id !== undefined),
+    {
+      path: ["expected_region_release_id"],
+      message: "states the region's release exactly when release_id is null",
+    },
+  );
 export type FleetNodeReleaseUpdate = z.infer<typeof FleetNodeReleaseUpdate>;
 /** Revision 0 is a node that never had a release of its own. */
 export const FleetNodeReleaseAssignment = z.strictObject({
