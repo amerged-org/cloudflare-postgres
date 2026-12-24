@@ -724,6 +724,12 @@ export interface Guard {
   sql: string;
   bindings: (string | number | null)[];
 }
+/**
+ * The time of D1 itself when it runs the statement, moved by `ms`, as SQL. What a switchover that
+ * Cloudflare starts rests on is measured by it, because the run that decided may be long delayed.
+ */
+export const clock = (ms = 0) =>
+  `strftime('%Y-%m-%dT%H:%M:%fZ','now','${ms / 1000} seconds')`;
 interface DatabaseState extends DatabaseRow {
   backup_observed_at: string | null;
 }
@@ -788,6 +794,16 @@ const givenUp = (reason: string | null): Guard => ({
   sql: `${reason === null ? "" : "automation_halted=CASE WHEN turn_cause IS NULL THEN automation_halted ELSE ? END,automation_revision=automation_revision+(turn_cause IS NOT NULL),"}turn_cause=NULL,handover=NULL`,
   bindings: reason === null ? [] : [reason],
 });
+/** The handover a halted turn belonged to is over with it, in the same batch: no other database follows. */
+const stopHandover = (db: D1Database, row: ReplicaRow, at: string) =>
+  db
+    .prepare(
+      `UPDATE node_handovers SET outcome='stopped',completed_at=?,
+        reason=(SELECT r.automation_halted FROM database_replicas r WHERE r.operation=?)
+      WHERE operation=? AND completed_at IS NULL
+        AND EXISTS(SELECT 1 FROM database_replicas r WHERE r.operation=? AND r.epoch=? AND r.automation_halted IS NOT NULL)`,
+    )
+    .bind(at, row.operation, row.handover, row.operation, row.epoch + 1);
 const closeTurn = (db: D1Database, row: ReplicaRow, at: string) =>
   db
     .prepare(
@@ -1136,6 +1152,7 @@ async function advance(
             row.turn,
           ),
           closeTurn(env.DB, row, iso(now)),
+          stopHandover(env.DB, row, iso(now)),
         ]);
         await hintBoth(env, row);
         return results[0]!.meta.changes === 1;
@@ -1171,6 +1188,7 @@ async function advance(
             `UPDATE database_replicas SET status='degraded',epoch=epoch+1,status_since=?,${ended.sql} WHERE operation=? AND status='promoting' AND epoch=?`,
           ).bind(at, ...ended.bindings, row.operation, row.epoch),
           closeTurn(env.DB, row, at),
+          stopHandover(env.DB, row, at),
         ]);
         await hintBoth(env, row);
         return results[0]!.meta.changes === 1;
@@ -1293,16 +1311,19 @@ async function removeSources(env: Env, now: number): Promise<void> {
  * fails after its work while a replica does not become synchronous, a turn does not end, or the
  * primary's node is lost and nobody has decided on the failover, so that `control_cron_step_failing` tells the operator.
  *
- * False: nothing is replicated and no handover is open, so the automation has nothing to look at
+ * `none`: nothing is replicated and no handover is open, so the automation has nothing to look at
  * either. The two steps share this one statement, because the cron has none to spare.
  */
-export async function runReplicas(env: Env, now: number): Promise<boolean> {
+export async function runReplicas(
+  env: Env,
+  now: number,
+): Promise<"none" | "looked"> {
   const open = (
     await env.DB.prepare(
       "SELECT operation,completed_at FROM database_replicas WHERE completed_at IS NULL OR (status='promoted' AND source_removed_at IS NULL) UNION ALL SELECT NULL,NULL FROM node_handovers WHERE completed_at IS NULL ORDER BY operation",
     ).all<{ operation: string | null; completed_at: string | null }>()
   ).results;
-  if (open.length === 0) return false;
+  if (open.length === 0) return "none";
   for (const row of open)
     if (row.operation !== null && row.completed_at === null)
       await advanceAll(env, row.operation, now);
@@ -1316,5 +1337,5 @@ export async function runReplicas(env: Env, now: number): Promise<boolean> {
     .bind(iso(now - STUCK_MS))
     .first<ReplicaStatus>("status");
   if (stuck) throw new Error(`replica_${stuck}_stuck`);
-  return true;
+  return "looked";
 }

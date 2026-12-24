@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-import { DatabaseId, newOperationId, NodeId } from "@pgcf/contracts";
+import {
+  DatabaseId,
+  newOperationId,
+  NODE_STALE_MS,
+  NodeId,
+} from "@pgcf/contracts";
 import { CapacityAlertPolicy } from "@pgcf/contracts/nodes";
 import { ApiError } from "../api-error.ts";
 import type { Env } from "../env.ts";
 import { pressureRelief } from "./capacity-pressure.ts";
 import {
   activeReplica,
+  clock,
   live,
   readReplica,
   said,
@@ -49,14 +55,19 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 const TURNING = "('switching','fencing','promoting','withdrawing')";
 
-/** What every automatic switchover needs beyond an administrator's (`turn`), at the write. */
-const ready = (now: number): Guard => ({
-  sql: `automation_halted IS NULL AND status='synchronous' AND status_since<=? AND primary_at>=? AND standby_at>=?
+/**
+ * What every automatic switchover needs beyond an administrator's (`turn`), at the write and by the
+ * clock of the write.
+ */
+const READY: Guard = {
+  sql: `automation_halted IS NULL AND status='synchronous' AND status_since<=${clock(-SETTLED_MS)}
+    AND primary_at>=${clock(-HEARD_MS)} AND standby_at>=${clock(-HEARD_MS)}
+    AND (SELECT COUNT(*) FROM nodes n WHERE n.id IN(primary_node_id,standby_node_id) AND n.last_observed_at>=${clock(-NODE_STALE_MS)})=2
     AND json_extract(primary_json,'$.replication.durable_hold')=1 AND json_extract(primary_json,'$.replication.stream')='streaming'
     AND json_extract(primary_json,'$.archive_failing_since') IS NULL AND json_extract(standby_json,'$.replication.streaming')=1
     AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.region_id=database_replicas.region_id AND r.status IN${TURNING})`,
-  bindings: [iso(now - SETTLED_MS), iso(now - HEARD_MS), iso(now - HEARD_MS)],
-});
+  bindings: [],
+};
 const both = (a: Guard, b: Guard): Guard => ({
   sql: `${a.sql} AND ${b.sql}`,
   bindings: [...a.bindings, ...b.bindings],
@@ -385,17 +396,13 @@ async function finish(
 }
 
 /** The first replica, by its database, that `automatic` may hand over now, handed over. */
-async function handOver(
-  env: Env,
-  automatic: AutomaticTurn,
-  now: number,
-): Promise<boolean> {
+async function handOver(env: Env, automatic: AutomaticTurn): Promise<boolean> {
   const row = await env.DB.prepare(
     `SELECT * FROM database_replicas WHERE completed_at IS NULL AND ${automatic.guard.sql} ORDER BY status_since,operation LIMIT 1`,
   )
     .bind(...automatic.guard.bindings)
     .first<ReplicaRow>();
-  if (!row || !(await turn(env, row, "switchover", now, automatic)))
+  if (!row || !(await turn(env, row, "switchover", Date.now(), automatic)))
     return false;
   console.log(
     JSON.stringify({
@@ -412,8 +419,9 @@ async function handOver(
 async function runHandover(
   env: Env,
   row: HandoverRow,
-  now: number,
+  start: boolean,
 ): Promise<void> {
+  const now = Date.now();
   const facts = (await env.DB.prepare(
     `SELECT EXISTS(SELECT 1 FROM database_replicas WHERE handover=?1 AND status IN${TURNING}) turning,
       EXISTS(SELECT 1 FROM database_replicas WHERE handover=?1 AND status IN('removing','removed','failed')) failed,
@@ -446,22 +454,22 @@ async function runHandover(
     });
   if (now > Date.parse(row.not_after) - SWITCH_BOUND_MS)
     return finish(env.DB, row, "expired", null, now);
-  await handOver(
-    env,
-    {
-      cause: "handover",
-      handover: row.operation,
-      guard: both(ready(now), {
-        sql: `automatic_maintenance=1 AND EXISTS(SELECT 1 FROM node_handovers h WHERE h.operation=? AND h.completed_at IS NULL
-          AND h.node_id=database_replicas.primary_node_id AND h.not_before<=? AND h.not_after>=?)`,
-        bindings: [row.operation, iso(now), iso(now + SWITCH_BOUND_MS)],
-      }),
-    },
-    now,
-  );
+  if (!start) return;
+  await handOver(env, {
+    cause: "handover",
+    handover: row.operation,
+    guard: both(READY, {
+      sql: `automatic_maintenance=1 AND EXISTS(SELECT 1 FROM node_handovers h WHERE h.operation=? AND h.completed_at IS NULL
+          AND h.node_id=database_replicas.primary_node_id AND h.not_before<=${clock()} AND h.not_after>=${clock(SWITCH_BOUND_MS)})
+        AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE (r.handover=? AND r.status IN('removing','removed','failed'))
+          OR (r.primary_node_id=database_replicas.primary_node_id AND r.completed_at IS NULL AND r.automatic_maintenance=1 AND r.automation_halted IS NOT NULL))`,
+      bindings: [row.operation, row.operation],
+    }),
+  });
 }
 
-async function runPressure(env: Env, now: number): Promise<void> {
+async function runPressure(env: Env): Promise<void> {
+  const now = Date.now();
   const regions = (
     await env.DB.prepare(
       `SELECT DISTINCT r.region_id,p.capacity_alert_policy policy FROM database_replicas r JOIN node_region_policies p ON p.region_id=r.region_id
@@ -473,35 +481,30 @@ async function runPressure(env: Env, now: number): Promise<void> {
     const policy = CapacityAlertPolicy.parse(JSON.parse(region.policy));
     const relief = await pressureRelief(env.DB, region.region_id, policy, now);
     if (relief === null) continue;
-    await handOver(
-      env,
-      {
-        cause: "pressure",
-        handover: null,
-        guard: both(both(ready(now), relief), {
-          // After a switchover the pressure must have lasted its whole window again.
-          sql: `automatic_pressure=1 AND region_id=?
+    await handOver(env, {
+      cause: "pressure",
+      handover: null,
+      guard: both(both(READY, relief), {
+        // After a switchover the pressure must have lasted its whole window again.
+        sql: `automatic_pressure=1 AND region_id=?
             AND EXISTS(SELECT 1 FROM node_region_policies p WHERE p.region_id=database_replicas.region_id AND p.capacity_alert_policy=?)
-            AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.primary_node_id=database_replicas.primary_node_id AND r.turn_cause='pressure' AND r.completed_at>?)`,
-          bindings: [
-            region.region_id,
-            region.policy,
-            iso(now - (policy.persistence_seconds + 60) * 1000),
-          ],
-        }),
-      },
-      now,
-    );
+            AND NOT EXISTS(SELECT 1 FROM database_replicas r WHERE r.primary_node_id=database_replicas.primary_node_id AND r.turn_cause='pressure' AND r.completed_at>${clock(-(policy.persistence_seconds + 60) * 1000)})`,
+        bindings: [region.region_id, region.policy],
+      }),
+    });
   }
 }
 
 /**
  * The runner of the minute cron. It fails after its work while the automation of a replica is
  * halted, so that `control_cron_step_failing` tells the operator, who sets the consents again.
+ *
+ * Without `start` it only ends the handovers that are over. The caller's time is not asked for: a
+ * run may be late, and what it may start is decided by the clock of the write.
  */
 export async function runReplicaAutomation(
   env: Env,
-  now: number,
+  { start }: { start: boolean },
 ): Promise<void> {
   // One statement while nobody consented to anything, and none while nothing is replicated (`runCron`).
   const work = (await env.DB.prepare(
@@ -515,7 +518,7 @@ export async function runReplicaAutomation(
         "SELECT * FROM node_handovers WHERE completed_at IS NULL ORDER BY operation",
       ).all<HandoverRow>()
     ).results)
-      await runHandover(env, row, now);
-  if (work.pressure === 1) await runPressure(env, now);
+      await runHandover(env, row, start);
+  if (work.pressure === 1 && start) await runPressure(env);
   if (work.halted === 1) throw new Error("replica_automation_halted");
 }

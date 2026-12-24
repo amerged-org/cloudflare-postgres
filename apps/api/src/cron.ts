@@ -163,11 +163,13 @@ export async function runCron(
   );
   await attempt("node_fencing", undefined, () => runNodeFencingCron(env, now));
   // After the fence, whose last step is the proof a failover waits for.
-  const replicated = await attempt("database_replicas", true, () =>
+  const replicas = await attempt("database_replicas", "failed", () =>
     runReplicas(env, now),
   );
+  // After a step that failed or did not end, nothing is known well enough to start a switchover.
   await attempt("replica_automation", undefined, async () => {
-    if (replicated) await runReplicaAutomation(env, now);
+    if (replicas !== "none")
+      await runReplicaAutomation(env, { start: replicas === "looked" });
   });
   await attempt("resource_profile_rollouts", undefined, () =>
     runResourceProfileRollouts(env, now),
