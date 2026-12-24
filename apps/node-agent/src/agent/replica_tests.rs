@@ -350,7 +350,8 @@ async fn acknowledged_writes_survive_a_failover_a_rejoin_and_a_switchover_back()
         .await
         .unwrap();
     let turn = format!("op_{}", "v".repeat(20));
-    let primary = pair.primary.clone();
+    let mut primary = pair.primary.clone();
+    primary["replication"]["turn"] = json!(turn);
     apply(
         &pair.b,
         &primary,
@@ -809,4 +810,247 @@ fn walk(directory: &std::path::Path) -> Option<std::path::PathBuf> {
                 None
             }
         })
+}
+
+/// Between the proof of a switchover and its end only the hold of the old primary keeps two nodes
+/// from serving the database. It stands over a restart of the agent and over a page that was read
+/// before the order, and ends only with a page of a later decision that names no open turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_held_for_a_switchover_stays_down_until_a_later_decision_frees_it() {
+    let Some(mut pair) = Pair::new("ha-held").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let turn = format!("op_{}", "v".repeat(20));
+    let order = || {
+        vec![Order::Move {
+            operation: turn.clone(),
+            database: id.clone(),
+            storage_generation: 1,
+        }]
+    };
+    let before = pair.primary.clone();
+    let at = |epoch: u64, open: bool| {
+        let mut db = before.clone();
+        db["replication"] = primary_part(epoch, true);
+        if open {
+            db["replication"]["turn"] = json!(turn);
+        }
+        db
+    };
+    apply(&pair.a, &at(2, true), order()).await;
+    eventually(60, "the primary to sleep", || {
+        pair.a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    assert_eq!(pair.a.core.pending_order(&turn).unwrap()["status"], "done");
+    let down = |rig: &Rig, what: &str| {
+        let (db, what) = (rig.core.db(&id), what.to_string());
+        async move {
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    matches!(db.phase(), Phase::Asleep),
+                    "{:?} after {what}",
+                    db.phase()
+                );
+            }
+        }
+    };
+    // A page that was read before the turn began and is applied after it.
+    apply(&pair.a, &before, vec![]).await;
+    down(&pair.a, "an older page").await;
+
+    let Pair { a, b, _looks, .. } = pair;
+    drop(_looks);
+    let a = a.restart().await;
+    a.deliver(before["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&a, &before, vec![]).await;
+    down(&a, "a restart and an older page").await;
+    assert_eq!(part(&a, &id)["held_by"], json!(turn));
+    // The standby is being promoted: the epoch is a later one, and the turn is open.
+    apply(&a, &at(3, true), vec![]).await;
+    down(&a, "the page of the promotion").await;
+    // The order alone holds it too, for a page of an API that does not name the turn.
+    apply(&a, &at(3, false), order()).await;
+    down(&a, "the order").await;
+
+    // D1 gave the switchover up: the primary serves again.
+    apply(&a, &at(4, false), vec![]).await;
+    ready(&a.core.db(&id), "the primary to serve again").await;
+    assert_eq!(count(&a, &id).await, 1);
+    assert!(
+        a.core
+            .db(&id)
+            .state()
+            .unwrap()
+            .replication
+            .is_some_and(|held| held.epoch >= 2)
+    );
+}
+
+/// A held primary whose record no longer stands after a restart is not recovered beside a standby
+/// that may be promoted from the proof it gave, and takes the proof not back. Freed, it is
+/// recovered and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_primary_without_its_record_runs_nothing_until_it_is_freed() {
+    let Some(mut pair) = Pair::new("ha-held-unproven").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let turn = format!("op_{}", "v".repeat(20));
+    let order = || {
+        vec![Order::Move {
+            operation: turn.clone(),
+            database: id.clone(),
+            storage_generation: 1,
+        }]
+    };
+    let at = |epoch: u64, open: bool| {
+        let mut db = pair.primary.clone();
+        db["replication"] = primary_part(epoch, true);
+        if open {
+            db["replication"]["turn"] = json!(turn);
+        }
+        db
+    };
+    let (open, freed) = (at(2, true), at(3, false));
+    apply(&pair.a, &open, order()).await;
+    eventually(60, "the primary to sleep", || {
+        pair.a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    let db = pair.a.core.db(&id);
+    pair.a
+        .core
+        .save_state(&db, |state| state.record = None)
+        .unwrap();
+    let Pair { a, b, _looks, .. } = pair;
+    drop((_looks, db));
+    let a = a.restart().await;
+    a.deliver(open["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&a, &open, order()).await;
+    eventually(30, "the order to be answered again", || {
+        a.core.pending_order(&turn).is_some()
+    })
+    .await;
+    assert_eq!(a.core.pending_order(&turn).unwrap()["status"], "done");
+    for _ in 0..30 {
+        assert_eq!(a.core.db(&id).phase(), Phase::Unproven);
+        assert!(!a.machine.unit(&id).await.unwrap().active.awake());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    apply(&a, &freed, vec![]).await;
+    ready(&a.core.db(&id), "the recovered primary").await;
+    assert_eq!(count(&a, &id).await, 1);
+}
+
+/// D1 gives a switchover up after ten minutes, and its order may reach the node only then: with a
+/// page that was read before, or after a restart that forgot which orders were taken. It stops
+/// nothing, holds nothing and answers nothing. An order that comes before the page of its turn
+/// waits for that page, and no order takes the hold of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_counts_only_for_the_open_turn_of_its_replica_and_epoch() {
+    let Some(mut pair) = Pair::new("ha-late-move").await else {
+        return;
+    };
+    let id = pair.id.clone();
+    pair.replicate(false, 2, 1).await;
+    let [first, second] = ["v", "w"].map(|name| format!("op_{}", name.repeat(20)));
+    let order = |operation: &str| {
+        vec![Order::Move {
+            operation: operation.to_string(),
+            database: id.clone(),
+            storage_generation: 1,
+        }]
+    };
+    let before = pair.primary.clone();
+    let at = |epoch: u64, turn: Option<&str>| {
+        let mut db = before.clone();
+        db["replication"] = primary_part(epoch, true);
+        if let Some(turn) = turn {
+            db["replication"]["turn"] = json!(turn);
+        }
+        db
+    };
+    let another = {
+        let mut db = at(3, Some(&first));
+        db["replication"]["operation"] = json!(format!("op_{}", "z".repeat(20)));
+        db
+    };
+    let nothing = |rig: &Rig, what: &str| {
+        let (core, id, first, what) = (
+            rig.core.clone(),
+            id.clone(),
+            first.clone(),
+            what.to_string(),
+        );
+        async move {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(core.db(&id).phase(), Phase::Ready, "{what}");
+                assert!(core.pending_order(&first).is_none(), "{what}");
+                let state = core.db(&id).state().unwrap();
+                assert_eq!(state.replication.unwrap().held_by, None, "{what}");
+            }
+        }
+    };
+
+    // The order overtakes the page of its turn.
+    apply(&pair.a, &before, order(&first)).await;
+    nothing(&pair.a, "an order before its turn").await;
+    // D1 gave the turn up, and the primary has taken the next epoch.
+    apply(&pair.a, &at(3, None), vec![]).await;
+    eventually(30, "the next epoch", || part(&pair.a, &id)["epoch"] == 3).await;
+    let late = [
+        (at(3, None), "a late order on the next epoch's page"),
+        (at(2, Some(&first)), "a late page with its order"),
+        (at(3, Some(&second)), "the order of another turn"),
+        (another, "the turn of another replica"),
+    ];
+    for (page, what) in &late {
+        apply(&pair.a, page, order(&first)).await;
+        nothing(&pair.a, what).await;
+    }
+    let Pair { a, b, _looks, .. } = pair;
+    drop(_looks);
+    let a = a.restart().await;
+    a.deliver(before["archive"]["path"].as_str().unwrap(), "read_write");
+    let _looks = Looks([looks(&a), looks(&b)]);
+    apply(&a, &at(3, None), vec![]).await;
+    ready(&a.core.db(&id), "the primary after a restart").await;
+    for (page, what) in &late {
+        apply(&a, page, order(&first)).await;
+        nothing(&a, &format!("{what}, after a restart")).await;
+    }
+
+    // The turn that is open is obeyed, also after a page that had its order and not the turn.
+    apply(&a, &at(3, None), order(&second)).await;
+    apply(&a, &at(3, Some(&second)), order(&second)).await;
+    eventually(60, "the primary to sleep", || {
+        a.core.pending_order(&second).is_some()
+    })
+    .await;
+    assert_eq!(a.core.pending_order(&second).unwrap()["status"], "done");
+    let db = a.core.db(&id);
+    let held = || db.state().unwrap().replication.unwrap();
+    assert_eq!((held().held_by, held().epoch), (Some(second.clone()), 3));
+    let turn = Some((REPLICA.to_string(), 3));
+    for (page, what) in &late {
+        apply(&a, page, order(&first)).await;
+        assert!(a.core.hold_primary(&db, &first, turn.as_ref()).is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(held().held_by.as_ref(), Some(&second), "{what}");
+        assert_eq!(db.phase(), Phase::Asleep, "{what}");
+        assert!(a.core.pending_order(&first).is_none(), "{what}");
+    }
+    apply(&a, &at(4, None), vec![]).await;
+    ready(&db, "the primary to serve again").await;
+    // A sleep that a later page overtook holds nothing.
+    assert!(a.core.hold_primary(&db, &second, turn.as_ref()).is_err());
+    assert_eq!(held().held_by, None);
 }

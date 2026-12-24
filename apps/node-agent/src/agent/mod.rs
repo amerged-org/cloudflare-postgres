@@ -314,6 +314,40 @@ impl View {
             .and_then(|state| state.replication.as_ref())
             .is_some_and(|part| !part.standby)
     }
+    /// The order that keeps the database down: the open move order, or the switchover the primary
+    /// proved its sleep for, which outlives the order, the page and the process.
+    pub(super) fn held_by(&self) -> Option<&String> {
+        self.proven_for().or(self.moving.as_ref())
+    }
+    /// What a move order may hold: `Some(None)` is a database without a replica, `Some(Some(_))`
+    /// the replica and the epoch whose open turn the order is, on the page and on disk alike.
+    /// `None` is every other order: of an earlier turn or epoch, of another replica, beside the
+    /// hold of another order, or one that the page does not name yet.
+    pub(super) fn turn_of(&self, order: &str) -> Option<Option<(String, u64)>> {
+        let held = self
+            .state
+            .as_ref()
+            .and_then(|state| state.replication.as_ref());
+        match self.entry.as_ref()?.replication.as_ref() {
+            // What is left of a replica that is over never waited for a standby.
+            None => held
+                .is_none_or(|held| !held.synchronous && held.held_by.is_none())
+                .then_some(None),
+            Some(part) => {
+                let held = held?;
+                (matches!(&part.role, Role::Primary { turn: Some(turn), .. } if turn == order)
+                    && !held.standby
+                    && held.held_by.is_none()
+                    && held.operation == part.operation
+                    && held.epoch == part.epoch)
+                    .then(|| Some((part.operation.clone(), part.epoch)))
+            }
+        }
+    }
+    /// The switchover whose proof is on disk.
+    pub(super) fn proven_for(&self) -> Option<&String> {
+        self.state.as_ref()?.replication.as_ref()?.held_by.as_ref()
+    }
     /// Physical readiness is not a serving grant for a staged cold target. Keep the gateway,
     /// event drains and serving-usage accounting on this same durable boundary.
     pub(super) fn ungranted_cold(&self) -> bool {

@@ -14,6 +14,7 @@ export const CRON_STEPS = [
   "admission_recovery",
   "node_fencing",
   "database_replicas",
+  "replica_automation",
   "resource_profile_rollouts",
   "power_timeouts",
   "operation_timeouts",

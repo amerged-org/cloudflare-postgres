@@ -2269,7 +2269,8 @@
                         "minimum": 1,
                         "maximum": 9007199254740991
                       },
-                      "synchronous": { "type": "boolean" }
+                      "synchronous": { "type": "boolean" },
+                      "turn": { "$ref": "#/$defs/OperationId" }
                     },
                     "required": ["role", "operation", "epoch", "synchronous"]
                   },
@@ -2697,6 +2698,7 @@
                           { "type": "null" }
                         ]
                       },
+                      "durable_hold": { "type": "boolean" },
                       "stream": {
                         "type": "string",
                         "enum": ["streaming", "catching_up", "absent"]
