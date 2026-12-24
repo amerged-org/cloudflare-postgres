@@ -652,6 +652,30 @@ mod tests {
             .collect()
     }
 
+    /// The same of a real process: its binary is known while it runs, also once its release is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_gateway_keeps_its_digest_when_its_release_is_removed() {
+        let root = crate::testpg::directory("live-gateway");
+        let release = root.join("r0");
+        fs::create_dir_all(&release).unwrap();
+        fs::copy("/bin/sleep", release.join(GATEWAY)).unwrap();
+        symlink(&release, root.join("current")).unwrap();
+        let expected = current_gateway(&root).unwrap();
+        let mut gateway = std::process::Command::new(release.join(GATEWAY))
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = PathBuf::from(format!("/proc/{}", gateway.id()));
+        assert_eq!(running_gateway(&process).as_ref(), Some(&expected));
+        fs::remove_dir_all(&release).unwrap();
+        assert_eq!(running_gateway(&process), Some(expected));
+        gateway.kill().unwrap();
+        gateway.wait().unwrap();
+        assert_eq!(running_gateway(&process), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// The binary of a process is read through the process and named by its file, also after the
     /// release's directory is gone; a process that runs something else is no gateway.
     #[test]
