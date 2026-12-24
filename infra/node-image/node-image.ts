@@ -2,9 +2,10 @@
 // Node image driver. Usage (from the repository root):
 //   node infra/node-image/node-image.ts resolve [--work DIR]
 //   node infra/node-image/node-image.ts fetch   [--work DIR]
-//   node infra/node-image/node-image.ts build   --binaries DIR [--work DIR] [--release NAME]
+//   node infra/node-image/node-image.ts build   --binaries DIR [--work DIR] [--release NAME] [--lock NAME]
 //   node infra/node-image/node-image.ts advisories [--work DIR]
 //   node infra/node-image/node-image.ts refresh [--work DIR]
+// --lock names a lock of retained-locks/ to build with instead of packages.lock.json (retained-locks.ts).
 // The work directory defaults to .local/node-image; with Docker in a VM it must be a path the VM
 // shares (Colima and Docker Desktop share the home directory).
 import { spawnSync } from "node:child_process";
@@ -28,6 +29,7 @@ import {
   lockPackages,
   parsePackagesIndex,
   pinnedPackages,
+  pinsOfLock,
   raisePins,
   releasedExtra,
   snapshotEpoch,
@@ -36,6 +38,7 @@ import {
   type PackageLock,
   type UpstreamRelease,
 } from "./lock.ts";
+import { MAIN_LOCK, lockFile, retainLock, retainedLocks } from "./retained-locks.ts";
 
 const here = resolve(import.meta.dirname);
 const lockPath = join(here, "packages.lock.json");
@@ -60,8 +63,8 @@ function run(command: string, args: string[], options: { quiet?: boolean } = {})
 
 // resolve replaces the package list, so an old one that validateLock now refuses (a pre-release,
 // say) must not stop the run that fixes it.
-async function readLock(options: { resolving?: boolean } = {}): Promise<PackageLock> {
-  const lock = JSON.parse(await readFile(lockPath, "utf8")) as PackageLock;
+async function readLock(options: { resolving?: boolean; path?: string } = {}): Promise<PackageLock> {
+  const lock = JSON.parse(await readFile(options.path ?? lockPath, "utf8")) as PackageLock;
   validateLock(options.resolving ? { ...lock, packages: [] } : lock);
   const keySha = await sha256File(join(here, lock.pgdg.key.path));
   if (keySha !== lock.pgdg.key.sha256) throw new Error("the PGDG key does not match its locked sha256");
@@ -102,7 +105,7 @@ function runBuilder(
   tag: string,
   lock: PackageLock,
   mode: "resolve" | "build" | "advisories",
-  mounts: { debs?: string; out: string; binaries?: string },
+  mounts: { debs?: string; out: string; binaries?: string; conf?: string },
   release: string,
 ): void {
   run("docker", [
@@ -110,6 +113,7 @@ function runBuilder(
     // mkosi's sandbox needs it; the advisories only run apt.
     ...(mode === "advisories" ? [] : ["--privileged"]),
     "--volume", `${here}:/src:ro`,
+    ...(mounts.conf ? ["--volume", `${mounts.conf}:/src/mkosi.conf:ro`] : []),
     ...(mounts.debs ? ["--volume", `${mounts.debs}:/debs:ro`] : []),
     ...(mounts.binaries ? ["--volume", `${mounts.binaries}:/binaries:ro`] : []),
     "--volume", `${mounts.out}:/out`,
@@ -245,33 +249,44 @@ async function refreshLock(work: string): Promise<void> {
   const lock = await readLock();
   const { newer, extra } = await newerPackages(work, lock);
   if (newer.length === 0) return;
+  // The nodes keep the packages of this lock until their maintenance cycle: CI goes on building with it.
+  console.log(`retained ${await retainLock(here)}`);
   await writeFile(confPath, raisePins(await readFile(confPath, "utf8"), newer));
   const next: PackageLock = { ...lock, debian: { snapshot: await newestSnapshot() }, extra };
   await writeFile(lockPath, `${JSON.stringify(next, null, 2)}\n`);
   await resolveLock(work);
 }
 
-async function fetchLocked(work: string): Promise<PackageLock> {
-  const lock = await readLock();
+async function fetchLocked(work: string, path = lockPath): Promise<PackageLock> {
+  const lock = await readLock({ path });
   if (lock.packages.length === 0) throw new Error("the lock lists no packages; run resolve first");
   await downloadAll(lock.packages, join(work, "debs"));
   console.log(`verified ${lock.packages.length} locked packages`);
   return lock;
 }
 
-async function buildImage(work: string, binaries: string, release: string): Promise<void> {
+async function buildImage(work: string, binaries: string, release: string, lockName: string): Promise<void> {
   if (!releasePattern.test(release)) throw new Error("invalid release name");
+  if (lockName !== MAIN_LOCK && !(await retainedLocks(here)).includes(lockName)) {
+    throw new Error(`${lockName} is no retained lock`);
+  }
+  const path = lockFile(here, lockName);
   // Before the download and the build: a missing binary fails now, and the summary pins these files.
   const binaryDigests = await digestBinaries(binaries);
   // The tree that goes into the image is also what a release lists as its host files: a file the
   // tables do not name stops the build here, and the summary pins the digest of the list.
   const { files: hostFiles } = await readHostFiles();
-  const lock = await fetchLocked(work);
+  const lock = await fetchLocked(work, path);
   const out = join(work, "out");
   await rm(out, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   const tag = await buildBuilder(lock, work);
-  runBuilder(tag, lock, "build", { debs: join(work, "debs"), out, binaries }, release);
+  const mounts: Parameters<typeof runBuilder>[3] = { debs: join(work, "debs"), out, binaries };
+  if (lockName !== MAIN_LOCK) {
+    mounts.conf = join(work, "mkosi.conf");
+    await writeFile(mounts.conf, pinsOfLock(await readFile(confPath, "utf8"), lock));
+  }
+  runBuilder(tag, lock, "build", mounts, release);
 
   const installed = installedFromManifest(JSON.parse(await readFile(join(out, "manifest.json"), "utf8")));
   const problems = compareInstalled(lock, installed);
@@ -288,7 +303,7 @@ async function buildImage(work: string, binaries: string, release: string): Prom
   const summary = {
     release,
     debian_snapshot: lock.debian.snapshot,
-    lock_sha256: await sha256File(lockPath),
+    lock_sha256: await sha256File(path),
     raw: { sha256: await sha256File(raw), size: (await stat(raw)).size },
     zst: { sha256: await sha256File(zst), size: (await stat(zst)).size },
     binaries: binaryDigests,
@@ -321,10 +336,10 @@ switch (command) {
   case "build": {
     const binaries = option("binaries");
     if (!binaries) throw new Error("--binaries DIR is required: the image bakes in the four binaries a release pins");
-    await buildImage(work, resolve(binaries), option("release", "local")!);
+    await buildImage(work, resolve(binaries), option("release", "local")!, option("lock", MAIN_LOCK)!);
     break;
   }
   default:
-    console.error("usage: node-image.ts resolve|fetch|advisories|refresh [--work DIR] | build --binaries DIR [--work DIR] [--release NAME]");
+    console.error("usage: node-image.ts resolve|fetch|advisories|refresh [--work DIR] | build --binaries DIR [--work DIR] [--release NAME] [--lock NAME]");
     process.exit(2);
 }

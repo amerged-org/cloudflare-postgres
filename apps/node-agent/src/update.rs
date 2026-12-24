@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Updates (plan 9.3). A release names the four binaries the node runs and the Debian package lock
 //! of its image. The binaries are downloaded into the release's own directory, checked against the
-//! digests the page pins, and only then does the `current` link move. The gateway restarts when
-//! its binary changes; an existing agent restarts for every new release ID so its startup identity
-//! converges. A database never stops for an update. The packages change only in a
+//! digests the page pins, and only then does the `current` link move. A gateway whose binary
+//! changed goes on serving its sessions and restarts when there are none
+//! (`service::switch_gateway`); an existing agent restarts for every new release ID so its startup
+//! identity converges. A database never stops for an update. The packages change only in a
 //! maintenance cycle: the lock says which versions the image has, what differs from the node is
 //! installed through apt from the release's snapshot, and the node reboots if the kernel or a
 //! core library changed.
@@ -282,6 +283,29 @@ pub fn is_pinned(path: &Path, pinned: &Pinned) -> bool {
 }
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The sha256 of the gateway's binary that `current` names, which the gateway runs when it starts.
+pub fn current_gateway(bin: &Path) -> Option<String> {
+    sha256_of(&bin.join("current").join(GATEWAY))
+}
+/// The sha256 of the gateway's binary that the process at `process` (`/proc/<pid>`) runs. The file
+/// is read through the process, so it is there after its release's directory was removed. `None`
+/// for a process that is gone, or that has not yet executed the gateway: systemd's executor sets
+/// up the sandbox in it first.
+pub fn running_gateway(process: &Path) -> Option<String> {
+    let executable = process.join("exe");
+    let name = fs::read_link(&executable).ok()?;
+    let name = name.file_name()?.to_str()?;
+    // The kernel appends " (deleted)" to the name of a file that was removed.
+    if name.strip_suffix(" (deleted)").unwrap_or(name) != GATEWAY {
+        return None;
+    }
+    sha256_of(&executable)
+}
+fn sha256_of(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(hex(&Sha256::digest(fs::read(path).ok()?)))
 }
 
 /// The release the `current` link of `bin` names, if it names one.
@@ -626,6 +650,34 @@ mod tests {
         list.iter()
             .map(|(name, version)| (name.to_string(), version.to_string()))
             .collect()
+    }
+
+    /// The binary of a process is read through the process and named by its file, also after the
+    /// release's directory is gone; a process that runs something else is no gateway.
+    #[test]
+    fn the_gateway_that_runs_is_known_by_the_file_its_process_executes() {
+        let root = crate::testpg::directory("running-gateway");
+        let (old, process) = (root.join("r0"), root.join("process"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&process).unwrap();
+        fs::write(old.join(GATEWAY), b"old").unwrap();
+        symlink(&old, root.join("current")).unwrap();
+        assert_eq!(running_gateway(&process), None);
+        symlink(old.join(GATEWAY), process.join("exe")).unwrap();
+        assert!(running_gateway(&process).is_some());
+        assert_eq!(running_gateway(&process), current_gateway(&root));
+        // As the kernel names a file that was removed; its bytes are still the process's.
+        fs::remove_file(process.join("exe")).unwrap();
+        let deleted = old.join(format!("{GATEWAY} (deleted)"));
+        fs::write(&deleted, b"older").unwrap();
+        symlink(&deleted, process.join("exe")).unwrap();
+        assert_eq!(running_gateway(&process), sha256_of(&deleted));
+        assert_ne!(running_gateway(&process), current_gateway(&root));
+        fs::remove_file(process.join("exe")).unwrap();
+        fs::write(old.join("systemd-executor"), b"x").unwrap();
+        symlink(old.join("systemd-executor"), process.join("exe")).unwrap();
+        assert_eq!(running_gateway(&process), None);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

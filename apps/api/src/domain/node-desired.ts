@@ -35,6 +35,7 @@ import { replacementTargets } from "./database-replacements.ts";
 import { openNodeOrders } from "./lifecycle-orders.ts";
 import { openDiagnosticRequests } from "./node-diagnostics.ts";
 import {
+  desiredReleaseSql,
   requireExtendedNative,
   requireManagedExtensionsNative,
   coldStorageNativeGuard,
@@ -122,12 +123,12 @@ async function pageOrders(
 
 async function pageRelease(
   env: Env,
-  regionId: string,
+  nodeId: string,
 ): Promise<NodeRelease | null> {
   const row = await env.DB.prepare(
-    `SELECT r.id,r.spec_json FROM fleet_region_releases f JOIN fleet_releases r ON r.id=f.release_id WHERE f.region_id=?`,
+    `SELECT r.id,r.spec_json FROM nodes n JOIN fleet_releases r ON r.id=${desiredReleaseSql("n")} WHERE n.id=?`,
   )
-    .bind(regionId)
+    .bind(nodeId)
     .first<{ id: string; spec_json: string }>();
   if (row === null) return null;
   const spec = FleetReleaseSpec.parse(JSON.parse(row.spec_json));
@@ -495,7 +496,7 @@ export async function nodeDesiredPage(
       : [];
   return NodeDesiredPage.parse({
     node: identity,
-    release: await pageRelease(env, node.region_id),
+    release: await pageRelease(env, node.id),
     policy,
     credentials_revision: await credentialsRevision(
       env,

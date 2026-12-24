@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -10,11 +19,16 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { signedReleaseManifest } from "../../packages/contracts/src/releases.ts";
+import { readHostFiles } from "../../infra/node-image/host-files.ts";
+import {
+  RELEASE_BINARY_FILES,
+  hostFilesSha256,
+  signedReleaseManifest,
+} from "../../packages/contracts/src/releases.ts";
 import type { Manifest } from "./register-node-image.ts";
 import { generateKeyPair, signText } from "./release-key-fixture.ts";
 import { PLACEHOLDER_RELEASE_KEY, verifyText } from "./release-signing.ts";
-import { signBuild } from "./sign-release.ts";
+import { buildDirectories, signBuild, signCommit } from "./sign-release.ts";
 
 const digest = (letter: string, size_bytes: number) => ({
   sha256: letter.repeat(64),
@@ -370,6 +384,181 @@ test("the identity token goes to the signer's address and nowhere else", async (
   } finally {
     await redirecting.close();
     await elsewhere.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+const digestOf = (text: string) => ({
+  sha256: createHash("sha256").update(text).digest("hex"),
+  size: Buffer.byteLength(text),
+});
+/** The files the job `node-image` keeps of one build, small ones, with a lock that holds this kernel. */
+async function keep(
+  directory: string,
+  kernel: string,
+  options: { release?: string; retained?: boolean; agent?: string } = {},
+): Promise<string> {
+  const lock = `${JSON.stringify({
+    packages: [{ name: `linux-image-${kernel}`, version: "1" }],
+    extra: [],
+  })}\n`;
+  const { sha256 } = digestOf(lock);
+  const binary = (name: string) =>
+    name === "pgcf-agent" ? (options.agent ?? name) : name;
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "packages.lock.json"), lock);
+  await writeFile(join(directory, "pgcf-node.raw.zst"), `image ${kernel}`);
+  for (const name of RELEASE_BINARY_FILES)
+    await writeFile(join(directory, name), binary(name));
+  await writeFile(
+    join(directory, "pgcf-node.json"),
+    JSON.stringify({
+      release:
+        options.release ??
+        `sha-${COMMIT.slice(0, 12)}${options.retained ? `-os-${sha256.slice(0, 12)}` : ""}`,
+      debian_snapshot: "20261016T000000Z",
+      lock_sha256: sha256,
+      raw: { sha256: "b".repeat(64), size: 2 * 1024 ** 3 },
+      zst: digestOf(`image ${kernel}`),
+      binaries: Object.fromEntries(
+        RELEASE_BINARY_FILES.map((name) => [name, digestOf(binary(name))]),
+      ),
+      host_files_sha256: await hostFilesSha256((await readHostFiles()).files),
+    }),
+  );
+  return sha256.slice(0, 12);
+}
+/** A signer that signs whatever it is asked to, each id once in `ids`. */
+async function signer() {
+  const ids: string[] = [];
+  const s = await servers({
+    sign: (seen, response) => {
+      const body = JSON.parse(seen.body) as Parameters<
+        typeof signedReleaseManifest
+      >[0];
+      ids.push(body.id);
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.end(
+        `${signText(key.privateKey, signedReleaseManifest(body))}\n`,
+      );
+    },
+  });
+  return { ...s, ids };
+}
+
+test("every package lock's build of a commit is signed as a release of its own, the last attempt of each", async () => {
+  const root = await directory();
+  const s = await signer();
+  try {
+    const artifacts = join(root, "artifacts"),
+      out = join(root, "out");
+    const name = (suffix: string) =>
+      join(artifacts, `pgcf-node-release-${COMMIT}${suffix}`);
+    await keep(name("-1"), "6.12.2");
+    const lock = await keep(join(root, "probe"), "6.12.1", { retained: true });
+    // The first attempt of the retained lock's job is stale: only the later one is read.
+    await keep(name(`-os-${lock}-2`), "6.12.0", { retained: true });
+    await keep(name(`-os-${lock}-10`), "6.12.1", { retained: true });
+    const signing = { environment: s.environment, committedKey: key.publicKey };
+    const signed = await signCommit(
+      { commit: COMMIT, locks: ["main", lock], artifacts, out },
+      signing,
+    );
+    const ids = ["sha-0123456789ab", `sha-0123456789ab-os-${lock}`];
+    assert.deepEqual(s.ids, ids);
+    assert.deepEqual(
+      signed.map((line) => line.split(":")[0]),
+      ids,
+    );
+    assert.deepEqual((await readdir(out)).sort(), [
+      `os-${lock}`,
+      "release.sig",
+    ]);
+    assert.notEqual(
+      await readFile(join(out, "release.sig"), "utf8"),
+      await readFile(join(out, `os-${lock}`, "release.sig"), "utf8"),
+    );
+    // With one lock the download action puts the files into the directory itself.
+    await signCommit(
+      {
+        commit: COMMIT,
+        locks: ["main"],
+        artifacts: name("-1"),
+        out: join(root, "one"),
+      },
+      signing,
+    );
+    assert.deepEqual(await readdir(join(root, "one")), ["release.sig"]);
+  } finally {
+    await s.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nothing of a commit is signed when a lock has no build, a build is another's or the software differs", async () => {
+  const root = await directory();
+  const s = await signer();
+  try {
+    const attempt = async (
+      label: string,
+      retained: Parameters<typeof keep>[2] | null,
+      expected: RegExp,
+    ) => {
+      const artifacts = join(root, label);
+      const name = (suffix: string) =>
+        join(artifacts, `pgcf-node-release-${COMMIT}${suffix}`);
+      await keep(name("-1"), "6.12.2");
+      const lock = await keep(join(root, "probe"), "6.12.1");
+      if (retained) await keep(name(`-os-${lock}-1`), "6.12.1", retained);
+      await assert.rejects(
+        signCommit(
+          {
+            commit: COMMIT,
+            locks: ["main", lock],
+            artifacts,
+            out: join(root, "out"),
+          },
+          { environment: s.environment, committedKey: key.publicKey },
+        ),
+        expected,
+      );
+    };
+    await attempt("missing", null, /kept no build with the lock/);
+    await attempt("unnamed", {}, /the build with the lock .* is sha-/);
+    await attempt(
+      "of-another-commit",
+      { release: "sha-ffffffffffff-os-0123456789ab" },
+      /the build with the lock .* is sha-ffffffffffff/,
+    );
+    await attempt(
+      "other-software",
+      { retained: true, agent: "another agent" },
+      /other binaries or host files/,
+    );
+    assert.deepEqual(s.ids, []);
+    // One artifact, whose files lie in the directory itself, stands for no second lock.
+    await assert.rejects(
+      signCommit(
+        {
+          commit: COMMIT,
+          locks: ["main", "0123456789ab"],
+          artifacts: join(root, "missing", `pgcf-node-release-${COMMIT}-1`),
+          out: join(root, "out"),
+        },
+        { environment: s.environment, committedKey: key.publicKey },
+      ),
+      /kept no build with the lock 0123456789ab/,
+    );
+    for (const locks of [
+      [],
+      ["0123456789ab"],
+      ["main", "main"],
+      ["main", ".."],
+    ])
+      assert.throws(() => buildDirectories([], COMMIT, locks), /its locks are/);
+  } finally {
+    await s.close();
     await rm(root, { recursive: true, force: true });
   }
 });

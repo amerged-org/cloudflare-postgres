@@ -241,6 +241,27 @@ describe("what it signs", () => {
     }
   });
 
+  it("signs the release of the commit with a retained package lock, under the name of that lock and no other", async () => {
+    const h = harness();
+    const lock = fields().os.package_lock.sha256.slice(0, 12);
+    const response = await h.post({ body: fields(`${RELEASE_ID}-os-${lock}`) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toMatch(/^[0-9a-f]{128}\n$/);
+    const other = lock === "0".repeat(12) ? "1".repeat(12) : "0".repeat(12);
+    for (const id of [
+      `${RELEASE_ID}-os-${other}`,
+      `${RELEASE_ID}-os-${lock.slice(1)}`,
+      `${RELEASE_ID}-os-`,
+      `${RELEASE_ID}-${lock}`,
+      `sha-0123456789ac-os-${lock}`,
+      `${RELEASE_ID}-os-${lock}-os-${lock}`,
+    ])
+      expect(await refusal(await h.post({ body: fields(id) }))).toEqual({
+        status: 403,
+        error: "release_not_of_commit",
+      });
+  });
+
   it("takes the manifest's facts and nothing else, checked strictly", async () => {
     const h = harness();
     const bodies: unknown[] = [

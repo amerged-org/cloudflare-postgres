@@ -113,6 +113,8 @@ export const publicRouteErrors: Readonly<Record<string, readonly number[]>> = {
   "PUT /v1/regions/{id}/node-policy": [400, 401, 403, 404, 500],
   "GET /v1/regions/{id}/release": [400, 401, 403, 404, 500],
   "GET /v1/nodes/{id}/release": [400, 401, 403, 404, 500],
+  "GET /v1/nodes/{id}/release-assignment": [400, 401, 403, 404, 500],
+  "PUT /v1/nodes/{id}/release-assignment": [400, 401, 403, 404, 409, 500],
   "GET /v1/resource-profiles/{id}/rollout": [400, 401, 403, 404, 500],
   "PUT /v1/resource-profiles/{id}/rollout": [400, 401, 403, 404, 409, 500],
   "GET /v1/resource-profiles/{id}": [400, 401, 404, 500],

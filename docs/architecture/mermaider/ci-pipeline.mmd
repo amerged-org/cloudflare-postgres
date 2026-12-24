@@ -9,12 +9,14 @@ flowchart LR
     n_d92200072b60["external_probe<br/>if: github.event_name ==<br/>'workflow_dispatch' #38;#38;<br/>inputs.external_probe #38;#38; github.ref<br/>== 'refs/heads/…"]
     n_58381b3e9536["check<br/>if: $#123;#123; !cancelled() #38;#38;<br/>needs.changes.result != 'skipped' #125;#125;"]
     n_5672bab297a7["static"]
+    n_0858c4ec6a1d["node-binaries<br/>if: needs.changes.outputs.native ==<br/>'true'"]
     n_1db7d308435d["api-tests<br/>if: needs.changes.outputs.workers ==<br/>'true'"]
     n_edb8e71ec27d["rust<br/>if: needs.changes.outputs.native ==<br/>'true'"]
-    n_20a964d54b2b["node-image<br/>if: needs.changes.outputs.native ==<br/>'true'"]
+    n_20a964d54b2b["node-image<br/>if: needs.changes.outputs.native ==<br/>'true'<br/>matrix (not expanded)"]
     n_540c241e92af["other-tests"]
     n_540c241e92af --> n_58381b3e9536
     n_5672bab297a7 --> n_58381b3e9536
+    n_0858c4ec6a1d --> n_20a964d54b2b
     n_56b02e831561 --> n_ec9d67edffea
     n_58381b3e9536 --> n_961dc845a911
     n_1db7d308435d --> n_58381b3e9536
@@ -22,11 +24,13 @@ flowchart LR
     n_56b02e831561 --> n_540c241e92af
     n_56b02e831561 --> n_5672bab297a7
     n_56b02e831561 --> n_1db7d308435d
+    n_56b02e831561 --> n_961dc845a911
     n_b2e5950b5450 --> n_9d1f86f76c21
     n_edb8e71ec27d --> n_58381b3e9536
     n_56b02e831561 --> n_20a964d54b2b
     n_e1e4dfff9cc2 --> n_58381b3e9536
     n_56b02e831561 --> n_edb8e71ec27d
+    n_56b02e831561 --> n_0858c4ec6a1d
     n_20a964d54b2b --> n_961dc845a911
     n_56b02e831561 --> n_58381b3e9536
     n_ec9d67edffea --> n_58381b3e9536

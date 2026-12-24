@@ -2,8 +2,15 @@
 // The step of CI's job `sign-release` (ULTRA plan 9.3, docs/operations/release-signing.md):
 //
 //   node scripts/operations/sign-release.ts sign --image-dir DIR --binaries DIR [--lock FILE]
+//   node scripts/operations/sign-release.ts sign-commit --commit SHA --locks JSON --artifacts DIR --out DIR
 //
-// It takes the release's manifest (the digests the registration states, `ReleaseManifestFields`:
+// `sign-commit` signs every release of a commit: `--locks` is the workflow's list of package locks
+// (infra/node-image/retained-locks.ts), `--artifacts` holds one directory for each artifact of the
+// job `node-image`, and a lock without a build, a build of another lock or name, or builds whose
+// software differs fail before anything is signed. The signatures go to DIR/release.sig and, for a
+// retained lock, DIR/os-<lock>/release.sig.
+//
+// `sign` takes the release's manifest (the digests the registration states, `ReleaseManifestFields`:
 // the image's compressed and raw sha256 and size from the build summary `pgcf-node.json`, the four
 // binaries, the package lock, the snapshot and the host files) and has the signer Worker
 // (`apps/release-signer`) sign it. The job holds no key and no secret:
@@ -15,13 +22,14 @@
 // that name, an origin). The step fails, and writes nothing, while the committed public key is
 // still the placeholder, while the signer cannot be reached, and when it answers with anything
 // but a signature. Neither token is ever printed.
-import { chmod, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   RELEASE_SIGNATURE_FILE,
   RELEASE_SIGN_PATH,
   ReleaseSignature,
+  commitReleaseId,
   releaseManifestFields,
   type ReleaseManifestFields,
 } from "../../packages/contracts/src/releases.ts";
@@ -163,6 +171,110 @@ export async function signBuild(
   return signature.data;
 }
 
+/**
+ * The directory of each lock's build among the artifacts of a run, by the lock's name. An artifact
+ * is `pgcf-node-release-<commit>[-os-<lock>]-<attempt>`: a job that ran again left one for each
+ * attempt that finished, and the last one counts.
+ */
+export function buildDirectories(
+  names: readonly string[],
+  commit: string,
+  locks: readonly string[],
+): Map<string, string> {
+  if (
+    !/^[0-9a-f]{40}$/.test(commit) ||
+    !locks.includes("main") ||
+    new Set(locks).size !== locks.length ||
+    !locks.every((lock) => lock === "main" || /^[0-9a-f]{12}$/.test(lock))
+  )
+    throw new Error(
+      "a commit is 40 hex digits, and its locks are main and the 12 digits of each retained one",
+    );
+  return new Map(
+    locks.map((lock) => {
+      const pattern = new RegExp(
+        `^pgcf-node-release-${commit}${lock === "main" ? "" : `-os-${lock}`}-([1-9][0-9]*)$`,
+      );
+      const newest = names
+        .map((name) => ({ name, attempt: Number(pattern.exec(name)?.[1]) }))
+        .filter(({ attempt }) => attempt > 0)
+        .sort((a, b) => b.attempt - a.attempt)[0];
+      if (!newest)
+        throw new Error(
+          `the job node-image kept no build with the lock ${lock}`,
+        );
+      return [lock, newest.name] as const;
+    }),
+  );
+}
+
+/** Reads the builds of a commit, holds them to each other and has every one signed. */
+export async function signCommit(
+  options: {
+    commit: string;
+    locks: readonly string[];
+    artifacts: string;
+    out: string;
+    tree?: string;
+  },
+  signing: Parameters<typeof signBuild>[2],
+): Promise<string[]> {
+  const names = await readdir(options.artifacts);
+  // actions/download-artifact puts the files of a pattern's only match into the directory itself.
+  const directories = names.includes("pgcf-node.json")
+    ? new Map([["main", "."]])
+    : buildDirectories(names, options.commit, options.locks);
+  const missing = options.locks.filter((lock) => !directories.has(lock));
+  if (missing.length > 0)
+    throw new Error(
+      `the job node-image kept no build with the lock ${missing.join(", ")}`,
+    );
+  const builds: { lock: string; directory: string; manifest: Manifest }[] = [];
+  for (const [lock, name] of directories) {
+    const directory = join(options.artifacts, name);
+    const manifest = await releaseManifest({
+      imageDir: directory,
+      binariesDir: directory,
+      lockPath: join(directory, "packages.lock.json"),
+      ...(options.tree ? { tree: options.tree } : {}),
+    });
+    const lockSha256 = manifest.registration.os.package_lock.sha256;
+    if (
+      (lock !== "main" && lockSha256.slice(0, 12) !== lock) ||
+      manifest.version !==
+        commitReleaseId(
+          options.commit,
+          lock === "main" ? undefined : lockSha256,
+        )
+    )
+      throw new Error(
+        `the build with the lock ${lock} is ${manifest.version} with the lock ${lockSha256.slice(0, 12)}`,
+      );
+    builds.push({ lock, directory, manifest });
+  }
+  // The name says that the software is the same: a node changes from one to the other without a new
+  // agent or gateway, and one stands for the other where the API asks what was tested on what.
+  const software = ({ registration }: Manifest) =>
+    JSON.stringify([registration.binaries, registration.os.host_files]);
+  for (const { lock, manifest } of builds)
+    if (software(manifest) !== software(builds[0]!.manifest))
+      throw new Error(
+        `the build with the lock ${lock} holds other binaries or host files than the first`,
+      );
+  const signed: string[] = [];
+  for (const { lock, directory, manifest } of builds) {
+    const signature = await signBuild(manifest, directory, signing);
+    const target =
+      lock === "main" ? options.out : join(options.out, `os-${lock}`);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, RELEASE_SIGNATURE_FILE), `${signature}\n`, {
+      mode: 0o644,
+    });
+    signed.push(`${manifest.version}: ${signature}`);
+  }
+  return signed;
+}
+
 async function main(argv: string[], environment: Environment) {
   const [command, ...rest] = argv;
   const { values } = parseArgs({
@@ -171,8 +283,37 @@ async function main(argv: string[], environment: Environment) {
       "image-dir": { type: "string" },
       binaries: { type: "string" },
       lock: { type: "string" },
+      commit: { type: "string" },
+      locks: { type: "string" },
+      artifacts: { type: "string" },
+      out: { type: "string" },
     },
   });
+  if (
+    command === "sign-commit" &&
+    values.commit &&
+    values.locks &&
+    values.artifacts &&
+    values.out
+  ) {
+    const locks: unknown = JSON.parse(values.locks);
+    if (
+      !Array.isArray(locks) ||
+      !locks.every((lock) => typeof lock === "string")
+    )
+      throw new Error("--locks is a JSON list of names");
+    const signed = await signCommit(
+      {
+        commit: values.commit,
+        locks,
+        artifacts: resolve(values.artifacts),
+        out: resolve(values.out),
+      },
+      { environment, committedKey: await readReleaseKey(RELEASE_KEY_FILE) },
+    );
+    for (const line of signed) console.log(`signed ${line}`);
+    return;
+  }
   if (command === "sign" && values["image-dir"] && values.binaries) {
     const imageDir = resolve(values["image-dir"]);
     const manifest = await releaseManifest({
@@ -190,7 +331,7 @@ async function main(argv: string[], environment: Environment) {
     return;
   }
   throw new Error(
-    "usage: sign-release.ts sign --image-dir DIR --binaries DIR [--lock FILE]",
+    "usage: sign-release.ts sign --image-dir DIR --binaries DIR [--lock FILE] | sign-commit --commit SHA --locks JSON --artifacts DIR --out DIR",
   );
 }
 

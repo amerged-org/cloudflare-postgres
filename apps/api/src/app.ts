@@ -93,6 +93,7 @@ export const DIAGNOSTIC_ROUTES = new Set([
   "/v1/fleet/releases/:id",
   "/v1/regions/:id/release",
   "/v1/nodes/:id/release",
+  "/v1/nodes/:id/release-assignment",
   "/v1/nodes",
   "/v1/nodes/additions",
   "/v1/nodes/additions/:id",

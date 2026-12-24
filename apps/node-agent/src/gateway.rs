@@ -122,6 +122,10 @@ impl Feed {
     pub fn connected(&self) -> bool {
         self.out.receiver_count() > 0
     }
+    /// The databases of the table.
+    pub fn databases(&self) -> Vec<String> {
+        self.table().keys().cloned().collect()
+    }
     /// One database's entry, as the gateway has it or will get it.
     pub fn get(&self, database: &str) -> Option<Database> {
         self.table().get(database).cloned()
