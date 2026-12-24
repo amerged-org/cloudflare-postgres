@@ -78,6 +78,8 @@ interface FakeNode {
   revision: number;
   runs: string;
   boot: string;
+  /** When the kernel says it booted: a time that is computed anew by every agent that starts. */
+  booted?: string;
   lock: string;
 }
 /**
@@ -139,7 +141,7 @@ function fleet(
       observation: { state: "current", observed_at: NOW, agent_version: "1" },
       os: {
         boot_id: node.boot,
-        booted_at: NOW,
+        booted_at: node.booted ?? NOW,
         kernel_release: `6.12.${node.lock}+deb13-amd64`,
         packages_sha256: digest(node.lock).sha256,
         host_files_sha256: spec.os.host_files_sha256,
@@ -408,6 +410,19 @@ test("a node that changed since all of them were checked is given nothing, whate
       [`/v1/nodes/${first}/release-assignment`],
     );
   }
+});
+
+test("the same boot with a time that differs by a second is the same node", async () => {
+  const id = "nod_00000000000000000000";
+  const f = fleet([await release(oldId), await release(newId)], ["5"]);
+  let looks = 0;
+  f.net.arrives = (method, path) => {
+    if (method === "GET" && path === `/v1/nodes/${id}`)
+      f.nodes.get(id)!.booted =
+        ++looks === 1 ? "2026-12-24T09:03:40.000Z" : "2026-12-24T09:03:39.000Z";
+  };
+  await rollOut(f.api, NEW, [id], options());
+  assert.equal(f.nodes.get(id)!.runs, newId);
 });
 
 test("a write whose answer is lost is one write: the same key again, then what the assignment says", async () => {
