@@ -9,6 +9,7 @@ const parseJsonc = (
   text: string,
 ): {
   compatibility_flags?: string[];
+  limits?: { cpu_ms?: number };
   ratelimits?: { name: string; namespace_id: string; simple: unknown }[];
 } =>
   JSON.parse(
@@ -38,4 +39,11 @@ it("limits each source address in the example to 3000 requests a minute on the A
     namespace_id: "<API_RATE_LIMIT_NAMESPACE_ID>",
     simple: { limit: 3000, period: 60 },
   });
+});
+
+// The daily infrastructure backup reads the control database's export twice, encrypts it and reads
+// the stored object back in one Workflow. Its CPU time grows with the export and passed the
+// platform's default of 30 s at 303 MB; 300,000 ms is the most Cloudflare allows.
+it("gives the daily infrastructure backup the longest CPU time the platform allows", () => {
+  expect(parseJsonc(exampleConfig).limits).toEqual({ cpu_ms: 300_000 });
 });

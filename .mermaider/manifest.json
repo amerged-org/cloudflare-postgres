@@ -17,7 +17,7 @@
     },
     {
       "path": "docs/architecture/mermaider/api-resources.md",
-      "sha256": "7355e6a3dd109bb224742f1ad509b3764117715bb727d9e0c36a5878de88908e"
+      "sha256": "02ff315918a0d135546a684e2011aecbbc623bbc060c47421faeb9fe55d3015e"
     },
     {
       "path": "docs/architecture/mermaider/api-resources.mmd",
@@ -49,10 +49,10 @@
     },
     {
       "path": "docs/architecture/mermaider/index.html",
-      "sha256": "7ca3d787bf5a1eee10a43a9854292c2651cfde573c7a60d2191e91fc60493e14"
+      "sha256": "ebfa298d0307aa725ad680e1ef0409135ee67e2676fe442421c2bc3a051b534d"
     }
   ],
-  "fingerprint": "6c0ea4e973b71756f03a7841a12883b39c78c58a12dbe70ab555adccd0749165",
+  "fingerprint": "a992b56c0f7f9f06a74111bcd1fda8033d0f0badfae0798ba2ef87fea14e5e38",
   "toolVersion": "0.1.1",
   "version": 1
 }
