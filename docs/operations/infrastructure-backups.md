@@ -246,6 +246,13 @@ plaintext is never stored and never held whole: the Worker reads the signed expo
 count and hash it, then reads it a second time and streams it through the cipher. A second
 read that differs from the first fails the run before the upload completes.
 
+The CPU time of a run grows with the export. The Worker needs `limits.cpu_ms: 300000`, as
+`apps/api/wrangler.example.jsonc` sets it: with the platform's default of 30 s the readback of an
+export of 303 MB ended with `Worker exceeded CPU time limit.` (`infrastructure_backup_execution_failed`
+in the run, the sentence as `detail` in the log line). The limit belongs to the uploaded version. An
+upload through the Cloudflare API that does not send `limits` gets the default again, so read
+`resources.script_runtime.limits` of the new version before it is activated.
+
 The Worker uploads ciphertext using bounded 8 MiB R2 multipart parts, then reads the
 entire committed object back (the GCM tag first, by a suffix read of the same object version). Completion requires matching object ownership, encrypted byte count,
 SHA-256, authenticated run/source identity, GCM tag, plaintext byte count and
