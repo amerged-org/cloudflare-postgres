@@ -140,7 +140,11 @@ case "$1" in
       [ -f "$file" ] || continue
       if ! alive "$(cat "$file")"; then rm -f "$file"; continue; fi
       unit=$(basename "$file")
-      case "$unit" in $pattern) echo "$unit loaded active running fixture" ;; esac
+      case "$unit" in $pattern) echo "$unit loaded active running fixture" ;; *) continue ;; esac
+      # A job that ends by itself right after it was listed.
+      if [ -f "$units/../store/ends-once-listed" ]; then
+        perl -e 'kill "KILL", -$ARGV[0]' "$(cat "$file")"; rm -f "$file"
+      fi
     done ;;
   stop)
     file="$units/$2"
