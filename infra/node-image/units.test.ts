@@ -533,10 +533,11 @@ test("mkosi adds no tree of its own over mkosi.extra: what the registration list
   assert.doesNotMatch(conf, /^(ExtraTrees|SkeletonTrees|BuildSources)=/m);
 });
 
-test("pgcf-cloudflared runs QUIC with post-quantum hybrid key exchange enabled", () => {
+test("pgcf-cloudflared runs QUIC over IPv4 with post-quantum hybrid key exchange enabled", () => {
   const unit = readFileSync(new URL("pgcf-cloudflared.service", units), "utf8");
   const execStart = assignments(unit, "ExecStart");
   assert.equal(execStart.length, 1);
   assert.match(execStart[0] ?? "", /--protocol quic\b/);
   assert.match(execStart[0] ?? "", /--post-quantum\b/);
+  assert.match(execStart[0] ?? "", /--edge-ip-version 4\b/);
 });

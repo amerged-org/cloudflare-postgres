@@ -15,9 +15,9 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rustls_pki_types::ServerName;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    net::TcpStream,
+    net::{TcpStream, lookup_host},
     sync::watch,
     time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
@@ -179,6 +179,15 @@ fn server_message(text: &str, events: &Events) -> Result<(), Error> {
     Ok(())
 }
 
+/// A connection to Cloudflare over IPv4 alone, as every request of the node (`Transport`).
+pub(super) async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
+    let addresses: Vec<_> = lookup_host((host, port))
+        .await?
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+    Ok(TcpStream::connect(&addresses[..]).await?)
+}
+
 /// Opens the link: TCP, TLS and the upgrade, signed as a GET of `/node/v1/link` with no body. A
 /// node that was declared lost is answered 403 `node_fenced`.
 async fn open(api: &Api) -> Result<Socket, Error> {
@@ -186,7 +195,7 @@ async fn open(api: &Api) -> Result<Socket, Error> {
     url.set_scheme("wss").map_err(|()| "link scheme invalid")?;
     let host = url.host_str().ok_or("link host missing")?.to_string();
     let port = url.port_or_known_default().ok_or("link port missing")?;
-    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    let tcp = connect(&host, port).await?;
     tcp.set_nodelay(true)?;
     let tls = TlsConnector::from(api.transport().tls.clone())
         .connect(ServerName::try_from(host)?, tcp)
@@ -288,6 +297,14 @@ mod tests {
             _hello,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn the_link_goes_out_over_ipv4_and_never_reaches_an_api_over_ipv6() {
+        // `localhost` is both families; only its IPv6 address listens.
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect("localhost", port).await.is_err());
     }
 
     #[tokio::test]

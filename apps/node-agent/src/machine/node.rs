@@ -763,7 +763,9 @@ impl Machine for Node {
                 )))
             }
         };
-        apt(vec!["update".into()]).await?;
+        // Over IPv4 alone, as every connection of the node (`link::request::Transport`).
+        let update = ["update", "-o", "Acquire::ForceIPv4=true"];
+        apt(update.map(String::from).into()).await?;
         // The conffiles of the image (nftables) are kept as they are; versions are exact, so a
         // package may also go down; recommendations are not installed. `--no-download` keeps apt
         // to the files the lock verified: a dependency that they do not supply is not fetched.

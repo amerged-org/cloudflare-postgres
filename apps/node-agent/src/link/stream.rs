@@ -9,7 +9,7 @@ use rustls_pki_types::ServerName;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
+    net::UnixStream,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -45,7 +45,7 @@ pub(super) async fn carry(
         .headers_mut()
         .insert(pgcf_native_protocol::wire("replicationGrantHeader"), grant);
     let mut socket = timeout(OPEN_BOUND, async {
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+        let tcp = super::socket::connect(&host, port).await?;
         tcp.set_nodelay(true)?;
         let stream = TlsConnector::from(tls)
             .connect(ServerName::try_from(host)?, tcp)
@@ -75,6 +75,26 @@ pub(super) async fn carry(
                 Some(Ok(_)) => return Err("stream message is not binary".into()),
                 Some(Err(error)) => return Err(error.into()),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::request::Transport;
+
+    #[tokio::test]
+    async fn the_stream_goes_out_over_ipv4_and_never_reaches_an_edge_over_ipv6() {
+        // `localhost` is both families; only its IPv6 address listens.
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let url = url.replace("[::1]", "localhost");
+        let tls = Transport::new(rustls::RootCertStore::empty()).unwrap().tls;
+        let (local, _postgres) = UnixStream::pair().unwrap();
+        tokio::select! {
+            _ = listener.accept() => panic!("the stream reached the IPv6 address"),
+            ended = carry(tls, url, "grant".into(), local) => assert!(ended.is_err()),
         }
     }
 }
