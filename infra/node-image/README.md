@@ -822,8 +822,9 @@ and does not reboot restarts it too, since a running process keeps the binary it
 no cycle is `done` while the unit is not up.
 
 The node's own connections go out over IPv4 alone: the Tunnel (`--edge-ip-version 4`), the agent's
-requests, downloads and link, the backup jobs (`RestrictAddressFamilies=AF_UNIX AF_INET`) and the
-package lists of a maintenance cycle (`Acquire::ForceIPv4`). Their servers answer on both families,
+requests, downloads, link and replication stream, the backup jobs
+(`RestrictAddressFamilies=AF_UNIX AF_INET`) and the package lists of a maintenance cycle
+(`Acquire::ForceIPv4`). Their servers answer on both families,
 and each of these programs would try IPv6 first; cloudflared's default, `auto` since 2026.4.0, gives
 all four connections one family, so one failure of that path closes them all. On eu-dev the IPv6 path
 fails many times a day while IPv4 holds (plan 11.1), and IPv4 is the family that every node has and

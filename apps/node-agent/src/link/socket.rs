@@ -179,8 +179,8 @@ fn server_message(text: &str, events: &Events) -> Result<(), Error> {
     Ok(())
 }
 
-/// A connection to the API over IPv4 alone, as every request of the node (`Transport`).
-async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
+/// A connection to Cloudflare over IPv4 alone, as every request of the node (`Transport`).
+pub(super) async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
     let addresses: Vec<_> = lookup_host((host, port))
         .await?
         .filter(SocketAddr::is_ipv4)
