@@ -528,6 +528,7 @@ impl Node {
             spool: self.volume().join("spool-op_cccccccccccccccccccc"),
             required_through: required_through.map(Into::into),
             segment_bytes: SEGMENT_BYTES,
+            standby: false,
         }
     }
     pub async fn ask(&self, line: &str) -> String {
