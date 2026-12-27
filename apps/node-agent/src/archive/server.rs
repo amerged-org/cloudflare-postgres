@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -45,6 +45,16 @@ const MAX_CONNECTIONS: usize = 256;
 const MAX_CONNECTIONS_PER_UID: usize = 4;
 /// How much of a failed job's stderr goes to the log.
 const LOGGED_STDERR: usize = 400;
+/// The free segments of a volume below which a fetch waits for a restartpoint: the segment itself,
+/// and what its replay writes into the data files before the next one is asked for.
+const FETCH_ROOM: u64 = 4;
+/// The waits in a row that may end without room. A volume that is still full then holds data, which
+/// no restartpoint frees, and its later fetches do not wait.
+const WAITS_IN_VAIN: u32 = 3;
+/// How often a waiting fetch reads the free space again.
+const ROOM_POLL: Duration = Duration::from_millis(250);
+/// The bytes a volume has free for PostgreSQL; `None` when they cannot be read.
+type FreeSpace = dyn Fn(&Path) -> Option<u64> + Send + Sync;
 
 /// Why this recovery's last fetch failed. Optional absence is an archive boundary; a missing
 /// segment in the proven chain is unavailable. Normal WAL uploads never alter this fact.
@@ -130,6 +140,8 @@ struct Entry {
     /// When the current run of failed archive calls began (Unix milliseconds).
     failing_since_ms: Mutex<Option<i64>>,
     fetch_status: Arc<FetchStatus>,
+    /// The fetches in a row that waited for room and got none (`Server::room`).
+    waits_in_vain: AtomicU32,
     retired: AtomicBool,
     cancelled: tokio::sync::Notify,
 }
@@ -180,6 +192,7 @@ impl Table {
             fetching: tokio::sync::Mutex::new(()),
             failing_since_ms: Mutex::new(None),
             fetch_status: fetch_status.clone(),
+            waits_in_vain: AtomicU32::new(0),
             retired: AtomicBool::new(false),
             cancelled: tokio::sync::Notify::new(),
         });
@@ -265,6 +278,7 @@ pub struct Server {
     credentials: Arc<Credentials>,
     callers: Arc<dyn Callers>,
     bound: Duration,
+    free_space: Arc<FreeSpace>,
     /// The connections the socket holds at once, from all uids.
     connections: Arc<Semaphore>,
     /// The connections each uid holds; an entry is removed when its last connection ends.
@@ -326,6 +340,7 @@ impl Server {
             credentials,
             callers,
             bound: AGENT_BOUND,
+            free_space: Arc::new(|path| FsUsage::of(path).ok().map(|usage| usage.available_bytes)),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             in_flight: Arc::default(),
         }
@@ -333,6 +348,16 @@ impl Server {
     /// How long one call may take before the agent answers `failed`.
     pub fn with_bound(self, bound: Duration) -> Self {
         Self { bound, ..self }
+    }
+    #[cfg(test)]
+    fn with_free_space(
+        self,
+        free_space: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            free_space: Arc::new(free_space),
+            ..self
+        }
     }
     /// Serves connections for ever. A connection beyond the socket's cap or its uid's share is
     /// closed at once, unread: a uid that floods the socket only refuses its own calls.
@@ -515,8 +540,7 @@ impl Server {
         // A segment of the wrong size came out of the spool, where a prefetch that failed left it
         // (see `Recovery::segment_bytes`): it is fetched once more, without prefetch, and barman
         // replaces what it delivered.
-        let available = FsUsage::of(&registration.database.data_directory())
-            .map_or(0, |usage| usage.available_bytes);
+        let available = self.room(entry, name, recovery.segment_bytes).await;
         for prefetch in [wal_prefetch(available, recovery.segment_bytes), 0] {
             let job = Job::wal_fetch(
                 &recovery.source,
@@ -550,6 +574,38 @@ impl Server {
             // a directory its database's user can rearrange.
         }
         Reply::Failed(Some("fetch_wrong_size"))
+    }
+    /// The free bytes of the volume once a segment has room there, or after half of the call: the
+    /// other half is for the fetch.
+    ///
+    /// Replayed WAL stays in `pg_wal` until a restartpoint has passed it. The restartpoint is
+    /// written at the write limit of the class, and the fetch jobs have the faster limit of their
+    /// slice, so a recovery served as fast as R2 gives fills its volume with WAL that the running
+    /// restartpoint is about to free. The wait gives it the time, before the call takes a job slot.
+    async fn room(&self, entry: &Entry, name: &str, segment_bytes: u64) -> u64 {
+        let database = &entry.registration.database;
+        let read = || (self.free_space)(&database.data_directory());
+        // Space that cannot be read is no reason to wait.
+        let full = |free: Option<u64>| free.is_some_and(|bytes| bytes < FETCH_ROOM * segment_bytes);
+        let mut free = read();
+        let in_vain = entry.waits_in_vain.load(Ordering::SeqCst);
+        if is_segment(name) && full(free) && in_vain < WAITS_IN_VAIN {
+            let started = Instant::now();
+            while full(free) && started.elapsed() < self.bound / 2 {
+                tokio::time::sleep(ROOM_POLL).await;
+                free = read();
+            }
+            let in_vain = if full(free) { in_vain + 1 } else { 0 };
+            entry.waits_in_vain.store(in_vain, Ordering::SeqCst);
+            crate::timing::emit_event(json!({
+                "event": "fetch_waited_for_room",
+                "database_id": database.id,
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "available_bytes": free,
+                "in_vain": in_vain,
+            }));
+        }
+        free.unwrap_or(0)
     }
 }
 
@@ -679,7 +735,7 @@ pub(crate) fn failed_job_line(
         "event": event,
         "database_id": database_id,
         "file": name,
-        "exit": format!("{:?}", outcome.exit),
+        "exit": outcome.exit.token(),
         "elapsed_ms": outcome.elapsed.as_millis() as u64,
         "stderr": &stderr[start..],
         "at_ms": unix_seconds() * 1000,
@@ -696,6 +752,7 @@ mod tests {
         },
         credentials::{Access, Credential},
     };
+    use std::sync::atomic::AtomicU64;
 
     #[tokio::test]
     async fn a_read_only_verification_registration_never_attempts_an_archive_upload() {
@@ -1214,6 +1271,64 @@ mod tests {
         node.fixture
             .put_object(SOURCE, "00000002.history", b"1\t0/3000000\tx\n");
         assert_eq!(node.fetch("00000002.history").await, "ok\n");
+    }
+
+    /// Replayed WAL stays on the volume until a restartpoint has passed it, and a restartpoint is
+    /// written at the rate of the class. A recovery served as fast as R2 gives filled the 500 MB
+    /// class with it (2026-12-27: 455 of 500 MiB in use seconds before its fetch failed).
+    #[tokio::test]
+    async fn a_fetch_into_a_full_volume_waits_for_the_restartpoint_that_frees_it() {
+        let node = Node::start("room", AGENT_BOUND).await;
+        node.fixture
+            .put_object(SOURCE, SEGMENT, &vec![7u8; SEGMENT_BYTES as usize]);
+        node.register(Some(node.recovery(None)));
+        let free = Arc::new(AtomicU64::new(FETCH_ROOM * SEGMENT_BYTES - 1));
+        let server = server_with_room(&node, AGENT_BOUND, &free);
+        let fetch = tokio::spawn(async move { fetch_segment(&server).await });
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            node.fixture.prefetches().is_empty(),
+            "a segment was written into a volume without room"
+        );
+        free.store(FETCH_ROOM * SEGMENT_BYTES, Ordering::SeqCst);
+        assert_eq!(fetch.await.unwrap(), Reply::Ok);
+        assert_eq!(node.fixture.prefetches(), [0]);
+    }
+
+    /// A volume that is full of data gets no room from a restartpoint: after three waits in a row
+    /// without room its recovery is served at once, as long as a segment fits.
+    #[tokio::test]
+    async fn a_volume_that_no_restartpoint_frees_is_waited_for_three_times() {
+        let bound = Duration::from_secs(3);
+        let node = Node::start("no-room", bound).await;
+        node.fixture
+            .put_object(SOURCE, SEGMENT, &vec![7u8; SEGMENT_BYTES as usize]);
+        node.register(Some(node.recovery(None)));
+        let server = server_with_room(&node, bound, &Arc::new(AtomicU64::new(SEGMENT_BYTES)));
+        let mut waited = Vec::new();
+        for _ in 0..4 {
+            let started = Instant::now();
+            assert_eq!(fetch_segment(&server).await, Reply::Ok);
+            waited.push(started.elapsed() >= bound / 2);
+        }
+        assert_eq!(waited, [true, true, true, false]);
+    }
+
+    /// A server over the node's own database, whose volume has `free` bytes.
+    fn server_with_room(node: &Node, bound: Duration, free: &Arc<AtomicU64>) -> Server {
+        let free = free.clone();
+        Server::new(
+            node.table.clone(),
+            node.jobs.clone(),
+            node.credentials.clone(),
+            Arc::new(TestCallers(node.uid)),
+        )
+        .with_bound(bound)
+        .with_free_space(move |_| Some(free.load(Ordering::SeqCst)))
+    }
+    async fn fetch_segment(server: &Server) -> Reply {
+        let line = format!("pgcf-archive/1 fetch {SEGMENT} pg_wal/RECOVERYXLOG");
+        server.answer(DATABASE, line.as_bytes()).await
     }
 
     #[tokio::test]
