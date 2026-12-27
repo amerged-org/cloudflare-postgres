@@ -545,13 +545,21 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["at_ms", "database_id", "elapsed_ms", "event", "file"],
+            [
+                "at_ms",
+                "database_id",
+                "elapsed_ms",
+                "event",
+                "exit",
+                "file"
+            ],
             "{reported}"
         );
         assert_eq!(reported["event"], "archive_failed");
         assert_eq!(reported["database_id"], "abcdefghijklmnopqrst");
         assert_eq!(reported["file"], "000000010000000000000003");
         assert_eq!(reported["elapsed_ms"], 1234);
+        assert_eq!(reported["exit"], "code_1");
         // The text of a panic, a line of the gateway and an event with nothing to drop stay as written.
         assert_eq!(messages[1], panic);
         assert_eq!(messages[2], r#"{"event":"agent_started","uptime_s":12}"#);

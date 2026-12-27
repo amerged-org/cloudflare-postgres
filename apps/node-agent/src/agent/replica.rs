@@ -725,6 +725,7 @@ impl<M: Machine> Core<M> {
                 spool,
                 required_through: end.map(|end| end.last_archived_segment.clone()),
                 segment_bytes,
+                standby: true,
             }),
             upload_log: self.files(&db.id).upload_log(entry.storage_generation),
             database,
