@@ -454,6 +454,18 @@ pub enum Exit {
     /// The agent could not start it.
     Unstartable,
 }
+impl Exit {
+    /// The end of a job as a token, which is what an event may carry off the node: barman names
+    /// the network (`code_2`) and everything else, a full volume among it, (`code_4`) apart.
+    pub fn token(self) -> String {
+        match self {
+            Self::Code(code) => format!("code_{code}"),
+            Self::TimedOut => "timed_out".into(),
+            Self::Signal => "signal".into(),
+            Self::Unstartable => "unstartable".into(),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Outcome {
     pub exit: Exit,

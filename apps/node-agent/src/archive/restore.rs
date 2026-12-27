@@ -208,6 +208,7 @@ impl Restorer<'_> {
             spool: spool.clone(),
             required_through: order.end.map(|end| end.last_segment.clone()),
             segment_bytes,
+            standby: order.standby,
         };
         let (capacity, fetch_status) = if finishing && order.standby {
             // The earlier run's standby has its base backup: it goes on where it stopped.

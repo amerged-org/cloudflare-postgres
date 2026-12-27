@@ -3547,6 +3547,8 @@ mod tests {
             db.view().backup_put_off_ms.is_none()
         })
         .await;
+        // The flow of that backup is over: a pass skips a database whose flow still runs.
+        drop(db.lock.lock().await);
 
         // The database itself woke ten seconds ago: the minute after a wake is not over.
         let second = newest();
