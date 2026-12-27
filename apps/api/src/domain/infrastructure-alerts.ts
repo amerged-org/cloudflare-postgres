@@ -1148,11 +1148,16 @@ async function readNodeSubjects(
     named = (kind: string) =>
       `d.id IN(SELECT n.value FROM infrastructure_alerts a,json_each(a.payload,'$.database_ids') n
         WHERE a.region_id=d.region_id AND a.kind='${kind}' AND a.active=1)`,
+    // A recovery keeps the WAL it replays on the volume until a restartpoint has passed it, so the
+    // volume of a restore fills and empties again. One that runs out of space fails its operation.
+    // It names `v`, not `d`, so that D1 asks only for the volumes that are full.
+    restoring =
+      "EXISTS(SELECT 1 FROM operations o WHERE o.database_id=v.database_id AND o.kind='database.restore' AND o.status IN('pending','running'))",
     volume = (kind: string, failing: string) =>
       `SELECT * FROM (SELECT '${kind}' kind,CASE WHEN ${failing} THEN 'failing' ELSE 'unresolved' END state,d.id subject,NULL detail
         FROM node_volumes v JOIN databases d ON d.id=v.database_id AND d.node_id=v.node_id
           AND d.storage_generation=v.storage_generation AND d.deleted_at IS NULL,p
-        WHERE d.region_id=p.region AND (${failing} OR (${named(kind)} AND NOT ${measured}))
+        WHERE d.region_id=p.region AND (${failing} OR (${named(kind)} AND NOT ${measured})) AND NOT ${restoring}
         ORDER BY state,d.id LIMIT 64)`;
   const result = await db
     .prepare(
