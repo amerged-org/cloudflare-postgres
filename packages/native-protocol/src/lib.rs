@@ -76,6 +76,7 @@ mod tests {
             "postgres",
             "pg_monitor",
             "pgcf_backup",
+            "pgcf_replica",
             "public",
             "none",
             "App",

@@ -73,6 +73,9 @@
     // Durable Object location hint for DatabaseActor objects. Use the API Worker's value: near the
     // database regions and D1. It applies when an object is created; an existing one never moves.
     "DATABASE_ACTOR_LOCATION_HINT": "weur",
+    // The API Worker's NODE_GATEWAY_DOMAIN. Streams of standbys go only to node gateways under it;
+    // without it the Edge refuses them.
+    "NODE_GATEWAY_DOMAIN": "<NODE_GATEWAY_DOMAIN>",
   },
   "secrets": {
     "required": ["ROUTE_MASTER_KEYS"],

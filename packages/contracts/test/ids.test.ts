@@ -79,12 +79,13 @@ describe("ids", () => {
     expect(RegionId.safeParse("a".repeat(33)).success).toBe(false);
   });
 
-  it("rejects the names the node needs for itself and the names PostgreSQL refuses: postgres, pg_*, the backup role, public and none", () => {
+  it("rejects the names the node needs for itself and the names PostgreSQL refuses: postgres, pg_*, the backup and replication roles, public and none", () => {
     for (const name of [
       "postgres",
       "pg_monitor",
       "pg_",
       "pgcf_backup",
+      "pgcf_replica",
       "public",
       "none",
     ]) {

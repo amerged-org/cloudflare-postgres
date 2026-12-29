@@ -2,6 +2,7 @@
 import { env } from "cloudflare:workers";
 import { createExecutionContext } from "cloudflare:test";
 import { newDatabaseId, newNodeId, newOperationId } from "@pgcf/contracts";
+import { nodeAdditionHostname } from "@pgcf/contracts/nodes";
 import {
   parseRouteKeyring,
   REPLICATION_GRANT_HEADER,
@@ -12,10 +13,12 @@ import type { Env } from "../src/env.ts";
 import worker from "../src/index.ts";
 
 const testEnv = env as unknown as Env & { GATEWAY: Fetcher };
+const domain = ["nodes", "invalid"].join(".");
 const bindings = {
   ...testEnv,
   ACCESS_CLIENT_ID: "test-id",
   ACCESS_CLIENT_SECRET: "test-secret",
+  NODE_GATEWAY_DOMAIN: domain,
 } as Env;
 const gateway = `https://${["gateway", "invalid"].join(".")}`;
 const observed = async () =>
@@ -24,18 +27,20 @@ const observed = async () =>
     headers: Record<string, string>;
     bytes: number[];
   }[];
-const grant = (now?: number) =>
-  signReplicationGrant({
+const grant = (now?: number, host?: string) => {
+  const node = newNodeId();
+  return signReplicationGrant({
     keyring: parseRouteKeyring(testEnv.ROUTE_MASTER_KEYS),
     region: "eu-test",
     db: newDatabaseId(),
-    node: newNodeId(),
-    gateway: `${gateway}/pg`,
+    node,
+    gateway: `https://${host ?? `${nodeAdditionHostname(node)}.${domain}`}/pg`,
     standby: newNodeId(),
     operation: newOperationId(),
     storageGeneration: 1,
     ...(now === undefined ? {} : { now }),
   });
+};
 const open = (token: string, used = bindings) =>
   worker.fetch(
     new Request(`https://${["edge", "invalid"].join(".")}/replication`, {
@@ -89,5 +94,14 @@ it("sends nothing for a grant that is altered or over, or without the Access tok
     expect((await open(refused)).status).toBe(401);
   expect(logs).not.toHaveBeenCalled();
   expect((await open(token, testEnv)).status).toBe(503);
+  expect(await observed()).toHaveLength(0);
+});
+
+it("sends the Access token to the gateway of the node that signed, and to no other host", async () => {
+  const other = `${nodeAdditionHostname(newNodeId())}.${domain}`;
+  for (const host of ["attacker.invalid", other])
+    expect((await open(await grant(undefined, host))).status).toBe(503);
+  const unset = { ...bindings, NODE_GATEWAY_DOMAIN: undefined } as Env;
+  expect((await open(await grant(), unset)).status).toBe(503);
   expect(await observed()).toHaveLength(0);
 });

@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { Timestamp } from "./api.ts";
 import { NodeId, OperationId, RegionId } from "./ids.ts";
+import { NODE_GATEWAY_LABEL_PREFIX } from "./ids-core.ts";
 import {
   MonthlyInfrastructureAmount,
   InfrastructureCurrency,
@@ -106,7 +107,7 @@ export type NodeAdditionRequest = z.infer<typeof NodeAdditionRequest>;
  * wildcard (`pgcf-node-*.<domain>`, `pgcf-shell-*.<domain>`), and the documentation does not say
  * which of two overlapping wildcard applications wins, so neither prefix may start with the other.
  */
-export const NODE_GATEWAY_LABEL_PREFIX = "pgcf-node-";
+export { NODE_GATEWAY_LABEL_PREFIX };
 export const NODE_SHELL_LABEL_PREFIX = "pgcf-shell-";
 export function nodeAdditionHostname(id: string): string {
   return `${NODE_GATEWAY_LABEL_PREFIX}${NodeId.parse(id).slice(4)}`;
