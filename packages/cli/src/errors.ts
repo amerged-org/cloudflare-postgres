@@ -16,7 +16,7 @@ const EXPLANATIONS: Readonly<Record<string, string>> = {
   invalid_database:
     "--database must be the database ID the API returns (20 lowercase letters and digits, starting with a letter)",
   invalid_user:
-    "--user must be a role name of the database; postgres, pgcf_backup, public, none and pg_* are not role names",
+    "--user must be a role name of the database; postgres, pgcf_backup, pgcf_replica, public, none and pg_* are not role names",
   invalid_port:
     "--port must be a whole number from 0 to 65535 (0 or omitted picks a free local port)",
   listener_failed:

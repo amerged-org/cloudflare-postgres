@@ -33,6 +33,11 @@ export interface Env {
    */
   readonly ACCESS_CLIENT_ID?: string;
   readonly ACCESS_CLIENT_SECRET?: string;
+  /**
+   * The API Worker's NODE_GATEWAY_DOMAIN. A standby's stream goes only to the signing node's own
+   * gateway under it; without it the Edge carries no stream.
+   */
+  readonly NODE_GATEWAY_DOMAIN?: string;
   /** Where the API creates DatabaseActor objects, e.g. "weur"; the Edge passes the same hint. */
   readonly DATABASE_ACTOR_LOCATION_HINT?: string;
   readonly [binding: string]: unknown;

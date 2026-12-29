@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The stream of a standby to its primary on another node. The standby's agent presents the grant
-// the API signed; the Edge checks it, adds the Access token a node does not hold, and attaches the
-// primary's gateway, which checks the grant again against its agent's table.
+// the API signed; the Edge checks it and that it names the signing node's own gateway, adds the
+// Access token a node does not hold, and attaches the primary's gateway, which checks the grant
+// again against its agent's table.
+import { nodeGatewayHost } from "@pgcf/contracts/ids-core";
 import {
   parseRouteKeyring,
   REPLICATION_GRANT_HEADER,
@@ -45,10 +47,17 @@ export async function serveReplication(
   const opening = new AbortController();
   const bound = setTimeout(() => opening.abort(), OPEN_DEADLINE_MS);
   try {
+    const gateway = new URL(REPLICATION_PATH, claims.gw);
+    // A node holds the key its grants are signed with, so `gw` alone could name any host.
+    if (
+      env.NODE_GATEWAY_DOMAIN === undefined ||
+      gateway.host !== nodeGatewayHost(claims.node, env.NODE_GATEWAY_DOMAIN)
+    )
+      throw new GatewayConfigError("gateway_host_not_of_node");
     const socket = await openGateway(
       {
         id: claims.rg,
-        gateway_url: new URL(REPLICATION_PATH, claims.gw).href,
+        gateway_url: gateway.href,
         gateway_binding: null,
       },
       { [REPLICATION_GRANT_HEADER]: grant },

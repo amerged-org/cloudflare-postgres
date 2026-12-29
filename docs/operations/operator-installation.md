@@ -1001,7 +1001,9 @@ admission unavailable", so add the namespace before or with the deploy), a
 on a service binding (60,000 per 60 s in the example: every HTTP SQL request counts once, and 1,000 a
 second for one database needs the API Worker's `DATABASE_CONNECTION_LIMIT_PER_MINUTE` at 60,000 as well,
 up to its ceiling of 120,000; without the limiter every such caller is refused with `53300` "connection
-admission unavailable"), and `DATABASE_ACTOR_LOCATION_HINT`,
+admission unavailable"), `NODE_GATEWAY_DOMAIN`, which must equal the API Worker's value (the stream of
+a standby goes only to the gateway of the node that signed for it, `pgcf-node-<id>` under this domain;
+without the variable every such stream is refused with `503`), and `DATABASE_ACTOR_LOCATION_HINT`,
 which must equal the API Worker's value; the hint places only DatabaseActor objects created after
 it is set.
 
