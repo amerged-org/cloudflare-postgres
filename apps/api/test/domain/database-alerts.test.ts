@@ -1066,50 +1066,55 @@ it("raises database_volume_critical at the first evaluation after a volume repor
   ]);
 });
 
-it("leaves out a volume that a running restore fills with replayed WAL, and names it once the restore has ended", async () => {
+it("leaves out a volume that a restore fills with replayed WAL, and names it once the restore has settled", async () => {
   const f = await fixture(),
     hook = receiver(),
     id = await database(f, "restored", awake(Date.now(), {})),
     total = 500 * 1024 ** 2,
-    now = Date.now();
+    now = Date.now(),
+    report = async () =>
+      expect(
+        (
+          await nodeRequest(f, "/node/v1/volumes", {
+            method: "POST",
+            body: {
+              observed_at: new Date(now - 30_000).toISOString(),
+              volumes: [
+                {
+                  database: id,
+                  storage_generation: 1,
+                  mounted: true,
+                  size_bytes: total,
+                  pool_used_bytes: 0,
+                  filesystem: {
+                    total_bytes: total,
+                    used_bytes: Math.floor(total * 0.95),
+                    inodes_total: 32_768,
+                    inodes_used: 1500,
+                  },
+                },
+              ],
+            },
+          })
+        ).status,
+      ).toBe(200);
   await env.DB.prepare(
     "UPDATE operations SET kind='database.restore',status='running',completed_at=NULL WHERE database_id=?",
   )
     .bind(id)
     .run();
-  expect(
-    (
-      await nodeRequest(f, "/node/v1/volumes", {
-        method: "POST",
-        body: {
-          observed_at: new Date(now - 30_000).toISOString(),
-          volumes: [
-            {
-              database: id,
-              storage_generation: 1,
-              mounted: true,
-              size_bytes: total,
-              pool_used_bytes: 0,
-              filesystem: {
-                total_bytes: total,
-                used_bytes: Math.floor(total * 0.95),
-                inodes_total: 32_768,
-                inodes_used: 1500,
-              },
-            },
-          ],
-        },
-      })
-    ).status,
-  ).toBe(200);
+  await report();
   await runInfrastructureHealthAlerts(hook.env, now, hook.fetcher);
   expect(hook.events).toEqual([]);
-  // The same report counts as soon as the restore is over: what is full then is data.
+  // Nine minutes after it succeeded the volume has not settled yet.
   await env.DB.prepare(
     "UPDATE operations SET status='succeeded',completed_at=? WHERE database_id=?",
   )
-    .bind(new Date(now).toISOString(), id)
+    .bind(new Date(now - 540_000).toISOString(), id)
     .run();
+  await runInfrastructureHealthAlerts(hook.env, now, hook.fetcher);
+  expect(hook.events).toEqual([]);
+  // What is still full after ten minutes is data.
   await runInfrastructureHealthAlerts(hook.env, now + 61_000, hook.fetcher);
   expect(hook.events.map((value) => value.event)).toMatchObject([
     { kind: "database_volume_critical", database_ids: [id] },
