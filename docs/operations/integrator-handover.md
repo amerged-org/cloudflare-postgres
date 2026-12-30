@@ -2231,12 +2231,14 @@ the last committed WAL that reached R2, including the region's archive queue and
 | --- | --- | --- |
 | A database with a proven sleep (idle sleep, manual suspend) | nothing is lost: every committed transaction is in R2 before PostgreSQL stops | decided (plan 7.1 and 7.9) |
 | A reboot, crash, power cut or VM reset with the disk intact | no acknowledged commit is lost | measured on EU1: a hard power cut under writes (2026-10-18, "Stage 5.4 hard power cut under writes on EU1") and, on 2026-10-20, kills of the postmaster, agent and gateway, a VM restart and an R2 block with a reboot ("Stage 5.4 results on EU1, runner `s5_chaos.py`"): every acknowledged row present and no write replayed |
-| An awake database whose node is lost with its disk (host failure is treated as node loss) | the last committed WAL actually archived in R2; healthy archiving without backlog normally exposes about `archive_timeout_seconds` (60 s) plus upload time, but backlog or an outage can exceed it; unarchived commits are lost | the healthy-path expectation is decided (catalog of 2026-10-19, "Production size classes `xs`, `sm`, `md`, `lg` created"; plan 7.1). October 26 healthy native observations: EU 53.393 s / US 54.674 s conservative acknowledged-attempt-start-to-operator-positive upper bounds; not per-class guarantees. The earlier 66.7-s retired-runtime measurement is historical |
+| An awake database whose node is lost with its disk (host failure is treated as node loss) | the last committed WAL actually archived in R2; healthy archiving without backlog normally exposes about `archive_timeout_seconds` (60 s) plus upload time, also right after a wake (see the first point below), but backlog or an outage can exceed it; unarchived commits are lost | the healthy-path expectation is decided (catalog of 2026-10-19, "Production size classes `xs`, `sm`, `md`, `lg` created"; plan 7.1). October 26 healthy native observations: EU 53.393 s / US 54.674 s conservative acknowledged-attempt-start-to-operator-positive upper bounds; not per-class guarantees. The earlier 66.7-s retired-runtime measurement is historical |
 | The same, for a database on US1 | the same archived-WAL rule and backlog/outage caveat; the segments travel from US1 to the EU-jurisdiction bucket | October 26 healthy native observation: 54.674-s acknowledged-attempt-start-to-operator-positive upper bound; this does not isolate per-call upload time |
 | A bulk load that writes WAL faster than the node archives | the lag grows beyond the healthy timeout-plus-upload expectation, and the database stays awake until its WAL is archived | measured 2026-10-20: a node archives about one 16 MiB segment a second ([4.4](#44-capacity-caps)) |
 
-- A segment becomes eligible for archival when it fills or after `archive_timeout_seconds`; the first one
-  after a wake can take up to 300 seconds.
+- A segment becomes eligible for archival when it fills or after `archive_timeout_seconds`. After a
+  wake the node agent reloads PostgreSQL's configuration once the wake is answered, so that the
+  timeout counts from the start of the database; without that reload the first segment after a wake
+  can take up to 300 seconds. Nodes get this with the next node release.
   Queueing, failed uploads or an R2 outage can delay completion beyond timeout plus upload time.
   Recoverability follows completed archived WAL, not the configured timeout alone.
 - A reboot with an intact volume loses no committed transaction. A clean idle or manual sleep

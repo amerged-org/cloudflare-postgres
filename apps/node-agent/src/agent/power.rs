@@ -577,6 +577,21 @@ impl<M: Machine> Core<M> {
         let _ = self.machine.set_cpu_quota(&db.id, millicores).await;
     }
 
+    /// PostgreSQL 18 starts its checkpointer during recovery, where it waits `checkpoint_timeout`
+    /// for its next round, and nothing wakes it when recovery ends: `archive_timeout` would count
+    /// only from that round on. A configuration reload wakes it. The files are the ones this start
+    /// was given, so nothing else changes. Best effort, in a task of its own off the wake's answer.
+    /// It does not take the database's flow, which would keep an idle pass from the database: a
+    /// database that stops meanwhile has no socket to reload.
+    fn wake_checkpointer(&self, db: &Db) {
+        let socket = self.layout().socket_directory(&db.id);
+        tokio::spawn(async move {
+            if let Ok(session) = crate::postgres::agent(&socket).await {
+                let _ = session.batch("SELECT pg_catalog.pg_reload_conf()").await;
+            }
+        });
+    }
+
     /// Once a wake has released PostgreSQL: its CPU quota follows after the policy's
     /// `cpu_boost_ms`, and at once if that is 0. The start-up, the first request and the reading
     /// of the buffer list of the last stop (`autoprewarm`) share the quota's 0.5 or 0.25 CPU when
@@ -590,6 +605,7 @@ impl<M: Machine> Core<M> {
     /// applies the quota under the database's flow, so that it cannot meet the stop of a sleep,
     /// which lifts the quota, half way.
     pub(crate) async fn after_wake(self: &Arc<Self>, db: &Arc<Db>) {
+        self.wake_checkpointer(db);
         let boost = Duration::from_millis(self.policy().admission.admission.cpu_boost_ms);
         if boost.is_zero() {
             self.after_ready(db).await;
@@ -3956,6 +3972,47 @@ mod tests {
         assert_eq!(rig.machine.quota(&entry.id), Some(quota));
         assert!(!db.boosting());
         assert_eq!(rig.machine.quota_calls(&entry.id), [quota, quota, quota]);
+    }
+
+    /// PostgreSQL 18 starts its checkpointer during recovery, where it waits `checkpoint_timeout`
+    /// for its next round, and only from that round on does `archive_timeout` count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn archive_timeout_counts_from_a_wake_and_not_from_the_first_timed_checkpoint() {
+        let Some(rig) = Rig::new("wake-archive-timeout").await else {
+            return;
+        };
+        let mut json = rig.entry_json();
+        json["settings"]["archive_timeout_seconds"] = 1.into();
+        let (entry, db) = rig.create_from(&json).await;
+        assert_eq!(rig.core.sleep(&db, Why::Idle).await, Slept::Proven);
+        let result = rig.core.wake(&Rig::ticket(&entry)).await;
+        assert_eq!(result.outcome, WakeOutcome::Started, "{result:?}");
+
+        let tenant = tenant(&rig, &entry.id).await;
+        tenant.batch("CREATE TABLE written (a int)").await.unwrap();
+        let rows = tenant
+            .query("SELECT pg_walfile_name(pg_current_wal_lsn())", &[])
+            .await
+            .unwrap();
+        let segment: String = rows[0].get(0);
+        let archived = async {
+            loop {
+                let rows = tenant
+                    .query("SELECT last_archived_wal FROM pg_stat_archiver", &[])
+                    .await
+                    .unwrap();
+                if rows[0]
+                    .get::<_, Option<String>>(0)
+                    .is_some_and(|last| last >= segment)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), archived)
+            .await
+            .expect("the segment of the row is archived");
     }
 
     /// The timer is one bounded task of the wake, and a stop ends it: a quota set on a stopped
