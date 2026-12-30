@@ -1132,6 +1132,12 @@ const VOLUME_WARNING_PERCENT = 80;
 const VOLUME_CRITICAL_PERCENT = 90;
 
 /**
+ * A restore that succeeded stays out of the volume alerts this long: its last reports are from the
+ * replay, and what is left of the replayed WAL goes with timed checkpoints, so this is two of
+ * PostgreSQL's default `checkpoint_timeout` of 5 minutes, which the node agent leaves as it is.
+ */
+const RESTORE_SETTLE_MS = 600_000;
+/**
  * What the node samples and volume reports say of a region (plan 4.10): thin pools without room,
  * nodes that refuse wakes, and volumes that fill. As in `readRegionSubjects`, `unresolved` rows are
  * the subjects an active episode names that are not yet known to be fine.
@@ -1150,9 +1156,9 @@ async function readNodeSubjects(
         WHERE a.region_id=d.region_id AND a.kind='${kind}' AND a.active=1)`,
     // A recovery keeps the WAL it replays on the volume until a restartpoint has passed it, so the
     // volume of a restore fills and empties again. One that runs out of space fails its operation.
-    // It names `v`, not `d`, so that D1 asks only for the volumes that are full.
+    // It stays out while it settles after success (`RESTORE_SETTLE_MS`). It names `v`, not `d`, so that D1 asks only for the volumes that are full.
     restoring =
-      "EXISTS(SELECT 1 FROM operations o WHERE o.database_id=v.database_id AND o.kind='database.restore' AND o.status IN('pending','running'))",
+      "EXISTS(SELECT 1 FROM operations o WHERE o.database_id=v.database_id AND o.kind='database.restore' AND (o.status IN('pending','running') OR (o.status='succeeded' AND o.completed_at>p.restored_after)))",
     volume = (kind: string, failing: string) =>
       `SELECT * FROM (SELECT '${kind}' kind,CASE WHEN ${failing} THEN 'failing' ELSE 'unresolved' END state,d.id subject,NULL detail
         FROM node_volumes v JOIN databases d ON d.id=v.database_id AND d.node_id=v.node_id
@@ -1161,7 +1167,7 @@ async function readNodeSubjects(
         ORDER BY state,d.id LIMIT 64)`;
   const result = await db
     .prepare(
-      `WITH p AS (SELECT ? region,? fresh,? refused_since),
+      `WITH p AS (SELECT ? region,? fresh,? refused_since,? restored_after),
       latest AS (SELECT s.* FROM p,(${LATEST_SAMPLES_SQL}) s WHERE s.region_id=p.region)
       SELECT * FROM (SELECT 'thin_storage_blocked' kind,'failing' state,n.id subject,
           CASE WHEN l.observed_at IS NULL OR l.observed_at<p.fresh OR l.pool_data_total_bytes IS NULL
@@ -1189,6 +1195,7 @@ async function readNodeSubjects(
       regionId,
       new Date(now - NODE_OBSERVATION_MAX_AGE_MS).toISOString(),
       minuteOf(now - CAPACITY_REFUSAL_WINDOW_MS),
+      new Date(now - RESTORE_SETTLE_MS).toISOString(),
     )
     .all<SubjectRow>();
   return collectSubjects(result.results);
