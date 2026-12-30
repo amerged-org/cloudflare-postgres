@@ -44,7 +44,7 @@ tokio-tungstenite 0.30.0 (MIT). The protocol crate adds regex 1.13.1 (`MIT OR Ap
 outside Wasm, time 0.3.55 (the agent channel's timestamps). The node agent adds reqwest 0.13.5,
 rustls-pki-types 1.15.1, tokio-postgres 0.7.18 and libc 0.2.190 (`MIT OR Apache-2.0`), rustls
 0.23.46 and tokio-rustls 0.26.6 (`Apache-2.0 OR ISC OR MIT` and `MIT OR Apache-2.0`), jsonschema
-0.58.6 and zbus 5.19.1 (MIT; zbus drives the database units over systemd's D-Bus API), and
+0.58.6 and zbus 5.19.2 (MIT; zbus drives the database units over systemd's D-Bus API), and
 webpki-roots 1.0.10 (`CDLA-Permissive-2.0`). The agent signs the node's requests with its Ed25519
 key through ring, checks the Ed25519 signature of each release against the release key through
 the same crate (`ring::signature::ED25519`; no crate was added for release signing, and the
